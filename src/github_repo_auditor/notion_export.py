@@ -243,6 +243,7 @@ class ExportSelection:
             )
             or any(
                 not isinstance(old.get("repo_full_name"), str)
+                or not old["repo_full_name"].isascii()
                 or old["repo_full_name"].casefold() not in full_names
                 for old in history.values()
             )

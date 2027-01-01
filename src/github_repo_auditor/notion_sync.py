@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import sys
 import time
+from functools import partial
+from copy import deepcopy
 from pathlib import Path
 from uuid import UUID
 from urllib.parse import urlencode
@@ -110,16 +112,24 @@ def _query_existing_event_keys(
             props = page.get("properties", {})
             ek = props.get("Event Key", {})
             rt = ek.get("rich_text", [])
+            if destinations is not None and (
+                not rt or page.get("archived") or page.get("in_trash")
+            ):
+                raise RuntimeError("Unverifiable existing event")
             if rt:
                 key = "".join(
                     part.get("plain_text", part.get("text", {}).get("content", ""))
                     for part in rt
                 )
+                if destinations is not None and not key.strip():
+                    raise RuntimeError("Missing event key")
                 if destinations is not None and key in destinations:
+                    if key in keys:
+                        raise RuntimeError("Duplicate existing event")
                     link = props.get("Local Project") or {}
                     relation = link.get("relation")
                     if (
-                        link.get("has_more")
+                        link.get("has_more", False) is not False
                         or not isinstance(relation, list)
                         or len(relation) != 1
                     ):
@@ -131,12 +141,16 @@ def _query_existing_event_keys(
                         raise RuntimeError("Unverifiable event destination") from exc
                 keys.add(key)
 
-        if not data.get("has_more"):
+        if type(data.get("has_more")) is not bool:
+            raise RuntimeError("Invalid event continuation")
+        if not data["has_more"]:
+            if data.get("next_cursor") is not None:
+                raise RuntimeError("Contradictory event continuation")
             break
         start_cursor = data.get("next_cursor")
         if (
             not isinstance(start_cursor, str)
-            or not start_cursor
+            or not start_cursor.strip()
             or start_cursor in seen
         ):
             raise RuntimeError(
@@ -384,6 +398,100 @@ def sync_campaign_actions(
     if not apply:
         return [], {}, []
 
+    return prepare_campaign_actions(
+        actions,
+        campaign_summary,
+        config_dir=config_dir,
+        previous_state=previous_state,
+        sync_mode=sync_mode,
+        selection=selection,
+    )()
+
+
+def _private_action_pages(
+    actions, previous_actions, project_map, collection, token, version
+):
+    """Resolve the complete update/closure set before any provider mutation."""
+    from github_repo_auditor.private_identity import IdentityError
+
+    repos = {
+        key: item["repo_full_name"].lower() for key, item in previous_actions.items()
+    }
+    current = set()
+    for item in actions:
+        key = item["action_id"]
+        full = item["repo_full_name"].lower()
+        if key in current or repos.get(key, full) != full:
+            raise IdentityError("Ambiguous campaign action.")
+        current.add(key)
+        repos[key] = full
+
+    pages = {}
+    page_ids = set()
+    mapping = {k.lower(): v["localProjectId"] for k, v in project_map.items()}
+    for key, full in repos.items():
+        if not isinstance(key, str) or not key.strip() or len(key) > 2000:
+            raise IdentityError("Invalid action identity.")
+        expected = mapping.get(full.split("/")[-1])
+        if not expected:
+            raise IdentityError("Campaign action has no approved destination.")
+        body = {
+            "filter": {"property": "Action ID", "rich_text": {"equals": key}},
+            "page_size": 2,
+        }
+        response = _query_notion_collection(collection, token, version, body)
+        if response is None or response.status_code != 200:
+            raise IdentityError("Action lookup failed.")
+        data = response.json()
+        if (
+            not isinstance(data, dict)
+            or data.get("has_more") is not False
+            or data.get("next_cursor") is not None
+            or not isinstance(data.get("results"), list)
+            or len(data["results"]) > 1
+        ):
+            raise IdentityError("Incomplete or ambiguous action lookup.")
+        if not data["results"]:
+            pages[key] = None
+            continue
+        page = data["results"][0]
+        try:
+            pid = UUID(page["id"])
+            props = page["properties"]
+            link = props["Local Project"]
+            relation = link["relation"]
+            identifier = "".join(
+                part["plain_text"] for part in props["Action ID"]["rich_text"]
+            )
+            if (
+                identifier != key
+                or pid in page_ids
+                or page.get("archived")
+                or page.get("in_trash")
+                or link.get("has_more", False) is not False
+                or not isinstance(relation, list)
+                or len(relation) != 1
+                or UUID(relation[0]["id"]) != UUID(expected)
+            ):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise IdentityError("Unverified campaign destination.") from exc
+        page_ids.add(pid)
+        pages[key] = {**page, "id": str(pid)}
+    return pages
+
+
+def prepare_campaign_actions(
+    actions,
+    campaign_summary,
+    *,
+    config_dir,
+    previous_state,
+    sync_mode,
+    selection,
+    combined=False,
+):
+    """Snapshot validated destinations before combined GitHub/Notion apply."""
     from github_repo_auditor.notion_export import private_export_requested
     from github_repo_auditor.private_identity import IdentityError
 
@@ -394,7 +502,9 @@ def sync_campaign_actions(
 
     token = get_notion_token()
     if not token:
-        return (
+        if combined:
+            raise IdentityError("Combined apply requires a configured action provider.")
+        return lambda: (
             [{"target": "notion-actions", "status": "skipped", "reason": "no token"}],
             {},
             [],
@@ -402,7 +512,9 @@ def sync_campaign_actions(
 
     config = _load_notion_config(config_dir)
     if not config:
-        return (
+        if combined:
+            raise IdentityError("Combined apply requires a configured action provider.")
+        return lambda: (
             [{"target": "notion-actions", "status": "skipped", "reason": "no config"}],
             {},
             [],
@@ -420,9 +532,6 @@ def sync_campaign_actions(
         )
 
     version = config.get("notion_version", DEFAULT_NOTION_VERSION)
-    results: list[dict] = []
-    external_refs: dict[str, dict] = {}
-    managed_state_drift: list[dict] = []
     previous_actions = (previous_state or {}).get("actions", {})
     if selection is not None:
         project_map = selection.project_map()
@@ -431,21 +540,75 @@ def sync_campaign_actions(
 
         project_map = _load_project_map(config_dir)
 
+    pages = None
+    if selection is not None:
+        if combined and not action_collection_id:
+            raise IdentityError("Combined apply requires an action collection.")
+        if action_collection_id:
+            actions, previous_actions, campaign_summary = deepcopy(
+                (actions, previous_actions, campaign_summary)
+            )
+            pages = _private_action_pages(
+                actions,
+                previous_actions,
+                project_map,
+                action_collection_id,
+                token,
+                version,
+            )
+    return partial(
+        _apply_campaign_actions,
+        actions,
+        campaign_summary,
+        previous_actions,
+        sync_mode,
+        token,
+        version,
+        project_map,
+        action_collection_id,
+        action_is_data_source,
+        campaign_collection_id,
+        campaign_is_data_source,
+        pages,
+    )
+
+
+def _apply_campaign_actions(
+    actions,
+    campaign_summary,
+    previous_actions,
+    sync_mode,
+    token,
+    version,
+    project_map,
+    action_collection_id,
+    action_is_data_source,
+    campaign_collection_id,
+    campaign_is_data_source,
+    pages,
+):
+    results: list[dict] = []
+    external_refs: dict[str, dict] = {}
+    managed_state_drift: list[dict] = []
     if action_collection_id:
         for action in actions:
-            existing = _query_page_by_rich_text_id(
-                action_collection_id,
-                use_data_source=action_is_data_source,
-                property_name="Action ID",
-                property_value=action["action_id"],
-                token=token,
-                version=version,
+            existing = (
+                pages[action["action_id"]]
+                if pages is not None
+                else _query_page_by_rich_text_id(
+                    action_collection_id,
+                    use_data_source=action_is_data_source,
+                    property_name="Action ID",
+                    property_value=action["action_id"],
+                    token=token,
+                    version=version,
+                )
             )
             desired_status = "Open"
             properties = {
                 "Name": _title_value(action["title"]),
                 "Source Type": _select_value("Audit"),
-                "Status": _select_value(desired_status if apply else "Draft"),
+                "Status": _select_value(desired_status),
                 "Action ID": _rich_text_value(action["action_id"]),
                 "Campaign": _select_value(action["campaign_type"]),
             }
@@ -459,12 +622,8 @@ def sync_campaign_actions(
 
             if existing:
                 page_id = existing.get("id")
-                previous_status = (
-                    existing.get("properties", {})
-                    .get("Status", {})
-                    .get("select", {})
-                    .get("name")
-                )
+                status_property = existing.get("properties", {}).get("Status") or {}
+                previous_status = (status_property.get("select") or {}).get("name")
                 response = _notion_request(
                     "PATCH", f"/pages/{page_id}", token, version, body
                 )
@@ -518,13 +677,17 @@ def sync_campaign_actions(
         for action_id, previous in previous_actions.items():
             if action_id in current_action_ids:
                 continue
-            existing = _query_page_by_rich_text_id(
-                action_collection_id,
-                use_data_source=action_is_data_source,
-                property_name="Action ID",
-                property_value=action_id,
-                token=token,
-                version=version,
+            existing = (
+                pages[action_id]
+                if pages is not None
+                else _query_page_by_rich_text_id(
+                    action_collection_id,
+                    use_data_source=action_is_data_source,
+                    property_name="Action ID",
+                    property_value=action_id,
+                    token=token,
+                    version=version,
+                )
             )
             if sync_mode == "append-only":
                 results.append(

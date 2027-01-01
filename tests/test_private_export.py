@@ -358,3 +358,148 @@ def test_existing_destination(private, monkeypatch, tmp_path, ids):
     assert result["errors"] == int(not valid)
     assert result["deduped"] == int(valid)
     assert request.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "maß/Widget",
+        "https://github.com/other/repo/tree/mass/Widget",
+        "https://other/mass/Widget",
+        "mass//Widget",
+        "mass/Widget?x",
+        "other/Widget",
+        "https://github.com/Widget",
+        "Widget//",
+    ],
+)
+def test_private_target_grammar(raw):
+    expected = {"mass/Widget"}
+    run_audit._validate_private_targets(
+        ["widget", "MASS/widget", "https://github.com/mass/Widget/"], expected
+    )
+    with pytest.raises(private_identity.IdentityError):
+        run_audit._validate_private_targets([raw], expected)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {},
+        {"has_more": None},
+        {"has_more": True, "next_cursor": "  "},
+        {"has_more": False, "next_cursor": "extra"},
+    ],
+)
+def test_missing_continuation(monkeypatch, metadata):
+    request = Mock(
+        return_value=Mock(status_code=200, json=lambda: {"results": [], **metadata})
+    )
+    monkeypatch.setattr(notion_sync, "_notion_request", request)
+    with pytest.raises(RuntimeError):
+        notion_sync._query_existing_event_keys("db", "fixture", "version")
+    assert request.call_count == 1
+
+
+@pytest.mark.parametrize("stale", [False, True])
+@pytest.mark.parametrize(
+    "problem",
+    ["foreign", "duplicate", "missing", "failed", "partial", "wrong_key", None],
+)
+def test_action_destination_before_providers(
+    private, tmp_path, monkeypatch, stale, problem
+):
+    from github_repo_auditor import ops_writeback, warehouse
+
+    selection = notion_export.select_export([ROW], SCOPE, targeted=True, campaign=True)
+    action = dict(
+        repo="Widget",
+        repo_full_name="sample/Widget",
+        action_id="check",
+        title="title",
+        campaign_type="audit",
+        body="fixture",
+    )
+    actions = [] if stale else [action]
+    history = {"actions": {"check": action} if stale else {}}
+    dest = "22222222-2222-4222-8222-222222222222"
+    props = {
+        "Local Project": {"relation": [{"id": dest if problem == "foreign" else PAGE}]},
+        "Action ID": {
+            "rich_text": [
+                {"plain_text": "other" if problem == "wrong_key" else "check"}
+            ]
+        },
+    }
+    if problem == "missing":
+        props.pop("Local Project")
+    page = {"id": dest, "properties": props}
+    payload = {
+        "has_more": problem == "partial",
+        "results": [page] * (2 if problem == "duplicate" else 1),
+    }
+    query = Mock(
+        return_value=Mock(
+            status_code=503 if problem == "failed" else 200, json=lambda: payload
+        )
+    )
+    monkeypatch.setattr(notion_sync, "_query_notion_collection", query)
+    monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
+    monkeypatch.setattr(
+        notion_sync,
+        "_load_notion_config",
+        lambda _: {"action_requests_db_id": "actions"},
+    )
+    request = Mock(return_value=Mock(status_code=200))
+    monkeypatch.setattr(notion_sync, "_notion_request", request)
+    monkeypatch.setattr(notion_sync.time, "sleep", lambda _: None)
+    monkeypatch.setattr(warehouse, "load_latest_campaign_state", lambda *_: history)
+    monkeypatch.setattr(
+        ops_writeback, "build_campaign_bundle", lambda *a, **kw: ({}, actions)
+    )
+    monkeypatch.setattr(ops_writeback, "build_writeback_preview", lambda *a, **kw: {})
+    github = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(ops_writeback, "apply_github_writeback", github)
+    args = SimpleNamespace(
+        campaign="audit",
+        writeback_apply=True,
+        writeback_target="all",
+        portfolio_profile="default",
+        collection=None,
+        max_actions=1,
+        campaign_sync_mode="reconcile",
+    )
+    if problem is None:
+        props["Status"] = {"select": None}
+
+        def apply(*a, **kw):
+            assert query.call_count == 1
+            request.assert_not_called()
+            return [], {}, [], []
+
+        github.side_effect = apply
+        monkeypatch.setattr(ops_writeback, "build_action_runs", Mock(return_value=[]))
+        monkeypatch.setattr(ops_writeback, "build_campaign_run", Mock(return_value={}))
+        monkeypatch.setattr(warehouse, "load_campaign_history", Mock(return_value=[]))
+        run_audit._apply_ops_writeback(
+            SimpleNamespace(to_dict=lambda: {}),
+            args,
+            Mock(),
+            tmp_path,
+            selection=selection,
+        )
+        github.assert_called_once()
+        assert request.call_args.args[:2] == ("PATCH", f"/pages/{dest}")
+        assert query.call_count == request.call_count == 1
+        return
+    with pytest.raises(private_identity.IdentityError):
+        run_audit._apply_ops_writeback(
+            SimpleNamespace(to_dict=lambda: {}),
+            args,
+            Mock(),
+            tmp_path,
+            selection=selection,
+        )
+    assert query.call_count == 1
+    github.assert_not_called()
+    request.assert_not_called()

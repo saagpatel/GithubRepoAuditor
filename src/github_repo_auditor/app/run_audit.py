@@ -190,6 +190,29 @@ def _normalize_profile_name(profile_name: str | None) -> str:
     return normalize_scoring_profile(profile_name)
 
 
+def _validate_private_targets(raw_names, expected):
+    from github_repo_auditor.private_identity import IdentityError, _owner, _repo
+
+    qualified = {name.lower() for name in expected}
+    bare = {name.split("/")[-1] for name in qualified}
+    for raw in raw_names:
+        key = raw.strip()
+        if not key.isascii():
+            raise IdentityError("Invalid private target.")
+        url = key.startswith("https://github.com/")
+        parts = key.removeprefix("https://github.com/").removesuffix("/").split("/")
+        if len(parts) == 1 and not url and _repo(parts[0]) and parts[0].lower() in bare:
+            continue
+        if (
+            len(parts) == 2
+            and _owner(parts[0])
+            and _repo(parts[1])
+            and "/".join(parts).lower() in qualified
+        ):
+            continue
+        raise IdentityError("Targeted private export has an unmatched repository.")
+
+
 def _notion_campaign(args) -> bool:
     return bool(
         getattr(args, "campaign", None)
@@ -451,7 +474,12 @@ def _fetch_repo_metadata(
     private = _private_notion_run(args)
     if private:
         login = client.get_authenticated_user()
-        if not login or login.casefold() != args.username.casefold():
+        if (
+            not login
+            or not login.isascii()
+            or not args.username.isascii()
+            or login.casefold() != args.username.casefold()
+        ):
             raise ValueError("Private export needs an authenticated owner inventory.")
     if args.graphql and args.token:
         from github_repo_auditor.graphql_client import bulk_fetch_repos
@@ -998,7 +1026,10 @@ def _apply_ops_writeback(
             operator_snapshot.get("operator_queue", [])
         )
 
-    from github_repo_auditor.notion_sync import sync_campaign_actions
+    from github_repo_auditor.notion_sync import (
+        sync_campaign_actions,
+        prepare_campaign_actions,
+    )
     from github_repo_auditor.ops_writeback import (
         apply_github_writeback,
         build_action_runs,
@@ -1042,6 +1073,17 @@ def _apply_ops_writeback(
     external_refs: dict[str, dict] = {}
     managed_state_drift: list[dict] = []
     if args.writeback_apply and args.writeback_target:
+        prepared = None
+        if selection is not None and _notion_campaign(args):
+            prepared = prepare_campaign_actions(
+                actions,
+                campaign_summary,
+                config_dir=Path("config"),
+                previous_state=previous_state,
+                sync_mode=args.campaign_sync_mode,
+                selection=selection,
+                combined=args.writeback_target == "all",
+            )
         if args.writeback_target in {"github", "all"} and client is not None:
             github_results, github_refs, github_drift, _github_closure_events = (
                 apply_github_writeback(
@@ -1058,14 +1100,18 @@ def _apply_ops_writeback(
             external_refs.update(github_refs)
             managed_state_drift.extend(github_drift)
         if args.writeback_target in {"notion", "all"}:
-            notion_results, notion_refs, notion_drift = sync_campaign_actions(
-                actions,
-                campaign_summary,
-                config_dir=Path("config"),
-                selection=selection,
-                apply=True,
-                previous_state=previous_state,
-                sync_mode=args.campaign_sync_mode,
+            notion_results, notion_refs, notion_drift = (
+                prepared()
+                if prepared
+                else sync_campaign_actions(
+                    actions,
+                    campaign_summary,
+                    config_dir=Path("config"),
+                    selection=selection,
+                    apply=True,
+                    previous_state=previous_state,
+                    sync_mode=args.campaign_sync_mode,
+                )
             )
             results.extend(notion_results)
             external_refs.update(notion_refs)
@@ -1191,7 +1237,9 @@ def _write_report_outputs(
             campaign=_notion_campaign(args),
         )
         if (
-            args.username.casefold() != selection.owner
+            not args.username.isascii()
+            or not report.username.isascii()
+            or args.username.casefold() != selection.owner
             or report.username.casefold() != selection.owner
         ):
             raise IdentityError(
@@ -1710,14 +1758,7 @@ def _run_targeted_audit(
     selected_scope = _export_scope(args, targeted_repos, run_errors)
     merged_scope = _export_scope(args, filtered_repos, run_errors)
     if selected_scope:
-        # A qualified request must not silently match another owner's basename.
-        requested = {n.casefold() for n in selected_scope["expected_repositories"]}
-        for raw in args.repos:
-            key = raw.strip().rstrip("/")
-            if not key or (
-                "/" in key and "/".join(key.split("/")[-2:]).casefold() not in requested
-            ):
-                raise ValueError("Targeted private export has an unmatched repository.")
+        _validate_private_targets(args.repos, selected_scope["expected_repositories"])
     if not targeted_repos:
         print_warning("No repos to audit.")
         return
