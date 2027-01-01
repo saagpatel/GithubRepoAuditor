@@ -302,19 +302,16 @@ def load_latest_portfolio_truth(
             derive_default_attention_cohort,
         )
         from github_repo_auditor.portfolio_truth_validate import (
-            SCHEMA_VERSION,
-            canonicalize_prior_security_truth_payload,
+            canonicalize_truth_snapshot_payload,
             require_bound_prior_security_evidence,
         )
 
-        payload = canonicalize_prior_security_truth_payload(
+        # Only a current snapshot supplies evidence. The prior-format migration is
+        # for publication, because a migrated copy keeps the legacy decisions.
+        payload = canonicalize_truth_snapshot_payload(
             payload, security_max_age_hours=security_max_age_hours
         )
         require_bound_prior_security_evidence(payload)
-        # A legacy envelope validates through a migrated copy, so its own decisions
-        # are not the current derivation. Only current snapshots supply evidence.
-        if payload.get("schema_version") != SCHEMA_VERSION:
-            return None, {}
         # Apply the publication check on the final default-attention cohort.
         derive_default_attention_cohort(
             payload,

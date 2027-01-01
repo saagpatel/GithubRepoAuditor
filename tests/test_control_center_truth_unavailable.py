@@ -145,14 +145,14 @@ def test_weekly_reader_forwards_explicit_freshness_policy(
     path = tmp_path / "portfolio-truth-latest.json"
     path.write_text(json.dumps(local_weekly_truth))
     seen = []
-    validate = portfolio_truth_validate.canonicalize_prior_security_truth_payload
+    validate = portfolio_truth_validate.canonicalize_truth_snapshot_payload
 
     def check(payload, *, security_max_age_hours):
         seen.append(security_max_age_hours)
         return validate(payload, security_max_age_hours=security_max_age_hours)
 
     monkeypatch.setattr(
-        portfolio_truth_validate, "canonicalize_prior_security_truth_payload", check
+        portfolio_truth_validate, "canonicalize_truth_snapshot_payload", check
     )
     assert weekly_command_center.load_latest_portfolio_truth(
         tmp_path, security_max_age_hours=8
@@ -180,7 +180,7 @@ def test_unbound_receipt_backed_prior_evidence_is_rejected(
     (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(unbound))
     monkeypatch.setattr(
         validate,
-        "canonicalize_prior_security_truth_payload",
+        "canonicalize_truth_snapshot_payload",
         lambda payload, **_: payload,
     )
     assert weekly_command_center.load_latest_portfolio_truth(tmp_path) == (None, {})
@@ -247,7 +247,7 @@ def test_weekly_reader_rejects_a_repository_identity_publication_rejects(
     (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(truth))
     # Canonicalization is not what rejects this snapshot: the cohort identity check is.
     monkeypatch.setattr(
-        validate, "canonicalize_prior_security_truth_payload", lambda p, **_: p
+        validate, "canonicalize_truth_snapshot_payload", lambda p, **_: p
     )
     assert weekly_command_center.load_latest_portfolio_truth(tmp_path) == (None, {})
     project["identity"]["repo_full_name"] = "owner/name"
@@ -257,7 +257,7 @@ def test_weekly_reader_rejects_a_repository_identity_publication_rejects(
 
 
 def test_weekly_reader_does_not_treat_a_legacy_envelope_as_current(
-    tmp_path, monkeypatch, local_weekly_truth
+    tmp_path, local_weekly_truth
 ):
     import copy
 
@@ -265,8 +265,11 @@ def test_weekly_reader_does_not_treat_a_legacy_envelope_as_current(
 
     legacy = copy.deepcopy(local_weekly_truth)
     legacy["schema_version"] = "0.11.0"
-    (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(legacy))
-    monkeypatch.setattr(
-        validate, "canonicalize_prior_security_truth_payload", lambda p, **_: p
+    for project in legacy["projects"]:
+        project["derived"].pop("degraded_dimensions", None)
+    # The publication path still migrates this predecessor format.
+    validate.canonicalize_prior_security_truth_payload(
+        legacy, security_max_age_hours=24
     )
+    (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(legacy))
     assert weekly_command_center.load_latest_portfolio_truth(tmp_path) == (None, {})
