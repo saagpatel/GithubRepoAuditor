@@ -10,13 +10,17 @@ from github_repo_auditor import notion_export, notion_sync, private_identity
 from github_repo_auditor.app import run_audit
 
 PAGE = "11111111-1111-4111-8111-111111111111"
-ROW = {"metadata": {"name": "Widget", "full_name": "sample/Widget"}}
+ROW = {
+    "analyzer_results": [{"dimension": "health", "score": 0.5, "details": {}}],
+    "metadata": {"name": "Widget", "full_name": "sample/Widget"},
+}
 SOURCE = "33333333-3333-4333-8333-333333333333"
 SCOPE = frozenset({"sample/widget"})
 
 
 @pytest.fixture
-def private(monkeypatch):
+def private(monkeypatch, tmp_path):
+    monkeypatch.setattr(notion_sync, "_private_lock_root", lambda: tmp_path)
     monkeypatch.setenv("GHRA_IDENTITY_FILE", "fixture")
     selected = Mock(
         return_value={
@@ -398,7 +402,8 @@ def test_bound_event_payload(private, tmp_path, monkeypatch, change):
 
 def test_private_retry_checks_project(private, tmp_path, monkeypatch):
     row = {
-        "metadata": {**ROW["metadata"], "html_url": "https://github.com/foreign/repo"}
+        **ROW,
+        "metadata": {**ROW["metadata"], "html_url": "https://github.com/foreign/repo"},
     }
     selection = notion_export.select_export([row], SCOPE, targeted=True, campaign=False)
     batch = notion_export.export_notion_events(
@@ -784,3 +789,126 @@ def test_private_interruption(monkeypatch):
         ("create", "b"),
         ("update", SOURCE),
     ]
+
+
+def test_batches_ignored(tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    (tmp_path / ".gitignore").write_bytes(
+        (Path(__file__).resolve().parents[1] / ".gitignore").read_bytes()
+    )
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    paths = [
+        "output/.private-audit/events-2026-01-01.json",
+        "custom/.private-audit/.pending-example",
+    ]
+    ignored = subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.excludesFile=/dev/null",
+            "check-ignore",
+            "--no-index",
+            *paths,
+        ],
+        cwd=tmp_path,
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+    assert ignored.stdout.splitlines() == paths
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"degraded_dimensions": ["health"]},
+        {"analyzer_results": []},
+        {"flags": ["analyzer-degraded"]},
+        {
+            "analyzer_results": [
+                {"dimension": "health", "score": 0, "details": {"error": "crash"}}
+            ]
+        },
+    ],
+)
+def test_degraded_before_writes(private, tmp_path, monkeypatch, failure):
+    row = {**ROW, **failure}
+    report = SimpleNamespace(
+        errors=[], username="sample", to_dict=lambda: {"audits": [row]}
+    )
+    args = SimpleNamespace(
+        notion=True, notion_sync=True, campaign=None, username="sample"
+    )
+    write = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(run_audit, "_apply_ops_writeback", write)
+    monkeypatch.setattr(notion_sync, "_notion_request", write)
+    with pytest.raises(private_identity.IdentityError, match="successful analysis"):
+        run_audit._write_report_outputs(
+            report, args, tmp_path, expected_repositories=SCOPE
+        )
+    selection = notion_export.select_export([ROW], SCOPE, targeted=True, campaign=False)
+    with pytest.raises(private_identity.IdentityError, match="successful analysis"):
+        notion_export.export_notion_events(
+            report.to_dict(), tmp_path, selection=selection
+        )
+    write.assert_not_called()
+    assert not (tmp_path / ".private-audit").exists()
+
+
+def test_overlapping_private_sync(private, monkeypatch, tmp_path):
+    selection = notion_export.select_export([ROW], SCOPE, targeted=True, campaign=False)
+    batch = notion_export.export_notion_events(
+        {"audits": [ROW]}, tmp_path, selection=selection
+    )
+
+    def sync():
+        return notion_sync.sync_notion_events(
+            batch["events_path"],
+            selection=batch["batch_selection"],
+            event_payload=batch["event_payload"],
+            connection=(
+                "fixture",
+                {"events_database_id": SOURCE, "notion_version": "2022-06-28"},
+            ),
+        )
+
+    def overlap(*args):
+        with pytest.raises(RuntimeError, match="already active"):
+            sync()
+
+    def query(*args):
+        overlap()
+        return set()
+
+    def update(*args):
+        overlap()
+        return True
+
+    lookup = Mock(side_effect=query)
+    create = Mock(return_value=PAGE)
+    monkeypatch.setattr(notion_sync, "_query_existing_event_keys", lookup)
+    monkeypatch.setattr(notion_sync, "_create_event_page", create)
+    monkeypatch.setattr(notion_sync, "_update_project_fields", update)
+    monkeypatch.setattr(notion_sync.time, "sleep", lambda _: None)
+    assert sync() == {"created": 1, "updated_projects": 1, "deduped": 0, "errors": 0}
+    create.assert_called_once()
+    lookup.assert_called_once()
+    with notion_sync._private_sync_lock():
+        pass
+
+
+def test_private_analyzer_loading(private, tmp_path):
+    from github_repo_auditor.analyzers import load_custom_analyzers
+
+    args = SimpleNamespace(notion=True, skip_clone=False, analyzers_dir=tmp_path)
+    assert not run_audit._use_analyzer_cache(args, 1)
+    with pytest.raises(ValueError, match="No custom"):
+        load_custom_analyzers(tmp_path, strict=True)
+    (tmp_path / "broken.py").write_text("raise ValueError('sensitive')")
+    with pytest.raises(ValueError, match="Custom analyzer failed"):
+        run_audit._analyze_repos(
+            [], args=args, client=Mock(), portfolio_lang_freq={}, custom_weights=None
+        )
+    assert load_custom_analyzers(tmp_path) == []

@@ -582,7 +582,11 @@ def _use_analysis_progress(workers: int) -> bool:
 
 def _use_analyzer_cache(args, workers: int) -> bool:
     """Use the SQLite analyzer cache only for single-worker analysis."""
-    return not getattr(args, "no_analyzer_cache", False) and workers == 1
+    return (
+        not getattr(args, "no_analyzer_cache", False)
+        and workers == 1
+        and not _private_notion_run(args)
+    )
 
 
 def _select_target_repos(
@@ -620,7 +624,9 @@ def _analyze_repos(
 
     extra_analyzers = []
     if getattr(args, "analyzers_dir", None):
-        extra_analyzers = load_custom_analyzers(Path(args.analyzers_dir))
+        extra_analyzers = load_custom_analyzers(
+            Path(args.analyzers_dir), strict=_private_notion_run(args)
+        )
         if extra_analyzers:
             print_info(
                 f"Loaded {len(extra_analyzers)} custom analyzer(s) from {args.analyzers_dir}"

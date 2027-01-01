@@ -14,6 +14,9 @@ def clear_reckoning_overlay_env(
 ) -> None:
     """Private runtime settings must not affect fixture exports."""
     monkeypatch.delenv("GHRA_RECKONING_OVERLAY", raising=False)
+    monkeypatch.setattr(
+        "github_repo_auditor.notion_sync._private_lock_root", lambda: tmp_path
+    )
     # Never the owner's own answers.
     monkeypatch.setenv("GHRA_DECISION_ANSWERS", str(tmp_path / "no-answers.json"))
 

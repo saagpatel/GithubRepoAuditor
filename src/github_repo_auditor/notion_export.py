@@ -209,6 +209,21 @@ class ExportSelection:
 
 
 def _identities(audits: list) -> tuple[tuple[str, str], ...]:
+    for row in audits:
+        results = row.get("analyzer_results", [])
+        if (
+            row.get("degraded_dimensions")
+            or "analyzer-degraded" in row.get("flags", [])
+            or not results
+            or not isinstance(results, list)
+            or any(
+                not isinstance(result, dict)
+                or not isinstance(result.get("details", {}), dict)
+                or "error" in result.get("details", {})
+                for result in results
+            )
+        ):
+            raise IdentityError("Private export requires successful analysis.")
     return tuple(
         (row["metadata"]["name"], row["metadata"]["full_name"]) for row in audits
     )

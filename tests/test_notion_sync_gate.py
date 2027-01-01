@@ -71,6 +71,9 @@ def test_sync_gate_preserves_local_reports(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "github_repo_auditor.notion_sync._private_lock_root", lambda: tmp_path
+    )
     report = AuditReport.from_audits(
         "example",
         [

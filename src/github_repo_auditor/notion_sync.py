@@ -7,6 +7,7 @@ Requires NOTION_TOKEN environment variable and config/notion-config.json.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager, nullcontext
 import sys
 import time
 from pathlib import Path
@@ -337,6 +338,35 @@ def _update_project_fields(
     return False
 
 
+def _private_lock_root() -> Path:
+    import os
+    import pwd
+
+    # One stable namespace per local account, even across checkouts and HOME overrides.
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+@contextmanager
+def _private_sync_lock():
+    """Refuse overlapping local writers. Do not delete or replace the lock directory."""
+    import os
+    import fcntl
+    from github_repo_auditor.notion_export import _check_batch_access
+
+    directory = _private_lock_root() / ".ghra-private-sync"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        _check_batch_access(fd, directory=True)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Private sync already active.") from None
+        yield
+    finally:
+        os.close(fd)
+
+
 def _sync_private_batch(
     events: list[dict],
     existing: set[str],
@@ -426,38 +456,41 @@ def sync_notion_events(
         print("  No events to sync.", file=sys.stderr)
         return {"created": 0, "deduped": 0, "updated_projects": 0, "errors": 0}
 
-    # Query existing event keys for dedup
-    print("  Querying existing audit events...", file=sys.stderr)
-    try:
+    with _private_sync_lock() if selection is not None else nullcontext():
+        # Query existing event keys for dedup
+        print("  Querying existing audit events...", file=sys.stderr)
+        try:
+            if selection is not None:
+                events_db_id = _private_collection(config, token, version)
+            destinations = (
+                {e["eventKey"]: (e["localProjectId"], e["sourceUrl"]) for e in events}
+                if selection
+                else None
+            )
+            existing_keys = _query_existing_event_keys(
+                events_db_id, token, version, destinations
+            )
+        except RuntimeError as exc:
+            print(f"  Refusing Notion creates: {exc}", file=sys.stderr)
+            return {
+                "created": 0,
+                "deduped": 0,
+                "updated_projects": 0,
+                "errors": 1,
+                "skipped": True,
+                "reason": "incomplete existing-event enumeration",
+            }
+        print(f"  Found {len(existing_keys)} existing audit events.", file=sys.stderr)
+
+        created = 0
+        deduped = 0
+        errors = 0
+        updated_projects = 0
+
         if selection is not None:
-            events_db_id = _private_collection(config, token, version)
-        destinations = (
-            {e["eventKey"]: (e["localProjectId"], e["sourceUrl"]) for e in events}
-            if selection
-            else None
-        )
-        existing_keys = _query_existing_event_keys(
-            events_db_id, token, version, destinations
-        )
-    except RuntimeError as exc:
-        print(f"  Refusing Notion creates: {exc}", file=sys.stderr)
-        return {
-            "created": 0,
-            "deduped": 0,
-            "updated_projects": 0,
-            "errors": 1,
-            "skipped": True,
-            "reason": "incomplete existing-event enumeration",
-        }
-    print(f"  Found {len(existing_keys)} existing audit events.", file=sys.stderr)
-
-    created = 0
-    deduped = 0
-    errors = 0
-    updated_projects = 0
-
-    if selection is not None:
-        return _sync_private_batch(events, existing_keys, events_db_id, token, version)
+            return _sync_private_batch(
+                events, existing_keys, events_db_id, token, version
+            )
 
     # Only a confirmed create can supply a subsequent project update.
     created_events: list[dict] = []
