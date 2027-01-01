@@ -503,7 +503,10 @@ def _bind_supplements(entries, supplementary, overrides, *tables):
                 for alias, target in table.items():
                     if target == key:
                         table[alias] = match.canonical_key
-            if key != match.canonical_key:
+            if key != match.canonical_key and not is_qualified(key):
+                match.matchset.add(normalize(key))
+                match.add_alias("supplementary:" + key)
+            elif key != match.canonical_key:
                 if (
                     overrides.setdefault(key, match.canonical_key)
                     != match.canonical_key
@@ -577,7 +580,7 @@ def _build_registry(
     existing_keys = {entry.canonical_key for entry in entries}
     if selected is not None:
         supplementary = _bind_supplements(
-            entries, supplementary, overrides, memory_meta, notion_title_aliases
+            entries, supplementary, overrides, memory_meta
         )
     for supp in supplementary:
         if supp["canonical_key"] in existing_keys:
@@ -689,8 +692,6 @@ def _build_registry(
             return None
         alias_target = title_alias_norm.get(lookup_key(raw))
         if alias_target:
-            if selected is not None and alias_target in by_key:
-                return by_key[alias_target]
             return resolve_entry_direct(alias_target, refuse_ambiguous=refuse_ambiguous)
         return None
 
@@ -877,17 +878,15 @@ def build_index(registry: dict) -> dict:
     direct = norm2entry.copy()
     exact_direct = qualified.copy()
     for raw, target in titles.items():
-        entry = by_key.get(target)
-        if entry is None:
-            if is_qualified(target):
-                entry = exact_direct.get(target.casefold())
-            else:
-                form = normalize(target)
-                entry = (
-                    by_key.get(override_norm[form])
-                    if form in override_norm
-                    else direct.get(form)
-                )
+        if is_qualified(target):
+            entry = exact_direct.get(target.casefold())
+        else:
+            form = normalize(target)
+            entry = (
+                by_key.get(override_norm[form])
+                if form in override_norm
+                else direct.get(form)
+            )
         if entry is not None:
             if is_qualified(raw):
                 if raw.casefold() not in qualified:

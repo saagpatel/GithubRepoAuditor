@@ -894,6 +894,8 @@ def _resolver(truth, selected):
                 raise IdentityError("Duplicate private registry identity.")
             seen_identities.add(effective.casefold())
             by_key[key] = effective
+            if "/" in key and not key.casefold().startswith("supp:"):
+                add(_repo_name(key), effective)
         if isinstance(canonical, str) and "/" in canonical:
             if selected and is_qualified(key):
                 add(identity.get("project_key"), canonical)
@@ -928,7 +930,10 @@ def _resolver(truth, selected):
             canonical = supp_entry.get("repo_full_name") or supp_key_for(canonical)
             if supp_entry.get("repo_full_name"):
                 add(_repo_name(canonical), canonical)
-            prior = by_key.setdefault(supp_entry["canonical_key"], canonical)
+            spelling = supp_entry["canonical_key"]
+            if "/" in spelling and not spelling.casefold().startswith("supp:"):
+                add(_repo_name(spelling), canonical)
+            prior = by_key.setdefault(spelling, canonical)
             if prior.casefold() != canonical.casefold():
                 raise IdentityError("Conflicting private registry identity.")
         if not isinstance(canonical, str) or not canonical:
@@ -946,7 +951,10 @@ def _resolver(truth, selected):
         for raw, key in selected["registry"]["overrides"].items():
             form = _identity_norm(raw, qualified=True)
             if is_qualified(form):
-                add(raw, by_key.get(key))
+                if key in by_key:
+                    add(raw, by_key[key])
+                else:
+                    resolver[form] = ""
             elif form not in explicit:
                 resolver[form] = by_key.get(key) or ""
                 explicit.add(form)
@@ -960,9 +968,7 @@ def _resolver(truth, selected):
     )
     direct = resolver.copy() if selected else resolver
     for raw_title, target in titles.items():
-        canonical = by_key.get(target) or direct.get(
-            _identity_norm(target, qualified=bool(selected))
-        )
+        canonical = direct.get(_identity_norm(target, qualified=bool(selected)))
         if canonical and (
             not selected or _identity_norm(raw_title, qualified=True) not in direct
         ):

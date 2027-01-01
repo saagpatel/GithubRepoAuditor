@@ -297,3 +297,108 @@ def test_title_one_hop(select, monkeypatch, reverse):
     assert reg.resolve("Old", index) is None
     resolver = lint._build_identity_resolver({})
     assert resolver["recent"] == "supp:widget" and "old" not in resolver
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_coalescing_preserves_ambiguity(select, monkeypatch, reverse):
+    d = inputs()
+    d["registry"]["supplementary"][0]["canonical_key"] = "widget"
+    d["registry"]["overrides"] = {}
+    select(d)
+    rows = [
+        project("a", "sample/widget", "First"),
+        project("b", "beta/widget", "Second"),
+    ]
+    truth = dict(projects=rows[::-1] if reverse else rows)
+    monkeypatch.setattr(
+        reg, "_read_notion_projects", lambda *a, **kw: [("Widget", PAGE)]
+    )
+    data = reg.build_project_registry(truth)
+    assert not data["resolution_overrides"]
+    assert all(not e["notion_local_page_id"] for e in data["entries"])
+    index = reg.build_index(data)
+    resolver = lint._build_identity_resolver(truth)
+    for spelling in ("widget", "previous"):
+        assert reg.resolve(spelling, index) is None
+        assert spelling not in resolver
+
+
+def test_override_precedes_title_target(select, monkeypatch):
+    d = sample()
+    d["registry"].update(supplementary=[], overrides={"Widget": "nested/Widget"})
+    select(d)
+    truth = dict(
+        projects=[
+            project("Widget", "alpha/widget"),
+            project("nested/Widget", "beta/widget"),
+        ]
+    )
+    monkeypatch.setattr(
+        reg, "_read_notion_projects", lambda *a, **kw: [("Previous", PAGE)]
+    )
+    data = reg.build_project_registry(truth)
+    assert [
+        x["canonical_key"] for x in data["entries"] if x["notion_local_page_id"]
+    ] == ["nested/Widget"]
+    assert (
+        reg.resolve("Previous", reg.build_index(data))["canonical_key"]
+        == "nested/Widget"
+    )
+    assert lint._build_identity_resolver(truth)["previous"] == "beta/widget"
+    monkeypatch.delenv("GHRA_IDENTITY_FILE")
+    monkeypatch.delenv("GHRA_IDENTITY_SHA256")
+    monkeypatch.setattr(
+        reg,
+        "_registry_policy",
+        lambda *args: (
+            {"Widget": "nested/Widget"},
+            [],
+            {},
+            "v2",
+            {"Previous": "Widget"},
+            {},
+            {},
+        ),
+    )
+    data = reg.build_project_registry(truth)
+    assert [
+        x["canonical_key"] for x in data["entries"] if x["notion_local_page_id"]
+    ] == ["nested/Widget"]
+    assert (
+        reg.resolve("Previous", reg.build_index(data))["canonical_key"]
+        == "nested/Widget"
+    )
+
+
+def test_missing_override_reserves_name(select, monkeypatch):
+    d = sample()
+    d["registry"].update(
+        overrides={"ghost/widget": "missing"},
+        notion_title_aliases={"ghost/widget": "Widget"},
+    )
+    select(d)
+    monkeypatch.setattr(
+        reg, "_read_notion_projects", lambda *a, **kw: [("ghost/widget", PAGE)]
+    )
+    data = reg.build_project_registry({})
+    assert data["entries"][0]["notion_local_page_id"] is None
+    assert reg.resolve("ghost/widget", reg.build_index(data)) is None
+    assert "ghost/widget" not in lint._build_identity_resolver({})
+    assert findings({}, monkeypatch, "ghost/widget")
+
+
+def test_path_key_collision(select):
+    d = sample()
+    d["registry"]["supplementary"] = []
+    select(d)
+    truth = dict(
+        projects=[
+            project("folder/widget", None, "Other"),
+            project("new", "sample/widget"),
+        ]
+    )
+    assert "widget" not in lint._build_identity_resolver(truth)
+    assert (
+        reg.resolve("widget", reg.build_index(reg.build_project_registry(truth)))
+        is None
+    )
