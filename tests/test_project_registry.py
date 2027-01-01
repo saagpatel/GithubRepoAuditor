@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -667,7 +668,13 @@ def test_registry_schema_version_pins_the_published_shape():
         "notion_local",
         "notion_local_ambiguous",
     }
-    assert set(registry["warnings"]) == {"normalized_key_collisions"}
+    # Added keys do not move the version: a 1.1 reader keeps working.
+    assert set(registry["warnings"]) == {
+        "normalized_key_collisions",
+        "cant_tell",
+        "partial_counts",
+        "old_sources",
+    }
 
 
 def test_a_promoted_project_owns_its_notion_row_under_the_shipped_config(
@@ -728,3 +735,159 @@ def test_retired_bridge_store_is_not_read_by_default(tmp_path: Path) -> None:
     config = tmp_path / "overrides.json"
     config.write_text(json.dumps({"sources": {"bridge_db": str(tmp_path / "old.db")}}))
     assert load_source_paths(config)["bridge_db"] == tmp_path / "old.db"
+
+
+def _sources(tmp_path: Path) -> dict[str, Path]:
+    """One readable copy of every source the registry counts from."""
+    bridge = tmp_path / "bridge.db"
+    with sqlite3.connect(bridge) as db:
+        db.execute("CREATE TABLE activity_log(project_name TEXT)")
+        db.execute("CREATE TABLE pending_handoffs(project_name TEXT)")
+        db.execute("INSERT INTO activity_log VALUES('nobody-knows-this')")
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    (memory / "project_nobody.md").write_text("made up\n")
+    notion = tmp_path / "notion.json"
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    notion.write_text(
+        json.dumps({"generated_at": now, "projects": [{"title": "Nobody Row"}]})
+    )
+    return {
+        "bridge_db_path": bridge,
+        "memory_dir": memory,
+        "notion_snapshot_path": notion,
+    }
+
+
+def test_readable_sources_say_nothing_is_missing(tmp_path: Path) -> None:
+    registry = build_project_registry(SNAPSHOT, **_sources(tmp_path))
+
+    assert registry["unmatched"]["bridge"] == ["nobody-knows-this"]
+    assert registry["warnings"]["cant_tell"] == []
+    assert registry["warnings"]["partial_counts"] == []
+    assert registry["warnings"]["old_sources"] == []
+
+
+@pytest.mark.parametrize(
+    ("source", "count"),
+    [
+        ("bridge_db_path", "unmatched.bridge"),
+        ("memory_dir", "unmatched.memory"),
+        ("notion_snapshot_path", "unmatched.notion_local"),
+    ],
+)
+def test_missing_source_is_not_a_plain_zero(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, source: str, count: str
+) -> None:
+    sources = _sources(tmp_path)
+    sources[source] = tmp_path / "gone"
+
+    registry = build_project_registry(SNAPSHOT, **sources)
+
+    assert registry["warnings"]["cant_tell"] == [
+        f"can't tell: could not read {tmp_path / 'gone'}"
+    ]
+    assert registry["warnings"]["partial_counts"] == [count]
+    assert f"could not read {tmp_path / 'gone'}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("source", "count"),
+    [
+        ("bridge_db_path", "unmatched.bridge"),
+        ("notion_snapshot_path", "unmatched.notion_local"),
+    ],
+)
+def test_half_a_source_is_not_a_plain_zero(
+    tmp_path: Path, source: str, count: str
+) -> None:
+    sources = _sources(tmp_path)
+    raw = sources[source].read_bytes()
+    sources[source].write_bytes(raw[: len(raw) // 2])
+
+    registry = build_project_registry(SNAPSHOT, **sources)
+
+    assert registry["warnings"]["partial_counts"] == [count]
+    assert str(sources[source]) in registry["warnings"]["cant_tell"][0]
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs file permissions"
+)
+def test_locked_memory_folder_is_not_a_plain_zero(tmp_path: Path) -> None:
+    sources = _sources(tmp_path)
+    sources["memory_dir"].chmod(0)
+    try:
+        registry = build_project_registry(SNAPSHOT, **sources)
+    finally:
+        sources["memory_dir"].chmod(0o700)
+
+    assert registry["warnings"]["partial_counts"] == ["unmatched.memory"]
+
+
+def test_expired_notion_snapshot_shows_its_date(tmp_path: Path) -> None:
+    sources = _sources(tmp_path)
+    sources["notion_snapshot_path"].write_text(
+        json.dumps(
+            {"generated_at": "2026-10-13T09:00:00Z", "projects": [{"title": "Row"}]}
+        )
+    )
+
+    registry = build_project_registry(SNAPSHOT, **sources)
+
+    assert "dated 2026-10-13" in registry["warnings"]["cant_tell"][0]
+    assert registry["warnings"]["partial_counts"] == ["unmatched.notion_local"]
+
+
+def test_old_source_that_still_reads_shows_its_date(tmp_path: Path) -> None:
+    sources = _sources(tmp_path)
+    stamp = datetime(2026, 10, 13, 12, tzinfo=timezone.utc).timestamp()
+    os.utime(sources["bridge_db_path"], (stamp, stamp))
+
+    registry = build_project_registry(
+        SNAPSHOT, generated_at=datetime(2027, 1, 1, tzinfo=timezone.utc), **sources
+    )
+
+    assert registry["warnings"]["old_sources"][0].endswith("last changed 2026-10-13")
+    assert registry["warnings"]["cant_tell"] == []
+
+
+@pytest.mark.parametrize("damage", [None, '{"sources": {"memory_dir": ', "[]"])
+def test_unreadable_settings_mark_the_counts_partial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str | None
+) -> None:
+    from github_repo_auditor import project_registry as module
+
+    settings = tmp_path / "overrides.json"
+    if damage is not None:
+        settings.write_text(damage)
+    # A private identity policy replaces the file's rules, so a damaged file
+    # used to pass without a word while the default source locations were read.
+    policy = {
+        "overrides": {},
+        "supplementary": [],
+        "memory_meta": {},
+        "notion_projection_policy_schema_version": "notion_projection_policy.v2",
+        "notion_title_aliases": {},
+        "notion_projection_only_rows": {},
+        "notion_truth_shadow_rows": {},
+    }
+    registry = module._build_registry(
+        SNAPSHOT,
+        {"registry": policy},
+        bridge_db_path=None,
+        notion_snapshot_path=None,
+        memory_dir=None,
+        scoring_pageids=None,
+        overrides_config_path=settings,
+        generated_at=None,
+    )
+
+    assert registry["warnings"]["cant_tell"] == [
+        f"can't tell: could not read {settings}"
+    ]
+    assert registry["warnings"]["partial_counts"] == [
+        "unmatched.bridge",
+        "unmatched.memory",
+        "unmatched.notion_local",
+    ]

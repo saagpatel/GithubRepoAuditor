@@ -14,12 +14,17 @@ normalization diverges, plus supplementary entries for operator-OS projects
 the auditor does not track.
 
 Every external source is optional: a missing bridge-db / Notion snapshot /
-memory dir degrades to reduced coverage rather than failing the run.
+memory dir degrades to reduced coverage rather than failing the run. A source
+that was asked for and could not be read is named in ``warnings.cant_tell`` and
+the counts it feeds are listed in ``warnings.partial_counts``, so an empty
+bucket is never taken for "nothing there".
 """
 
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 import sqlite3
 from datetime import datetime, timezone
@@ -32,6 +37,11 @@ from github_repo_auditor.private_identity import (
     has_supp_prefix,
     private_identity,
 )
+
+logger = logging.getLogger(__name__)
+
+# A source that was read but last changed longer ago than this is shown with its date.
+DATED_AFTER_DAYS = 14
 
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
 # when the static page-id map stopped feeding the registry. A reader gating on
@@ -295,10 +305,59 @@ def load_source_paths(config_path: Path | None) -> dict[str, object]:
     }
 
 
-def _read_bridge_names(bridge_db_path: Path | None) -> list[str]:
-    if bridge_db_path is None or not bridge_db_path.exists():
+def _shown(path: Path) -> str:
+    """The path as written into the registry, without the home directory name."""
+    home = os.path.expanduser("~")
+    text = str(path)
+    return "~" + text[len(home) :] if text.startswith(home + os.sep) else text
+
+
+def _cannot(
+    problems: list[tuple[str, str]] | None,
+    count: str,
+    path: Path,
+    detail: str = "",
+) -> None:
+    """Record that ``count`` is incomplete because ``path`` could not be used."""
+    if problems is not None:
+        line = f"can't tell: could not read {_shown(path)}"
+        problems.append((count, f"{line} ({detail})" if detail else line))
+
+
+def _settings_unreadable(config_path: Path | None) -> bool:
+    """True when a named settings file is missing, locked or not a settings object."""
+    if config_path is None:
+        return False
+    try:
+        data = json.loads(config_path.read_text())
+    except (OSError, ValueError):
+        return True
+    return not isinstance(data, dict) or not isinstance(data.get("sources", {}), dict)
+
+
+def _dated_line(path: Path | None, now: datetime, pattern: str = "") -> str | None:
+    """``<file> last changed <date>`` when a source that was read is old."""
+    if path is None:
+        return None
+    try:
+        files = list(path.glob(pattern)) if pattern else [path]
+        newest = max((f.stat().st_mtime for f in files), default=None)
+    except OSError:
+        return None
+    if newest is None or now.timestamp() - newest <= DATED_AFTER_DAYS * 86400:
+        return None
+    changed = datetime.fromtimestamp(newest, timezone.utc).date().isoformat()
+    return f"{_shown(path)} last changed {changed}"
+
+
+def _read_bridge_names(
+    bridge_db_path: Path | None,
+    problems: list[tuple[str, str]] | None = None,
+) -> list[str]:
+    if bridge_db_path is None:
         return []
     try:
+        bridge_db_path.stat()
         uri = f"file:{bridge_db_path}?mode=ro"
         with sqlite3.connect(uri, uri=True) as conn:
             rows = conn.execute(
@@ -306,7 +365,8 @@ def _read_bridge_names(bridge_db_path: Path | None) -> list[str]:
                 "UNION SELECT DISTINCT project_name FROM pending_handoffs"
             ).fetchall()
         return [r[0] for r in rows if r[0]]
-    except sqlite3.Error:
+    except (OSError, sqlite3.Error):
+        _cannot(problems, "unmatched.bridge", bridge_db_path)
         return []
 
 
@@ -314,6 +374,7 @@ def _read_notion_projects(
     notion_snapshot_path: Path | None,
     *,
     now: datetime | None = None,
+    problems: list[tuple[str, str]] | None = None,
 ) -> list[tuple[str, str | None]]:
     """Read ``(title, page_id)`` for every row of a Notion snapshot that is not expired.
 
@@ -332,7 +393,13 @@ def _read_notion_projects(
     costs enrichment rather than a misdirected write, but a snapshot dated past the
     freshness window gives no row at all.
     """
-    if notion_snapshot_path is None or not notion_snapshot_path.exists():
+    if notion_snapshot_path is None:
+        return []
+    count = "unmatched.notion_local"
+    try:
+        notion_snapshot_path.stat()
+    except OSError:
+        _cannot(problems, count, notion_snapshot_path)
         return []
     from github_repo_auditor.portfolio_truth_sources import (
         notion_snapshot_expired,
@@ -346,10 +413,14 @@ def _read_notion_projects(
         try:
             data = json.loads(notion_snapshot_path.read_text())
         except (ValueError, OSError):
+            _cannot(problems, count, notion_snapshot_path)
             return []
         if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
+            _cannot(problems, count, notion_snapshot_path, "no project list")
             return []
         if notion_snapshot_expired(data, now=now):
+            dated = str(data.get("generated_at"))[:10]
+            _cannot(problems, count, notion_snapshot_path, f"dated {dated}, too old")
             return []
         projects = data["projects"]
     rows: list[tuple[str, str | None]] = []
@@ -367,11 +438,22 @@ def _read_notion_projects(
     return rows
 
 
-def _read_memory_slugs(memory_dir: Path | None) -> list[str]:
-    if memory_dir is None or not memory_dir.exists():
+def _read_memory_slugs(
+    memory_dir: Path | None,
+    problems: list[tuple[str, str]] | None = None,
+) -> list[str]:
+    if memory_dir is None:
+        return []
+    try:
+        # listdir, not glob: glob returns nothing for a folder it may not open.
+        names = os.listdir(memory_dir)
+    except OSError:
+        _cannot(problems, "unmatched.memory", memory_dir)
         return []
     return sorted(
-        p.name[len("project_") : -len(".md")] for p in memory_dir.glob("project_*.md")
+        name[len("project_") : -len(".md")]
+        for name in names
+        if name.startswith("project_") and name.endswith(".md")
     )
 
 
@@ -632,6 +714,14 @@ def _build_registry(
         else _registry_policy(overrides_config_path, selected)
     )
     generated_at = generated_at or datetime.now(timezone.utc)
+    problems: list[tuple[str, str]] = []
+    if _settings_unreadable(overrides_config_path):
+        # The source locations fell back to the built-in ones, so any of them
+        # may be the wrong file.
+        for count in ("bridge", "memory", "notion_local"):
+            _cannot(problems, f"unmatched.{count}", overrides_config_path)
+        if selected is None:
+            _cannot(problems, "entry_count", overrides_config_path)
 
     entries: list[_Entry] = [
         _Entry(
@@ -743,7 +833,9 @@ def _build_registry(
     # hand-maintained static map that used to fill the gaps now serves only
     # notion_export's repo-name keyspace and is not read here.
     page_owners = {}
-    for title, page_id in _read_notion_projects(notion_snapshot_path, now=generated_at):
+    for title, page_id in _read_notion_projects(
+        notion_snapshot_path, now=generated_at, problems=problems
+    ):
         form = lookup_key(title)
         if selected is not None and form in projection_only_norm:
             notion_projection_only.append(
@@ -812,7 +904,7 @@ def _build_registry(
 
     memory_orphans: list[dict] = []
     memory_bindings = _bindings(memory_meta) if selected is not None else memory_meta
-    for slug in _read_memory_slugs(memory_dir):
+    for slug in _read_memory_slugs(memory_dir, problems):
         memory_key = binding_form(slug) if selected is not None else slug
         if memory_key in memory_bindings:
             parent = memory_bindings[memory_key]
@@ -834,7 +926,7 @@ def _build_registry(
             memory_orphans.append({"slug": slug, "kind": "unmatched"})
 
     bridge_orphans: list[str] = []
-    for name in _read_bridge_names(bridge_db_path):
+    for name in _read_bridge_names(bridge_db_path, problems):
         entry = resolve_entry(name)
         if entry is not None:
             if name not in entry.bridge_names:
@@ -842,6 +934,18 @@ def _build_registry(
             entry.add_alias(f"bridge:{name}")
         else:
             bridge_orphans.append(name)
+
+    cant_tell = list(dict.fromkeys(line for _, line in problems))
+    old_sources = [
+        line
+        for line in (
+            _dated_line(bridge_db_path, generated_at),
+            _dated_line(memory_dir, generated_at, "project_*.md"),
+        )
+        if line
+    ]
+    for line in cant_tell + old_sources:
+        logger.warning("%s", line)
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -881,6 +985,9 @@ def _build_registry(
         },
         "warnings": {
             "normalized_key_collisions": collisions,
+            "cant_tell": cant_tell,
+            "partial_counts": sorted({count for count, _ in problems}),
+            "old_sources": old_sources,
         },
     }
 
