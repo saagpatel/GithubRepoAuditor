@@ -500,7 +500,10 @@ def test_even_a_matching_digest_hash_cannot_authorize_inconsistent_content(
     assert answers.read_bytes() == before
 
 
-def test_queued_withdrawal_checks_after_lock(answers: Path, digest: dict) -> None:
+@pytest.mark.parametrize("changed", ["report", "answer"])
+def test_queued_withdrawal_checks_after_lock(
+    answers: Path, digest: dict, changed: str
+) -> None:
     from github_repo_auditor import decision_answers as module
 
     give("reject", digest, answers, 1)
@@ -526,9 +529,13 @@ sys.exit(main(sys.argv[1:]))
             )
             assert child.stdout and select.select([child.stdout], [], [], 10)[0]
             assert child.stdout.readline().strip() == "waiting"
-            entries = load_answers(answers)[0]
-            entries[cmd[3]]["outcome"] = "accept"
-            module._write(answers, entries)
+            if changed == "report":
+                report = Path(cmd[cmd.index("--digest") + 1])
+                report.write_bytes(report.read_bytes() + b"\n")
+            else:
+                entries = load_answers(answers)[0]
+                entries[cmd[3]]["outcome"] = "accept"
+                module._write(answers, entries)
             before = answers.read_bytes()
         assert child.wait(timeout=10) == 2
     assert answers.read_bytes() == before
