@@ -84,8 +84,8 @@ def read_rows(help_text: str) -> Iterator[Tuple[str, str]]:
             check()
             heading, below, columns, after = "", [], set(), after or bool(heading)
         elif not heading:  # a footnote, or the text at the top
-            if after and re.match(r"\s*(?:-|[a-z][\w-]*(?: [a-z][\w-]*)*\s{2,}\S)", line):
-                raise NotUnderstood(f"the line {line.strip()!r} after an empty one")
+            if re.match(r"\s*--?\w|.*options:\s*$", line, re.I) or (after and re.match(r"\s*(?:-|[a-z][\w-]*(?: [a-z][\w-]*)*\s{2,}\S)", line)):
+                raise NotUnderstood(f"the line {line.strip()!r} outside of a list")
         elif "\t" in line or re.match(r" \S", line):
             raise NotUnderstood(f"the line {line.strip()!r}")
         elif re.match(r"  \S", line):
@@ -123,19 +123,20 @@ def parse_options(help_text: str) -> Dict[str, dict]:
     return options
 
 
-def parse_usage_args(help_text: str, is_group: bool) -> List[dict]:
+def parse_usage_args(help_text: str) -> Tuple[List[dict], bool]:
+    """The arguments, and whether commands follow: then the line ends in COMMAND [ARGS]..."""
     usage = re.search(r"^Usage:.*(?:\n[ \t]+\S.*)*", help_text, re.M)
     _, found, tail = " ".join(usage.group(0).split()).partition("[OPTIONS]") if usage else ("", "", "")
     if not found:
         raise NotUnderstood("a usage line without [OPTIONS]")
+    words = tail.split()
+    is_group = len(words) > 1 and words[-1] == "[ARGS]..." and words[-2] in ("COMMAND", "[COMMAND]")
     args = []
-    for tok in tail.split():
+    for tok in words[:-2] if is_group else words:
         if not re.fullmatch(r"(?:[A-Z][A-Z0-9_]*|\[[A-Z][A-Z0-9_]*\])(?:\.\.\.)?", tok):
             raise NotUnderstood(f"argument {tok!r}")
-        if tok.strip("[].") in ("COMMAND",) or (is_group and tok.strip("[].") == "ARGS"):
-            continue
         args.append({"name": tok.strip("[].").lower(), "required": not tok.startswith("["), "variadic": tok.endswith("...")})
-    return args
+    return args, is_group
 
 
 def command_paths(help_text: str) -> List[List[str]]:
@@ -179,8 +180,8 @@ def build(version: str) -> dict:
                 if parent is None:
                     raise NotUnderstood(f"{' '.join(path)} is listed without the command it belongs to")
             parent.setdefault("commands", {})
-            is_group = bool(re.search(r"COMMAND\]? \[ARGS\]", text))
-            entry = {"options": parse_options(text), "args": parse_usage_args(text, is_group)}
+            arguments, is_group = parse_usage_args(text)
+            entry = {"options": parse_options(text), "args": arguments}
             below = {tuple([*path, *sub]) for sub in command_paths(text)}
             if tuple(path) not in PASSTHROUGH and not below <= set(map(tuple, paths)):
                 raise NotUnderstood(f"{' '.join(path)} lists commands that --help-all does not")
@@ -191,7 +192,7 @@ def build(version: str) -> dict:
             parent["commands"][path[-1]] = entry
         for cmd_name, flags in HIDDEN_PROBES.items():
             for flag in flags:
-                status, out, said = show_help([cmd_name], [flag])
+                status, out, said = run_mcp_audit(version, tmp, [cmd_name, "--help", flag])  # in this order --help is never the value of the flag
                 known = status == 0 and out == helps[cmd_name]  # the same help as without it
                 if not known and not (status == 2 and re.search(rf"No such option:? '?{re.escape(flag)}(?![\w-])", said)):
                     raise SystemExit(f"error: asking {cmd_name} about {flag} gave no clear answer (status {status}); nothing was written")

@@ -1,7 +1,7 @@
 """Which files are read, and which are left alone."""
 from __future__ import annotations
 
-import stat
+import os
 import tempfile
 import unittest
 import unittest.mock
@@ -15,7 +15,7 @@ class WalkTests(ToolTestCase):
     def test_files_that_may_hold_secrets_are_never_opened(self):
         root = new_folder()
         secret = (
-            ".env", ".env.local", ".ENV", "prod.env", ".envrc", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519_work", "server.pem", "a.KEY", "credentials.json", "google-credentials.json", "client_secret.json", "secrets.yaml", "service-account.json", "service_account.prod.json", "credentials", ".git-credentials", "auth.json", ".yarnrc.yml", ".yarnrc", "id_ed25519.bak", "id_rsa.old", "a.pem.bak", ".env.bak", "x.key.old", "prod.tfvars", "terraform.tfstate", "kubeconfig", ".ssh/config", ".aws/x.txt", "secrets/a.md",
+            ".env", ".env.local", ".ENV", "prod.env", ".envrc", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519_work", "server.pem", "a.KEY", "credentials.json", "google-credentials.json", "client_secret.json", "secrets.yaml", "service-account.json", "service_account.prod.json", "credentials", ".git-credentials", "auth.json", ".yarnrc.yml", ".yarnrc", "id_ed25519.bak", "id_rsa.old", "a.pem.bak", ".env.bak", "x.key.old", "prod.tfvars", "terraform.tfvars.json", "prod.auto.tfvars.json", "a.tfvars.json.bak", "terraform.tfstate", "kubeconfig", ".ssh/config", ".aws/x.txt", "secrets/a.md",
         )
         plain = (".env.example", ".env.sample", "environment.md", "secret-scanning.md", "credentials.md", "keys.md", "src/credentials.py", "secretary.json", "README.md", "README.md.bak", "author.json", "id_card.md")
         for name in (*secret, *plain):
@@ -65,15 +65,30 @@ class WalkTests(ToolTestCase):
         path.write_bytes(b"\xef\xbb\xbf```sh\nuvx a\n```\n")
         self.assertEqual(read_text(path), "```sh\nuvx a\n```\n")
 
-    def test_a_named_pipe_is_never_opened(self):
-        pipe = unittest.mock.Mock()
-        pipe.lstat.return_value = unittest.mock.Mock(st_mode=stat.S_IFIFO | 0o644, st_size=0)
-        self.assertIsNone(read_text(pipe))
-        pipe.read_bytes.assert_not_called()
+    def test_a_named_pipe_is_not_waited_for(self):
+        root, unread = new_folder(), []
+        os.mkfifo(root / "a.md")
+        self.assertEqual([read_text(p, unread) for p in iter_files(root, SKIP_DIRS)], [None])
+        self.assertEqual([why for _, why in unread], ["not a regular file"])
+
+    def test_what_is_swapped_after_the_check(self):
+        """A file or a folder on the way that turns into a link before it is opened."""
+        for swap in ("a/b/c.md", "a/b", "a"):
+            root, secret = new_folder(), new_folder()
+            for place in (root, secret):
+                (place / "a/b").mkdir(parents=True)
+                (place / "a/b/c.md").write_text("uvx a" if place == root else "secret")
+            (found,) = iter_files(root, SKIP_DIRS)
+            self.assertEqual(read_text(found), "uvx a")
+            (root / swap).rename(root / "old")
+            (root / swap).symlink_to(secret / swap)
+            unread: list = []
+            self.assertIsNone(read_text(found, unread), swap)
+            self.assertEqual(len(unread), 1)
 
     def test_skips_dependencies_locks_and_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             (root / "node_modules").mkdir()
             (root / "node_modules" / "x.md").write_text("uvx x")
             (root / "uv.lock").write_text("uvx x")

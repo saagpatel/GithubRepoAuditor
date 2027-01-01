@@ -17,21 +17,21 @@ HELP = {
     ("check", "--help"): "Usage: mcp-audit check [OPTIONS]\n\nOptions:\n  --config PATH  A file\n  --client [cursor|codex]  Which\n  --json  Print JSON\n" + END,
     ("pin", "--help"): "Usage: mcp-audit pin [OPTIONS] NAME\n\nOptions:\n  --add TEXT  Key\n" + END,
 }
-HELP[("check", "--config-only", "--help")] = HELP[("check", "--help")]
+HELP[("check", "--help", "--config-only")] = HELP[("check", "--help")]
 
 
 class SpecTests(ToolTestCase):
     def generate(self, failing: tuple = (), changed: dict | None = None, hidden: dict | None = None) -> tuple[bool, str]:
         """(finished, file text afterwards) when some help calls exit 1 or print something else."""
         texts, hidden = {**HELP, **(changed or {})}, hidden or {}
-        texts[("check", "--config-only", "--help")] = texts[("check", "--help")]
+        texts[("check", "--help", "--config-only")] = texts[("check", "--help")]
 
         def fake(version, workdir, args):
             if tuple(args) in failing:
                 return 1, "", ""
-            if len(args) == 3 and args[1] in hidden:
-                return hidden[args[1]]
-            return (0, texts[tuple(args)], "") if tuple(args) in texts else (2, "", f"Usage: mcp-audit check [OPTIONS]\nError: No such option: {args[1] if len(args) > 1 else args[0]}")
+            if len(args) == 3 and args[2] in hidden:
+                return hidden[args[2]]
+            return (0, texts[tuple(args)], "") if tuple(args) in texts else (2, "", f"Usage: mcp-audit check [OPTIONS]\nError: No such option: {args[-1]}")
 
         out = new_folder() / "spec.json"
         out.write_text("old")
@@ -45,7 +45,7 @@ class SpecTests(ToolTestCase):
         return True, out.read_text()
 
     def test_unclear_answers_about_a_hidden_option(self):
-        for answer in ((0, "", ""), (0, "hello", ""), (2, "", ""), (2, "", "uvx: no network"), (2, "", "Error: No such option: --other"), (2, "", "Error: No such option: --skip-connect-all"), (1, "", "Error: No such option: --skip-connect")):
+        for answer in ((0, "", ""), (0, "hello", ""), (2, "", ""), (2, "", "uvx: no network"), (2, "", "Error: No such option: --other"), (2, "", "Error: Option '--skip-connect' requires an argument."), (2, "", "Error: No such option: --skip-connect-all"), (1, "", "Error: No such option: --skip-connect")):
             self.assertEqual(self.generate(hidden={"--skip-connect": answer}), (False, "old"), answer)
         self.assertTrue(self.generate(hidden={"--skip-connect": (2, "", "Error: No such option '--skip-connect'.")})[0])
 
@@ -53,8 +53,13 @@ class SpecTests(ToolTestCase):
         check = HELP[("check", "--help")]
         two = check.replace("Options:\n", "Input options:\n  --other PATH  A file\n\nOptions:\n")
         self.assertTrue(self.generate(changed={("check", "--help"): two})[0])
-        for odd in (two.replace("  --other", "--other"), check.replace("  --json", "--json"), check + "note\n", two.replace("Input options:", "input options:")):
+        for odd in (two.replace("  --other", "--other"), check.replace("  --json", "--json"), check + "note\n", two.replace("Input options:", "input options:"), two.replace("Input options:", "  Input options:"), two.replace("Input options:\n", "  Input:\n"), two.replace("Input options:\n", "")):
             self.assertEqual(self.generate(changed={("check", "--help"): odd}), (False, "old"), odd)
+
+    def test_an_argument_named_command(self):
+        for usage, args, group in (("COMMAND", ["command"], False), ("COMMAND [ARGS]...", [], True), ("[COMMAND]\n       [ARGS]...", [], True), ("NAME COMMAND\n                  [ARGS]...", ["name"], True), ("[ARGS]...", ["args"], False), ("COMMAND NAME", ["command", "name"], False)):
+            found, is_group = gen_cli_spec.parse_usage_args(f"Usage: mcp-audit pin [OPTIONS] {usage}\n\n  Text.\n")
+            self.assertEqual(([one["name"] for one in found], is_group), (args, group), usage)
 
     def test_a_line_out_of_place(self):
         both = {key: HELP[key].replace("  pin    Pin", "    pin    Pin") for key in (("--help-all",), ("--help",))}
@@ -133,7 +138,7 @@ class SpecTests(ToolTestCase):
                     gen_cli_spec.main([*argv, "--out", str(new_folder() / "x.json")])
 
     def test_any_failed_help_call_keeps_the_old_file(self):
-        for args in (("--help-all",), ("--help",), ("pin", "--help"), ("check", "--config-only", "--help")):
+        for args in (("--help-all",), ("--help",), ("pin", "--help"), ("check", "--help", "--config-only")):
             with self.subTest(args):
                 self.assertEqual(self.generate(failing=(args,)), (False, "old"))
 

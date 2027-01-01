@@ -31,7 +31,7 @@ SKIP_NAMES = {
 SECRET_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "secrets", ".secrets"}
 SECRET_SUFFIXES = {".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".keystore", ".ppk", ".asc", ".gpg", ".kdbx", ".age"}
 _SECRET_NAME = re.compile(
-    r"\.env|\.env\.(?!(?:example|sample|template|dist)$).*|.*\.env|\.envrc|\.(?:npmrc|pypirc|netrc|git-credentials|htpasswd|pgpass)|_netrc|id_(?:rsa|dsa|ecdsa|ed25519)(?:[_.-].*)?|auth\.json|\.yarnrc(?:\.ya?ml)?|\.(?:dockercfg|boto|s3cfg|terraformrc|vault-token|my\.cnf)|.*\.tfvars|.*\.tfstate|rclone\.conf|kubeconfig|(?:.*[._-])?(?:credentials?|secrets?|service[._-]?account)(?:[._-].*)?\.(?:json|ya?ml|toml|ini|txt|env|cfg|conf)|credentials|secrets?",
+    r"\.env|\.env\.(?!(?:example|sample|template|dist)$).*|.*\.env|\.envrc|\.(?:npmrc|pypirc|netrc|git-credentials|htpasswd|pgpass)|_netrc|id_(?:rsa|dsa|ecdsa|ed25519)(?:[_.-].*)?|auth\.json|\.yarnrc(?:\.ya?ml)?|\.(?:dockercfg|boto|s3cfg|terraformrc|vault-token|my\.cnf)|.*\.tfvars(?:\.json)?|.*\.tfstate|rclone\.conf|kubeconfig|(?:.*[._-])?(?:credentials?|secrets?|service[._-]?account)(?:[._-].*)?\.(?:json|ya?ml|toml|ini|txt|env|cfg|conf)|credentials|secrets?",
     re.IGNORECASE,
 )
 
@@ -59,12 +59,13 @@ def why_not(root: Path) -> str:
 
 
 def iter_files(root: Path, skip_dirs: set, unread: Optional[list] = None) -> Iterator[Path]:
-    """Files under root, without those that may hold secrets. Folders that cannot be listed are added to `unread` as (path, reason)."""
+    """Files under root, each by its real path, without those that may hold secrets. Folders that cannot be listed are added to `unread` as (path, reason)."""
     why = "is a link, which is not followed" if root.is_symlink() else why_not(root)
     if why:
         if unread is not None:
             unread.append((str(root), why))
         return
+    root = root.resolve()
     if not root.is_dir():
         yield root
         return
@@ -79,15 +80,34 @@ def iter_files(root: Path, skip_dirs: set, unread: Optional[list] = None) -> Ite
             yield p
 
 
-def read_text(p: Path, unread: Optional[list] = None) -> Optional[str]:
-    """The text of a file; None for a binary one, and for one that cannot be read, which is added to `unread`."""
+_PASS = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))  # a folder may be passed through that may not be listed
+
+
+def _open(path: Path) -> int:
+    """Opened from the top down, one folder after the other, and never through a link: so what was checked is what is read,
+    also when a folder is swapped for a link in between. The path must be one without links."""
+    place = path.absolute()
+    folder = os.open(place.anchor, _PASS | os.O_DIRECTORY)
     try:
-        info = p.lstat()
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError(0, "not a regular file")  # reading a named pipe would wait for ever
-        if info.st_size > MAX_FILE_BYTES:
+        for part in place.parts[1:-1]:
+            inner = os.open(part, _PASS | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = inner
+        return os.open(place.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)  # a named pipe would make it wait
+    finally:
+        os.close(folder)
+
+
+def read_text(p: Path, unread: Optional[list] = None) -> Optional[str]:
+    """The text of a file that iter_files gave; None for a binary one, and for one that cannot be read, which is added to
+    `unread`."""
+    try:
+        with open(_open(p), "rb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise OSError(0, "not a regular file")
+            data = file.read(MAX_FILE_BYTES + 1)
+        if len(data) > MAX_FILE_BYTES:
             raise OSError(0, f"larger than {MAX_FILE_BYTES // 1_000_000} MB")
-        data = p.read_bytes()
     except OSError as exc:
         if unread is not None:
             unread.append((str(p), exc.strerror))

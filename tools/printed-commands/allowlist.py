@@ -144,7 +144,7 @@ def load_allowlist(path: Optional[Path]) -> List[AllowEntry]:
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ConfigError(f"cannot read allowlist {path}: {exc}") from exc
     out = []
-    private = ".private." in Path(path).name  # its entries are only shown by number
+    private = ".private." in Path(path).name.casefold()  # its entries are only shown by number
     for i, e in enumerate(entries):
         try:
             entry = read_entry(e)

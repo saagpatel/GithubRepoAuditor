@@ -66,7 +66,7 @@ class MatchTests(unittest.TestCase):
         self.assertEqual(load_allowlist(path)[0].expired(table), "entry 0 of allowlist.private.json no longer applies")
 
     def test_a_private_file_is_not_quoted(self):
-        for name, private in (("allowlist.private.json", True), ("allowlist.json", False)):
+        for name, private in (("allowlist.private.json", True), ("allowlist.PRIVATE.json", True), ("allowlist.json", False)):
             path = new_folder() / name
             path.write_text(json.dumps({"entries": [{"path": "secret-repo/**", "contains": "a", "reason": "x"}]}))
             self.assertEqual("secret-repo" not in load_allowlist(path)[0].label(), private)
