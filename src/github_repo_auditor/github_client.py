@@ -118,6 +118,96 @@ class GitHubClient:
         response.raise_for_status()
         return response
 
+    def _private_inventory(self) -> list[dict]:
+        """Only accept complete, consecutive pages of the authenticated owner list."""
+        import re
+        from urllib.parse import parse_qs
+
+        url = f"{API_BASE}/user/repos"
+        params = {"per_page": "100", "type": "owner"}
+        page = 1
+        results = []
+        last = None
+        seen = set()
+        probing = False
+        while True:
+            response = self._request(url, {**params, "page": str(page)})
+            rows = response.json()
+            if (
+                response.status_code != 200
+                or not isinstance(rows, list)
+                or len(rows) > 100
+                or (page > 1 and not rows and not probing)
+            ):
+                raise ValueError("Invalid private owner inventory page.")
+            for row in rows:
+                name = row.get("full_name") if isinstance(row, dict) else None
+                if (
+                    not isinstance(name, str)
+                    or not name.isascii()
+                    or name.lower() in seen
+                ):
+                    raise ValueError("Invalid private owner inventory identity.")
+                seen.add(name.lower())
+            results.extend(rows)
+            links = {}
+            header = response.headers.get("Link")
+            if header is not None:
+                for item in header.split(","):
+                    match = re.fullmatch(
+                        r'<([^<>]+)>;\s*rel="(next|last|first|prev)"', item.strip()
+                    )
+                    if (
+                        not match
+                        or match[2] in links
+                        or not match[1].startswith(url + "?")
+                    ):
+                        raise ValueError("Invalid private owner inventory link.")
+                    query = parse_qs(
+                        match[1][len(url) + 1 :],
+                        strict_parsing=True,
+                        keep_blank_values=True,
+                    )
+                    number = query.pop("page", [])
+                    if (
+                        len(number) != 1
+                        or not re.fullmatch("[1-9][0-9]*", number[0])
+                        or query != {k: [v] for k, v in params.items()}
+                    ):
+                        raise ValueError("Invalid private owner inventory parameters.")
+                    links[match[2]] = int(number[0])
+            if probing:
+                if (
+                    rows
+                    or "next" in links
+                    or links.get("first", 1) != 1
+                    or links.get("prev", page - 1) != page - 1
+                    or links.get("last", page - 1) != page - 1
+                ):
+                    raise ValueError("Unverified private owner inventory boundary.")
+                return results
+            if "last" in links:
+                if last is not None and last != links["last"]:
+                    raise ValueError("Private owner inventory changed.")
+                last = links["last"]
+            if (
+                links.get("first", 1) != 1
+                or links.get("prev", page - 1) != page - 1
+                or links.get("next", page + 1) != page + 1
+                or (
+                    last is not None
+                    and (last < page or (last > page) != ("next" in links))
+                )
+                or (page == 1 and links and "next" not in links)
+                or ("next" in links and (len(rows) != 100 or last is None))
+            ):
+                raise ValueError("Inconsistent private owner inventory continuation.")
+            if "next" not in links:
+                if len(rows) < 100:
+                    return results
+                probing = True
+            page += 1
+
     def _paginate(self, url: str, params: dict | None = None) -> list[dict]:
         """Follow pagination via Link headers, collecting all results."""
         results: list[dict] = []
@@ -1396,13 +1486,43 @@ class GitHubClient:
         self,
         username: str,
         on_progress: "Callable[[int, int, str], None] | None" = None,
+        *,
+        fresh_owner_inventory: bool = False,
     ) -> tuple[list[RepoMetadata], list[dict]]:
         """Fetch metadata for all repos, including per-repo language breakdowns.
 
         Returns (metadata_list, errors_list).
         on_progress(current, total, repo_name) — called per repo.
         """
-        raw_repos = self.list_repos(username)
+        if fresh_owner_inventory:
+            # Do not reuse a visibility cache or fall back to the public list.
+            owner = self.get_authenticated_user()
+            if (
+                not owner
+                or not owner.isascii()
+                or not username.isascii()
+                or owner.casefold() != username.casefold()
+            ):
+                raise ValueError(
+                    "Private export needs an authenticated owner inventory."
+                )
+            from github_repo_auditor.private_identity import _owner, _repo
+
+            if not _owner(owner):
+                raise ValueError("Invalid private owner inventory.")
+            raw_repos = self._private_inventory()
+            for row in raw_repos:
+                if (
+                    not _repo(row.get("name"))
+                    or row["full_name"].lower() != f"{owner}/{row['name']}".lower()
+                    or not isinstance(row.get("owner"), dict)
+                    or row["owner"].get("login") != owner
+                ):
+                    raise ValueError("Invalid private owner inventory row.")
+            if not raw_repos:
+                raise ValueError("Empty private owner inventory.")
+        else:
+            raw_repos = self.list_repos(username)
         total = len(raw_repos)
         if not on_progress:
             print(f"Found {total} repos for {username}", file=sys.stderr)
@@ -1430,4 +1550,6 @@ class GitHubClient:
                 logger.warning("Error processing %s: %s", full_name, exc)
                 errors.append({"repo": full_name, "error": str(exc)})
 
+        if fresh_owner_inventory and errors:
+            raise ValueError("Incomplete private owner inventory.")
         return metadata, errors

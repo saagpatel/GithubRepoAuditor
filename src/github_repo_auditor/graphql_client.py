@@ -44,15 +44,23 @@ query($login: String!, $cursor: String) {
 """
 
 
+STRICT_REPOS_QUERY = REPOS_QUERY.replace(
+    "  user(login:", "  viewer { login }\n  user(login:"
+).replace("      pageInfo", "      totalCount\n      pageInfo")
+
+
 def bulk_fetch_repos(
     username: str,
     token: str,
     on_progress: "Callable[[int, int], None] | None" = None,
+    *,
+    require_complete: bool = False,
 ) -> list[dict]:
     """Fetch all repos via GraphQL, returning dicts compatible with REST API format.
 
     Replaces list_repos + get_languages in a single paginated query.
     on_progress(page, repos_so_far) — called per page.
+    require_complete rejects partial results before they can define export scope.
     """
     session = requests.Session()
     session.headers.update(
@@ -64,6 +72,9 @@ def bulk_fetch_repos(
 
     all_repos: list[dict] = []
     cursor: str | None = None
+    total = None
+    identities = set()
+    seen_cursors: set[str] = set()
     page = 0
 
     while True:
@@ -71,18 +82,75 @@ def bulk_fetch_repos(
         variables = {"login": username, "cursor": cursor}
         response = session.post(
             GRAPHQL_URL,
-            json={"query": REPOS_QUERY, "variables": variables},
+            json={
+                "query": STRICT_REPOS_QUERY if require_complete else REPOS_QUERY,
+                "variables": variables,
+            },
             timeout=30,
         )
         response.raise_for_status()
+        if require_complete and response.status_code != 200:
+            raise ValueError("Incomplete GraphQL response.")
         data = response.json()
 
         if "errors" in data:
+            if require_complete:
+                raise ValueError("Incomplete GraphQL repository metadata.")
             logger.warning("GraphQL errors: %s", data["errors"])
             break
 
         repos_data = data["data"]["user"]["repositories"]
         nodes = repos_data["nodes"]
+        page_info = repos_data["pageInfo"]
+        if require_complete:
+            if not isinstance(nodes, list) or not isinstance(
+                page_info.get("hasNextPage"), bool
+            ):
+                raise ValueError("Incomplete GraphQL repository page.")
+            from github_repo_auditor.private_identity import _owner, _repo
+
+            viewer = data["data"].get("viewer")
+            login = viewer.get("login") if isinstance(viewer, dict) else None
+            if (
+                not _owner(username)
+                or not _owner(login)
+                or login.lower() != username.lower()
+            ):
+                raise ValueError("Invalid inventory owner.")
+            count = repos_data.get("totalCount")
+            if (
+                not nodes
+                or len(nodes) > 100
+                or type(count) is not int
+                or (total is not None and count != total)
+            ):
+                raise ValueError("Incomplete GraphQL repository count.")
+            total = count
+            for node in nodes:
+                name = node.get("nameWithOwner") if isinstance(node, dict) else None
+                if (
+                    not isinstance(name, str)
+                    or not name.isascii()
+                    or not _repo(node.get("name"))
+                    or name.lower() != f"{username}/{node['name']}".lower()
+                    or name.lower() in identities
+                ):
+                    raise ValueError("Incomplete GraphQL repository identity.")
+                identities.add(name.lower())
+            if (
+                len(identities) > count
+                or (len(identities) < count) != page_info["hasNextPage"]
+            ):
+                raise ValueError("Incomplete GraphQL repository inventory.")
+            if page_info["hasNextPage"]:
+                following = page_info.get("endCursor")
+                if (
+                    not isinstance(following, str)
+                    or not following.strip()
+                    or following in seen_cursors
+                ):
+                    raise ValueError("Incomplete GraphQL repository pagination.")
+                seen_cursors.add(following)
         if on_progress:
             on_progress(page, len(all_repos) + len(nodes))
         else:
@@ -91,7 +159,6 @@ def bulk_fetch_repos(
         for node in nodes:
             all_repos.append(_map_to_rest_format(node))
 
-        page_info = repos_data["pageInfo"]
         if not page_info["hasNextPage"]:
             break
         cursor = page_info["endCursor"]
