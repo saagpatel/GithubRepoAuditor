@@ -990,6 +990,32 @@ def derive_candidate_cohort(
         for name, status in (repo_status_by_name or {}).items()
         if status.get("source") == "github_api" and status.get("archived") is False
     }
+    # A repository archived on GitHub that is not in the published cohort has no
+    # departure to corroborate, so its live status is applied consistently. Without
+    # this it was a candidate on a day with no receipt for it and left the next
+    # day, once that receipt recorded it as archived, so it entered every second day.
+    # Members of the published cohort keep the receipt-corroborated path above.
+    if prior_security_cohort_repositories is not None:
+        published = set(prior_security_cohort_repositories)
+        for raw_project in context.workspace_projects:
+            status = _select_repo_status_entry(
+                repo_status_by_name or {},
+                raw_project.get("repo_full_name"),
+                raw_project["name"],
+            )
+            if (
+                status is not None
+                and status.get("source") == "github_api"
+                and status.get("archived") is True
+                and raw_project.get("repo_full_name") not in published
+            ):
+                repo_name = (raw_project.get("repo_full_name") or "").rsplit("/", 1)[-1]
+                key = (
+                    repo_name
+                    if repo_name in (repo_status_by_name or {})
+                    else raw_project["name"]
+                )
+                candidate_repo_status_by_name[key] = status
     projects = context.materialize_projects(
         candidate_prior_security_alerts,
         repo_status_lookup=candidate_repo_status_by_name,
