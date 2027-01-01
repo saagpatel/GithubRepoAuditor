@@ -14,6 +14,12 @@ from urllib3.util import Retry
 from github_repo_auditor.cache import ResponseCache
 from github_repo_auditor.http_link_header import next_link_from_header
 from github_repo_auditor.models import RepoMetadata
+from github_repo_auditor.inventory_metadata import (
+    token_auth,
+    validate_audit_row,
+    verify_owner_counts,
+)
+from github_repo_auditor.strict_json import load_unique_json
 
 logger = logging.getLogger(__name__)
 
@@ -95,9 +101,19 @@ class GitHubClient:
             )
             time.sleep(sleep_seconds)
 
-    def _request(self, url: str, params: dict | None = None) -> requests.Response:
+    def _request(
+        self, url: str, params: dict | None = None, *, allow_redirects: bool = True
+    ) -> requests.Response:
         """Make an authenticated request with rate-limit awareness."""
-        response = self.session.get(url, params=params, timeout=30)
+        response = self.session.get(
+            url,
+            params=params,
+            timeout=30,
+            allow_redirects=allow_redirects,
+            **(
+                {"auth": token_auth(self.token, "token")} if not allow_redirects else {}
+            ),
+        )
         self._check_rate_limit(response)
         response.raise_for_status()
         return response
@@ -117,6 +133,123 @@ class GitHubClient:
         self._check_rate_limit(response)
         response.raise_for_status()
         return response
+
+    def _fresh_owner(self) -> tuple[str, int, int]:
+        """Bind this inventory to a fresh, unredirected authenticated response."""
+        from github_repo_auditor.private_identity import _owner
+
+        if self.token:
+            response = self._request(f"{API_BASE}/user", allow_redirects=False)
+            if response.status_code == 200 and not response.history:
+                payload = load_unique_json(response.content)
+                if isinstance(payload, dict) and _owner(payload.get("login")):
+                    public = payload.get("public_repos")
+                    private = payload.get("owned_private_repos")
+                    if (
+                        type(public) is int
+                        and public >= 0
+                        and type(private) is int
+                        and private >= 0
+                    ):
+                        return payload["login"], public, private
+        raise ValueError("Private owner inventory requires fresh authentication.")
+
+    def _private_inventory(self) -> list[dict]:
+        """Only accept complete, consecutive pages of the authenticated owner list."""
+        import re
+        from urllib.parse import parse_qs
+
+        url = f"{API_BASE}/user/repos"
+        params = {"per_page": "100", "type": "owner"}
+        page = 1
+        results = []
+        last = None
+        seen = set()
+        ids = set()
+        probing = False
+        while True:
+            response = self._request(
+                url, {**params, "page": str(page)}, allow_redirects=False
+            )
+            rows = load_unique_json(response.content)
+            if (
+                response.status_code != 200
+                or not isinstance(rows, list)
+                or len(rows) > 100
+                or (page > 1 and not rows and not probing)
+            ):
+                raise ValueError("Invalid private owner inventory page.")
+            for row in rows:
+                name = row.get("full_name") if isinstance(row, dict) else None
+                if (
+                    not isinstance(name, str)
+                    or not name.isascii()
+                    or name.lower() in seen
+                    or type(row.get("id")) is not int
+                    or row["id"] <= 0
+                    or row["id"] in ids
+                ):
+                    raise ValueError("Invalid private owner inventory identity.")
+                seen.add(name.lower())
+                ids.add(row["id"])
+            results.extend(rows)
+            links = {}
+            header = response.headers.get("Link")
+            if header is not None:
+                for item in header.split(","):
+                    match = re.fullmatch(
+                        r'<([^<>]+)>;\s*rel="(next|last|first|prev)"', item.strip()
+                    )
+                    if (
+                        not match
+                        or match[2] in links
+                        or not match[1].startswith(url + "?")
+                    ):
+                        raise ValueError("Invalid private owner inventory link.")
+                    query = parse_qs(
+                        match[1][len(url) + 1 :],
+                        strict_parsing=True,
+                        keep_blank_values=True,
+                    )
+                    number = query.pop("page", [])
+                    if (
+                        len(number) != 1
+                        or not re.fullmatch("[1-9][0-9]*", number[0])
+                        or query != {k: [v] for k, v in params.items()}
+                    ):
+                        raise ValueError("Invalid private owner inventory parameters.")
+                    links[match[2]] = int(number[0])
+            if probing:
+                if (
+                    rows
+                    or "next" in links
+                    or links.get("first", 1) != 1
+                    or links.get("prev", page - 1) != page - 1
+                    or links.get("last", page - 1) != page - 1
+                ):
+                    raise ValueError("Unverified private owner inventory boundary.")
+                return results
+            if "last" in links:
+                if last is not None and last != links["last"]:
+                    raise ValueError("Private owner inventory changed.")
+                last = links["last"]
+            if (
+                links.get("first", 1) != 1
+                or links.get("prev", page - 1) != page - 1
+                or links.get("next", page + 1) != page + 1
+                or (
+                    last is not None
+                    and (last < page or (last > page) != ("next" in links))
+                )
+                or (page == 1 and links and "next" not in links)
+                or ("next" in links and (len(rows) != 100 or last is None))
+            ):
+                raise ValueError("Inconsistent private owner inventory continuation.")
+            if "next" not in links:
+                if len(rows) < 100:
+                    return results
+                probing = True
+            page += 1
 
     def _paginate(self, url: str, params: dict | None = None) -> list[dict]:
         """Follow pagination via Link headers, collecting all results."""
@@ -1396,15 +1529,54 @@ class GitHubClient:
         self,
         username: str,
         on_progress: "Callable[[int, int, str], None] | None" = None,
+        *,
+        fresh_owner_inventory: bool = False,
     ) -> tuple[list[RepoMetadata], list[dict]]:
         """Fetch metadata for all repos, including per-repo language breakdowns.
 
         Returns (metadata_list, errors_list).
         on_progress(current, total, repo_name) — called per repo.
         """
-        raw_repos = self.list_repos(username)
+        if fresh_owner_inventory:
+            # Do not reuse a visibility cache or fall back to the public list.
+            owner, public_count, private_count = self._fresh_owner()
+            if (
+                not owner
+                or not owner.isascii()
+                or not username.isascii()
+                or owner.casefold() != username.casefold()
+            ):
+                raise ValueError(
+                    "Private export needs an authenticated owner inventory."
+                )
+            from github_repo_auditor.private_identity import _owner, _repo
+
+            if not _owner(owner):
+                raise ValueError("Invalid private owner inventory.")
+
+            raw_repos = self._private_inventory()
+            for row in raw_repos:
+                if (
+                    any(
+                        type(row.get(flag)) is not bool
+                        for flag in ("private", "fork", "archived")
+                    )
+                    or row.get("visibility")
+                    != ("private" if row["private"] else "public")
+                    or not _repo(row.get("name"))
+                    or row["full_name"].lower() != f"{owner}/{row['name']}".lower()
+                    or not isinstance(row.get("owner"), dict)
+                    or row["owner"].get("login") != owner
+                ):
+                    raise ValueError("Invalid private owner inventory row.")
+                validate_audit_row(row)
+            if not raw_repos:
+                raise ValueError("Empty private owner inventory.")
+            verify_owner_counts(raw_repos, public_count, private_count)
+        else:
+            raw_repos = self.list_repos(username)
         total = len(raw_repos)
-        if not on_progress:
+        if not on_progress and not fresh_owner_inventory:
             print(f"Found {total} repos for {username}", file=sys.stderr)
 
         metadata: list[RepoMetadata] = []
@@ -1415,7 +1587,7 @@ class GitHubClient:
             full_name = repo_data["full_name"]
             if on_progress:
                 on_progress(i, total, repo_name)
-            else:
+            elif not fresh_owner_inventory:
                 print(
                     f"  [{i}/{total}] Fetching {full_name}...",
                     file=sys.stderr,
@@ -1423,10 +1595,38 @@ class GitHubClient:
 
             try:
                 owner = repo_data["owner"]["login"]
-                languages = self.get_languages(owner, repo_name)
+                if fresh_owner_inventory:
+                    response = self._request(
+                        f"{API_BASE}/repos/{owner}/{repo_name}/languages",
+                        allow_redirects=False,
+                    )
+                    languages = load_unique_json(response.content)
+                    if (
+                        response.status_code != 200
+                        or response.history
+                        or not isinstance(languages, dict)
+                        or any(
+                            not isinstance(key, str)
+                            or not key.strip()
+                            or key != key.strip()
+                            or type(size) is not int
+                            or size < 0
+                            for key, size in languages.items()
+                        )
+                        or len({key.casefold() for key in languages}) != len(languages)
+                        or (
+                            repo_data.get("language") is not None
+                            and repo_data["language"] not in languages
+                        )
+                    ):
+                        raise ValueError("Invalid private language response.")
+                else:
+                    languages = self.get_languages(owner, repo_name)
                 meta = RepoMetadata.from_api_response(repo_data, languages=languages)
                 metadata.append(meta)
             except Exception as exc:
+                if fresh_owner_inventory:
+                    raise ValueError("Incomplete private owner metadata.") from None
                 logger.warning("Error processing %s: %s", full_name, exc)
                 errors.append({"repo": full_name, "error": str(exc)})
 
