@@ -996,25 +996,27 @@ def derive_candidate_cohort(
     # day, once that receipt recorded it as archived, so it entered every second day.
     # Members of the published cohort keep the receipt-corroborated path above.
     if prior_security_cohort_repositories is not None:
-        published = set(prior_security_cohort_repositories)
+        published = {name.casefold() for name in prior_security_cohort_repositories}
+        status_lookup = repo_status_by_name or {}
+        # Statuses are keyed by short name and materialization applies a key to every
+        # project that resolves to it, so a key is used only when none of those
+        # projects is a published member. Repository identities compare ignoring case.
+        projects_by_key: dict[str, list[dict[str, Any]]] = {}
         for raw_project in context.workspace_projects:
-            status = _select_repo_status_entry(
-                repo_status_by_name or {},
-                raw_project.get("repo_full_name"),
-                raw_project["name"],
-            )
+            repo_name = (raw_project.get("repo_full_name") or "").rsplit("/", 1)[-1]
+            key = repo_name if repo_name in status_lookup else raw_project["name"]
+            projects_by_key.setdefault(key, []).append(raw_project)
+        for key, group in projects_by_key.items():
+            status = status_lookup.get(key)
             if (
                 status is not None
                 and status.get("source") == "github_api"
                 and status.get("archived") is True
-                and raw_project.get("repo_full_name") not in published
-            ):
-                repo_name = (raw_project.get("repo_full_name") or "").rsplit("/", 1)[-1]
-                key = (
-                    repo_name
-                    if repo_name in (repo_status_by_name or {})
-                    else raw_project["name"]
+                and all(
+                    (project.get("repo_full_name") or "").casefold() not in published
+                    for project in group
                 )
+            ):
                 candidate_repo_status_by_name[key] = status
     projects = context.materialize_projects(
         candidate_prior_security_alerts,

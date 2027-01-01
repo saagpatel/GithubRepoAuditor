@@ -120,3 +120,46 @@ def test_without_published_cohort_information_nothing_changes(tmp_path):
         repo_status_by_name=LIVE_ARCHIVED,
     ).repositories
     assert cohort == ("d/Alpha",)
+
+
+def _two_owner_context(tmp_path: Path):
+    workspace = tmp_path / "workspace"
+    for folder, owner in (("Alpha", "d"), ("Alpha-other", "other")):
+        project = workspace / folder
+        project.mkdir(parents=True)
+        (project / "README.md").write_text(f"# {folder}\n\nFixture project.\n")
+        subprocess.run(["git", "init"], cwd=project, capture_output=True, check=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", f"https://github.com/{owner}/Alpha.git"],
+            cwd=project,
+            capture_output=True,
+            check=True,
+        )
+    catalog = tmp_path / "portfolio-catalog.yaml"
+    catalog.write_text(CATALOG)
+    return build_materialization_context(
+        workspace_root=workspace,
+        catalog_path=catalog,
+        legacy_registry_path=workspace / "project-registry.md",
+        include_notion=False,
+        now=NOW,
+    )
+
+
+def test_a_live_archive_for_one_owner_never_removes_a_published_same_named_repo(
+    tmp_path,
+):
+    context = _two_owner_context(tmp_path)
+    cohort = derive_candidate_cohort(
+        context,
+        prior_security_alerts_by_name={},
+        prior_security_cohort_repositories=("d/Alpha",),
+        repo_status_by_name=LIVE_ARCHIVED,
+    ).repositories
+    assert "d/Alpha" in cohort
+
+
+def test_published_membership_ignores_the_case_of_the_repository_identity(tmp_path):
+    context = _context(tmp_path)
+    cohort = _cohort(context, prior_alerts={}, prior_final=("D/ALPHA",))
+    assert cohort == ("d/Alpha",)
