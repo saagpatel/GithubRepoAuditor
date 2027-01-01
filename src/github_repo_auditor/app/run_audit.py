@@ -229,14 +229,32 @@ def _private_notion_run(args) -> bool:
     )
 
 
+def _check_private_options(args):
+    from github_repo_auditor.private_identity import IdentityError
+
+    if any(
+        getattr(args, option, False)
+        for option in (
+            "upload_badges",
+            "create_issues",
+            "sync_registry",
+            "writeback_apply",
+        )
+    ):
+        raise IdentityError(
+            "Private export requires destination preflight for external writes."
+        )
+    if getattr(args, "reconcile_cache", False):
+        raise IdentityError("Private export cannot use --reconcile-cache.")
+
+
 def _export_scope(args, repos, errors) -> dict:
     """Freeze fetched identities before analysis, resume filtering or report merging."""
     if not _private_notion_run(args):
         return {}
     from github_repo_auditor.private_identity import IdentityError
 
-    if getattr(args, "reconcile_cache", False):
-        raise IdentityError("Private export cannot use --reconcile-cache.")
+    _check_private_options(args)
     names = frozenset(repo.full_name for repo in repos)
     if errors or not names or len(names) != len(repos):
         raise IdentityError("Incomplete repository metadata for private export.")
@@ -250,6 +268,8 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         should_block_run,
     )
 
+    if _private_notion_run(args):
+        _check_private_options(args)
     if args.preflight_mode != "off":
         preflight = run_diagnostics(
             args, config_inspection=config_inspection, full=False
@@ -270,7 +290,7 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
             "  Set GITHUB_TOKEN or pass --token for private repo access."
         )
 
-    cache = None if args.no_cache else ResponseCache()
+    cache = None if args.no_cache or _private_notion_run(args) else ResponseCache()
     client = GitHubClient(token=args.token, cache=cache)
     output_dir = Path(args.output_dir)
 
@@ -390,10 +410,14 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         )
         report.preflight_summary = getattr(args, "_preflight_summary", {})
         report.runtime_breakdown = runtime_stats
-        _apply_requested_reconciliation(report, args, audits)
+        if not scope:
+            _apply_requested_reconciliation(report, args, audits)
         outputs = _write_report_outputs(
             report, args, output_dir, client=client, cache=cache, **scope
         )
+        if scope:
+            _finish_notion_sync(outputs, args)
+            return
         _print_output_summary(
             f"Audited {report.repos_audited} repos for {report.username}",
             report,
@@ -675,6 +699,12 @@ def _analyze_repos(
             commit_sha=_commit_sha,
             sbom_source=getattr(args, "sbom_source", "lockfile"),
         )
+        if _private_notion_run(args):
+            from github_repo_auditor.analyzers import ALL_ANALYZERS
+
+            expected = sorted(x.name for x in [*ALL_ANALYZERS, *extra_analyzers])
+            if sorted(r.dimension for r in results) != expected:
+                raise ValueError("Incomplete private analyzer set.")
         return score_repo(
             repo_meta,
             results,
@@ -1236,6 +1266,20 @@ def _write_report_outputs(
             raise IdentityError("Private campaigns require destination preflight.")
     if selection and getattr(args, "notion_sync", False):
         raise ValueError("Private sync is unavailable. Use offline export.")
+    if selection:
+        from github_repo_auditor.notion_export import export_notion_events
+
+        _check_private_options(args)
+        batch = export_notion_events(
+            {
+                "audits": event_rows,
+                "generated_at": report.to_dict().get("generated_at", ""),
+            },
+            output_dir,
+            selection=selection,
+        )
+        print_info(f"Private audit batch saved ({batch['event_count']} events).")
+        return batch
     _apply_ops_writeback(report, args, client, output_dir)
     _apply_governance_view_filter(report, args.governance_view)
     if write_json:
@@ -1367,13 +1411,7 @@ def _write_report_outputs(
             sync_notion_events,
         )
 
-        notion_result = export_notion_events(
-            {**report_data, "audits": event_rows}
-            if selection and targeted_export
-            else report_data,
-            output_dir,
-            selection=selection,
-        )
+        notion_result = export_notion_events(report_data, output_dir)
         notion_info = (
             f"\n    {notion_result['events_path']} "
             f"({notion_result['event_count']} events, {len(notion_result['unmapped'])} unmapped)"
@@ -1825,7 +1863,8 @@ def _run_targeted_audit(
     )
     report.preflight_summary = getattr(args, "_preflight_summary", {})
     report.runtime_breakdown = runtime_stats
-    _apply_requested_reconciliation(report, args, merged_audits)
+    if not selected_scope:
+        _apply_requested_reconciliation(report, args, merged_audits)
 
     # Explicit targets own only fresh rows, regardless of retained local history.
     scope = merged_scope
@@ -1840,6 +1879,9 @@ def _run_targeted_audit(
         diff_source=args.diff or existing_report_path,
         **scope,
     )
+    if selected_scope:
+        _finish_notion_sync(outputs, args)
+        return
     _print_output_summary(
         f"Targeted audit: {len(new_audits)} new/updated + {len(kept_audits)} existing = {len(merged_audits)} total",
         report,

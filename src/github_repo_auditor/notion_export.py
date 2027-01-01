@@ -189,6 +189,7 @@ class ExportSelection:
     bindings: tuple[tuple[str, str], ...]
 
     owner: str
+    targeted: bool
     approved_payload: str | None = field(default=None, repr=False)
 
     def checked_events(self, payload: str) -> list[dict]:
@@ -209,20 +210,43 @@ class ExportSelection:
 
 
 def _identities(audits: list) -> tuple[tuple[str, str], ...]:
+    import math
+    from github_repo_auditor.analyzers import ALL_ANALYZERS
+
+    def score(value):
+        return type(value) in (int, float) and 0 <= value <= 1 and math.isfinite(value)
+
+    required = {analyzer.name for analyzer in ALL_ANALYZERS}
     for row in audits:
         results = row.get("analyzer_results", [])
         if (
-            row.get("degraded_dimensions")
+            any(
+                not isinstance(row.get(key), str) or not row[key].strip()
+                for key in ("grade", "completeness_tier")
+            )
+            or not score(row.get("overall_score"))
+            or not score(row.get("interest_score"))
+            or row.get("degraded_dimensions")
             or "analyzer-degraded" in row.get("flags", [])
             or not results
             or not isinstance(results, list)
             or any(
                 not isinstance(result, dict)
+                or not isinstance(result.get("dimension"), str)
+                or not result["dimension"].strip()
+                or not score(result.get("score"))
+                or type(result.get("max_score")) not in (int, float)
+                or not math.isfinite(result["max_score"])
+                or result["max_score"] <= 0
+                or not isinstance(result.get("findings"), list)
                 or not isinstance(result.get("details", {}), dict)
                 or "error" in result.get("details", {})
                 for result in results
             )
         ):
+            raise IdentityError("Private export requires successful analysis.")
+        dimensions = {item["dimension"] for item in results}
+        if len(dimensions) != len(results) or not required.issubset(dimensions):
             raise IdentityError("Private export requires successful analysis.")
     return tuple(
         (row["metadata"]["name"], row["metadata"]["full_name"]) for row in audits
@@ -247,6 +271,7 @@ def select_export(
             if name.casefold() in pages
         ),
         private["owner"].casefold(),
+        targeted,
     )
 
 
@@ -279,7 +304,7 @@ def _publish_private_batch(directory: Path, date: str, payload: str) -> Path:
         raise IdentityError("Invalid private export date.")
     folder = directory / ".private-audit"
     folder.mkdir(mode=0o700, exist_ok=True)
-    target = f"events-{date}.json"
+    target = f"events-{date}-{secrets.token_hex(16)}.json"
     fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         _check_batch_access(fd, directory=True)
@@ -345,7 +370,15 @@ def export_notion_events(
     output = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "version": 1,
-        **({"private_selection": True} if selection else {}),
+        **(
+            {
+                "private_selection": True,
+                "scope": "targeted" if selection.targeted else "full",
+                "repositories": [full for _, full in selection.identities],
+            }
+            if selection
+            else {}
+        ),
         "events": events,
         "unmapped_repos": unmapped,
         "stats": {

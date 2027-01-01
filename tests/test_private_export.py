@@ -9,9 +9,24 @@ import pytest
 from github_repo_auditor import notion_export, notion_sync, private_identity
 from github_repo_auditor.app import run_audit
 
+from github_repo_auditor.analyzers import ALL_ANALYZERS
+
 PAGE = "11111111-1111-4111-8111-111111111111"
 ROW = {
-    "analyzer_results": [{"dimension": "health", "score": 0.5, "details": {}}],
+    "analyzer_results": [
+        {
+            "dimension": a.name,
+            "score": 0.5,
+            "max_score": 1,
+            "findings": [],
+            "details": {},
+        }
+        for a in ALL_ANALYZERS
+    ],
+    "grade": "C",
+    "completeness_tier": "functional",
+    "overall_score": 0.5,
+    "interest_score": 0.5,
     "metadata": {"name": "Widget", "full_name": "sample/Widget"},
 }
 SOURCE = "33333333-3333-4333-8333-333333333333"
@@ -20,6 +35,10 @@ SCOPE = frozenset({"sample/widget"})
 
 @pytest.fixture
 def private(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "github_repo_auditor.linux_publication_mount.require_linux_mount",
+        lambda *a, **kw: None,
+    )
     monkeypatch.setenv("GHRA_IDENTITY_FILE", "fixture")
     selected = Mock(
         return_value={
@@ -360,3 +379,84 @@ def test_private_offline_only(private, tmp_path, monkeypatch):
     with pytest.raises(private_identity.IdentityError, match="Private sync"):
         notion_sync.sync_notion_events(tmp_path / "unused")
     write.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "name", ["upload_badges", "create_issues", "sync_registry", "writeback_apply"]
+)
+def test_refuse_external_options(private, monkeypatch, name):
+    fetch = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(run_audit, "_fetch_repo_metadata", fetch)
+    args = SimpleNamespace(notion=True, **{name: True})
+    with pytest.raises(private_identity.IdentityError, match="external writes"):
+        run_audit._run_main_audit_cycle(args, None)
+    fetch.assert_not_called()
+
+
+def test_private_output_isolated(private, tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        run_audit, "_apply_ops_writeback", Mock(side_effect=AssertionError)
+    )
+    root = tmp_path / "custom"
+    other = {**ROW, "metadata": {"name": "other", "full_name": "sample/other"}}
+
+    def publish(rows, targeted):
+        report = SimpleNamespace(
+            username="sample",
+            errors=[],
+            to_dict=lambda: {"audits": rows, "generated_at": "2026-01-01"},
+        )
+        return run_audit._write_report_outputs(
+            report,
+            SimpleNamespace(
+                notion=True, notion_sync=False, campaign=None, username="sample"
+            ),
+            root,
+            expected_repositories=frozenset(r["metadata"]["full_name"] for r in rows),
+            targeted_export=targeted,
+        )["events_path"]
+
+    old = os.umask(0)
+    try:
+        full = publish([ROW, other], False)
+        before = full.read_bytes()
+        mapped = publish([ROW], True)
+        unmapped = publish([other], True)
+    finally:
+        os.umask(old)
+    assert full.read_bytes() == before and json.loads(before)["scope"] == "full"
+    assert json.loads(mapped.read_bytes())["scope"] == "targeted"
+    assert json.loads(unmapped.read_bytes())["events"] == []
+    assert len({full, mapped, unmapped}) == 3
+    assert {p for p in tmp_path.rglob("*") if p.is_file()} == {full, mapped, unmapped}
+    for p in (full, mapped, unmapped):
+        assert p.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "grade",
+        "interest_score",
+        "overall_score",
+        "completeness_tier",
+        "partial",
+        "nan",
+        "duplicate",
+    ],
+)
+def test_missing_analysis(private, key):
+    row = dict(ROW)
+    if key == "partial":
+        row["analyzer_results"] = ROW["analyzer_results"][:-1]
+    elif key == "duplicate":
+        row["analyzer_results"] = ROW["analyzer_results"] * 2
+    elif key == "nan":
+        row["overall_score"] = float("nan")
+    else:
+        del row[key]
+    with pytest.raises(private_identity.IdentityError, match="successful analysis"):
+        notion_export.select_export([row], SCOPE, targeted=True, campaign=False)
