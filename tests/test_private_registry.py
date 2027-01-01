@@ -35,7 +35,12 @@ def findings(truth, monkeypatch, *names):
         lint,
         "_read_emitted_identities",
         lambda **kw: [
-            dict(value=n, source="bridge", field="canonical_key", artifact="fixture")
+            dict(
+                value=n,
+                source="bridge",
+                field="canonical_key",
+                artifact="private-marker/fixture.sqlite",
+            )
             for n in names
         ],
     )
@@ -73,7 +78,7 @@ def test_private_registry_roundtrip(select, tmp_path, monkeypatch):
     assert findings(truth, monkeypatch, "unknown/widget")
 
 
-def test_private_projection_and_redaction(select, monkeypatch):
+def test_private_projection_and_redaction(select, monkeypatch, capsys):
     d = inputs()
     d["registry"]["notion_projection_only_rows"] = {"Excluded": "fixture"}
     select(d)
@@ -82,7 +87,17 @@ def test_private_projection_and_redaction(select, monkeypatch):
     )
     result = findings({}, monkeypatch, "Excluded", "legacy", "private-unmatched")
     assert len(result) == 2
-    text = json.dumps([f.to_dict() for f in result])
+    report = lint.SeamLintResult(
+        lint.datetime.now(lint.UTC), "fixture", 1, tuple(result)
+    )
+    lint._print_text_summary(report)
+    captured = capsys.readouterr()
+    text = (
+        json.dumps([report.to_dict(), lint.build_worklist_payload(report)])
+        + captured.out
+        + captured.err
+    )
+    assert "private-marker" not in text and "fixture.sqlite" not in text
     assert "sample/widget" not in text and "private-unmatched" not in text
     assert not findings({}, monkeypatch, "Excluded")
 
@@ -402,3 +417,87 @@ def test_path_key_collision(select):
         reg.resolve("widget", reg.build_index(reg.build_project_registry(truth)))
         is None
     )
+
+
+@pytest.mark.parametrize("promoted", [False, True])
+def test_promoted_path_leaf(select, monkeypatch, promoted):
+    d = inputs()
+    d["registry"]["supplementary"][0].update(
+        canonical_key="archive/widget", repo_full_name="sample/renamed"
+    )
+    d["registry"]["overrides"] = {}
+    select(d)
+    rows = [project("b", "beta/widget", "Other")]
+    if promoted:
+        rows.append(project("new", "sample/renamed", "New"))
+    truth = dict(projects=rows)
+    monkeypatch.setattr(
+        reg, "_read_notion_projects", lambda *a, **kw: [("Widget", PAGE)]
+    )
+    data = reg.build_project_registry(truth)
+    assert all(not e["notion_local_page_id"] for e in data["entries"])
+    index = reg.build_index(json.loads(json.dumps(data)))
+    assert reg.resolve("Widget", index) is None
+    assert reg.resolve("archive/widget", index)["canonical_key"] == (
+        "new" if promoted else "archive/widget"
+    )
+    resolver = lint._build_identity_resolver(truth)
+    assert "widget" not in resolver and resolver["archive/widget"] == "sample/renamed"
+
+
+def test_projection_excludes_before_binding(select, monkeypatch):
+    d = sample()
+    d["registry"].update(
+        supplementary=[],
+        notion_projection_only_rows={"app": "shell", "first/library": "demo"},
+    )
+    select(d)
+    truth = dict(
+        projects=[
+            project("app", "team/app", "App"),
+            project("lib", "second/library", "Library"),
+        ]
+    )
+    monkeypatch.setattr(
+        reg,
+        "_read_notion_projects",
+        lambda *a, **kw: [
+            ("App", PAGE),
+            ("first/library", PAGE),
+            ("second/library", OTHER),
+        ],
+    )
+    data = reg.build_project_registry(truth)
+    assert {e["canonical_key"]: e["notion_local_page_id"] for e in data["entries"]} == {
+        "app": None,
+        "lib": OTHER,
+    }
+    assert {row["title"] for row in data["projection_only"]["notion_local"]} == {
+        "App",
+        "first/library",
+    }
+    assert not findings(truth, monkeypatch, "first/library", "second/library")
+    assert findings(truth, monkeypatch, "third/library")
+
+
+@pytest.mark.parametrize("supplement", [False, True])
+def test_display_does_not_authorize_owner(select, monkeypatch, supplement):
+    d = inputs()
+    d["registry"]["supplementary"][0].update(
+        display_name="other/gadget", repo_full_name="sample/renamed"
+    )
+    rows = []
+    if not supplement:
+        d["registry"]["supplementary"] = []
+        rows.append(project("new", "sample/renamed", "other/gadget"))
+    select(d)
+    truth = dict(projects=rows)
+    monkeypatch.setattr(
+        reg, "_read_notion_projects", lambda *a, **kw: [("other/gadget", PAGE)]
+    )
+    data = reg.build_project_registry(truth)
+    assert not data["entries"][0]["notion_local_page_id"]
+    index = reg.build_index(data)
+    assert reg.resolve("other/gadget", index) is None and reg.resolve("gadget", index)
+    resolver = lint._build_identity_resolver(truth)
+    assert "other/gadget" not in resolver and resolver["gadget"] == "sample/renamed"

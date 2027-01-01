@@ -31,6 +31,7 @@ from github_repo_auditor.project_registry import (
     DEFAULT_NOTION_TITLE_ALIASES,
     IDENTITY_ALIAS_MAP,
     IDENTITY_ALIAS_MAP_DEPRECATES_AFTER,
+    _bare,
     _registry_policy,
     is_qualified,
     normalize,
@@ -831,7 +832,7 @@ def _check_identity_resolution(
         return [
             SeamLintFinding(
                 check=finding.check,
-                artifact=finding.artifact,
+                artifact="identity-store" if selected else finding.artifact,
                 violation=finding.violation,
                 detail=summary.strip() if selected else f"{finding.detail};{summary}",
             )
@@ -870,6 +871,10 @@ def _resolver(truth, selected):
         ):
             resolver[form] = ""
 
+    def display(row):
+        name = row.get("display_name")
+        return _bare(name) if selected and isinstance(name, str) else name
+
     by_key = {}
     seen_identities = set()
     aliases = selected["aliases"] if selected else IDENTITY_ALIAS_MAP
@@ -900,7 +905,7 @@ def _resolver(truth, selected):
             if selected and is_qualified(key):
                 add(identity.get("project_key"), canonical)
             for value in (
-                identity.get("display_name"),
+                display(identity),
                 identity.get("repo_full_name"),
                 _repo_name(canonical),
             ):
@@ -915,7 +920,7 @@ def _resolver(truth, selected):
             project_key = identity.get("project_key")
             supp = supp_key_for(project_key if isinstance(project_key, str) else None)
             if supp:
-                for value in (identity.get("display_name"), project_key, supp):
+                for value in (display(identity), project_key, supp):
                     add(value, supp)
     # Supplementary registry projects (operator-OS projects the auditor's
     # portfolio-truth does not track) must come from the same operator-owned
@@ -939,7 +944,7 @@ def _resolver(truth, selected):
         if not isinstance(canonical, str) or not canonical:
             continue
         for value in (
-            supp_entry.get("display_name"),
+            display(supp_entry),
             supp_entry.get("repo_full_name"),
             supp_entry.get("canonical_key"),
             canonical,

@@ -503,10 +503,10 @@ def _bind_supplements(entries, supplementary, overrides, *tables):
                 for alias, target in table.items():
                     if target == key:
                         table[alias] = match.canonical_key
-            if key != match.canonical_key and not is_qualified(key):
-                match.matchset.add(normalize(key))
+            if key != match.canonical_key and (leaf := _bare(key)):
+                match.matchset.add(leaf)
                 match.add_alias("supplementary:" + key)
-            elif key != match.canonical_key:
+            if key != match.canonical_key and is_qualified(key):
                 if (
                     overrides.setdefault(key, match.canonical_key)
                     != match.canonical_key
@@ -655,7 +655,7 @@ def _build_registry(
     title_alias_norm = {
         lookup_key(raw): target for raw, target in notion_title_aliases.items()
     }
-    projection_only_norm = {normalize(raw): raw for raw in notion_projection_only_rows}
+    projection_only_norm = {lookup_key(raw): raw for raw in notion_projection_only_rows}
 
     # Normalized forms two or more distinct projects share. The index keeps the
     # first and shadows the rest, so an implicit lookup on one of these forms
@@ -703,6 +703,15 @@ def _build_registry(
     # notion_export's repo-name keyspace and is not read here.
     page_owners = {}
     for title, page_id in _read_notion_projects(notion_snapshot_path, now=generated_at):
+        form = lookup_key(title)
+        if selected is not None and form in projection_only_norm:
+            notion_projection_only.append(
+                {
+                    "title": title,
+                    "reason": notion_projection_only_rows[projection_only_norm[form]],
+                }
+            )
+            continue
         entry = resolve_entry(title, refuse_ambiguous=True)
         if entry is not None:
             entry.notion_local_title = title
@@ -721,15 +730,13 @@ def _build_registry(
                         raise IdentityError("Conflicting verified page bindings.")
                 entry.notion_local_page_id = page_id
             entry.add_alias(f"notion:{title}")
-        elif normalize(title) in collision_norms:
+        elif form in collision_norms:
             notion_ambiguous.append(
                 {
                     "title": title,
-                    "normalized_form": normalize(title),
+                    "normalized_form": form,
                     "candidates": sorted(
-                        e.canonical_key
-                        for e in entries
-                        if normalize(title) in e.matchset
+                        e.canonical_key for e in entries if form in e.matchset
                     ),
                     "reason": (
                         "Two or more distinct projects share this normalized form, so no "
@@ -738,14 +745,12 @@ def _build_registry(
                     ),
                 }
             )
-        elif normalize(title) in projection_only_norm:
+        elif form in projection_only_norm:
             notion_projection_only.append(
                 {
                     "title": title,
                     "reason": notion_projection_only_rows.get(title)
-                    or notion_projection_only_rows.get(
-                        projection_only_norm[normalize(title)]
-                    )
+                    or notion_projection_only_rows.get(projection_only_norm[form])
                     or "",
                 }
             )
@@ -856,10 +861,9 @@ def build_index(registry: dict) -> dict:
             forms.add(normalize(_repo_base(entry["repo_full_name"])))
         for alias in entry.get("aliases", []):
             spelling = _strip_alias_prefix(alias)
-            if not is_qualified(spelling) and (
-                alias.startswith("supplementary:")
-                or normalize(spelling) not in title_forms
-            ):
+            if alias.startswith("supplementary:"):
+                forms.add(_bare(spelling))
+            elif not is_qualified(spelling) and normalize(spelling) not in title_forms:
                 forms.add(normalize(spelling))
         for form in forms:
             if form:
