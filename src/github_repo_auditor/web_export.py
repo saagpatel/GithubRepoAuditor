@@ -176,7 +176,7 @@ def _render_html(
         "score_history": _html_history(report_data.get("score_history"), history_names)
         or {},
     }
-    if diff_data is not None:
+    if diff_data:
         # Aggregate counts describe the supplied report comparison. Filtering
         # owner-specific rows must not turn recorded events into zero counts.
         html_report["run_change_counts"] = build_run_change_counts(diff_data)
@@ -336,17 +336,23 @@ def _html_risk_posture(posture: dict, unsafe_anchors: set[str]) -> dict:
 
 def _html_history_names(report: dict, unsafe_anchors: set[str]) -> dict[str, str]:
     """Map verified full identities to unique current names for HTML history."""
-    names = {}
+    names: dict[str, str] = {}
+    duplicated: set[str] = set()
     for audit in report.get("audits", []):
         metadata = audit.get("metadata") or {}
         name = metadata.get("name") or ""
         full_name = html_identity_label(metadata)
-        if (
-            name
-            and not ambiguous_html_name(name, unsafe_anchors)
-            and full_name != "Identity unavailable"
-        ):
-            names[full_name.casefold()] = name
+        if not name or full_name == "Identity unavailable":
+            continue
+        key = full_name.casefold()
+        if key in names:
+            duplicated.add(key)
+        # A shared short name only makes its anchor unsafe. The full identity still
+        # establishes which audited row a qualified history or comparison belongs to,
+        # so that row is shown under its full name instead of being dropped.
+        names[key] = full_name if ambiguous_html_name(name, unsafe_anchors) else name
+    for key in duplicated:
+        del names[key]
     return names
 
 
@@ -398,24 +404,44 @@ def _html_diff(diff: dict | None, names: dict[str, str]) -> dict | None:
         rows = []
         unattributed = []
         for item in diff[section]:
-            full_name = (
-                item.get("full_name")
-                or item.get("repo_full_name")
-                or item.get("name")
-                or item.get("repo")
-                or ""
-            )
-            name = (
-                names.get(full_name.casefold()) if isinstance(full_name, str) else None
-            )
-            supplied_name = item.get("name") or item.get("repo")
-            if name and (
-                not supplied_name
-                or (
-                    isinstance(supplied_name, str)
-                    and supplied_name.casefold()
-                    in {name.casefold(), full_name.casefold()}
+            qualified = {
+                value.casefold()
+                for value in (item.get("full_name"), item.get("repo_full_name"))
+                if isinstance(value, str) and value
+            }
+            if len(qualified) > 1:
+                # Contradictory owner fields cannot attribute the change to any row.
+                full_name, name = "", None
+            else:
+                full_name = (
+                    next(iter(qualified))
+                    if qualified
+                    else next(
+                        (
+                            value
+                            for value in (item.get("name"), item.get("repo"))
+                            if isinstance(value, str) and value
+                        ),
+                        "",
+                    )
                 )
+                name = names.get(full_name.casefold())
+            supplied = [
+                value for value in (item.get("name"), item.get("repo")) if value
+            ]
+            allowed = (
+                {
+                    name.casefold(),
+                    name.rsplit("/", 1)[-1].casefold(),
+                    full_name.casefold(),
+                }
+                if name
+                else set()
+            )
+            supplied_name = supplied[0] if supplied else None
+            if name and all(
+                isinstance(value, str) and value.casefold() in allowed
+                for value in supplied
             ):
                 rows.append({**item, "name": name})
             elif section == "repo_changes" and isinstance(supplied_name, str):
@@ -426,6 +452,15 @@ def _html_diff(diff: dict | None, names: dict[str, str]) -> dict | None:
         if len(rows) != len(diff[section]):
             result["html_history_unavailable"] = True
     return result
+
+
+def _verified_change_names(diff: dict | None) -> set[str]:
+    """Names of rows that the comparison attributed to an audited owner."""
+    return {
+        item.get("name")
+        for section in ("repo_changes", "tier_changes", "score_changes")
+        for item in (diff or {}).get(section, [])
+    }
 
 
 def _risk_posture_section(risk_posture: dict) -> str:
@@ -870,7 +905,7 @@ def _weekly_review_pack_section(
     aggregate_diff: dict | None = None,
 ) -> str:
     weekly_pack = build_weekly_review_pack(report_data, diff_data)
-    if aggregate_diff is not None:
+    if aggregate_diff:
         weekly_pack["run_change_summary"] = build_run_change_summary(aggregate_diff)
     story_blocks = _weekly_story_blocks(weekly_pack)
     operator_focus_blocks = _operator_focus_blocks(weekly_pack)
@@ -906,9 +941,7 @@ def _weekly_review_pack_section(
         )
 
     repo_cards = []
-    verified_changes = {
-        item.get("name") for item in (diff_data or {}).get("repo_changes", [])
-    }
+    verified_changes = _verified_change_names(diff_data)
     for briefing in weekly_pack.get("repo_briefings", [])[:3]:
         if briefing.get("repo") not in verified_changes:
             briefing = {
@@ -1276,9 +1309,7 @@ def _repo_drilldown_section(
         current_state = briefing.get("current_state", {})
         why = briefing.get("why_this_repo_looks_this_way", {})
         changed = briefing.get("what_changed", {})
-        if name not in {
-            item.get("name") for item in (diff_data or {}).get("repo_changes", [])
-        }:
+        if name not in _verified_change_names(diff_data):
             changed = {
                 **changed,
                 "last_movement": "Owner-bound history unavailable.",

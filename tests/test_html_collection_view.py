@@ -340,3 +340,86 @@ def test_legacy_tier_changes_keep_portfolio_counts_without_owner_attribution(
         in run
     )
     assert "Owner-bound history unavailable" in run
+
+
+def _shared_service_report():
+    report = fixture_report().to_dict()
+    assert {a["metadata"]["full_name"] for a in report["audits"]} == {
+        "alpha/service",
+        "beta/service",
+    }
+    return report
+
+
+def _change(**fields):
+    return {"delta": 0.4, "old_tier": "wip", "new_tier": "functional", **fields}
+
+
+def test_shared_short_name_keeps_qualified_history_and_comparison_for_that_owner():
+    from github_repo_auditor.web_export import (
+        _html_diff,
+        _html_history,
+        _html_history_names,
+    )
+
+    report = _shared_service_report()
+    names = _html_history_names(report, {"service"})
+    assert names == {"alpha/service": "alpha/service", "beta/service": "beta/service"}
+    history = {"alpha/service": [0.3, 0.7], "gamma/other": [0.1]}
+    assert _html_history(history, names) == {"alpha/service": [0.3, 0.7]}
+    diff = {"repo_changes": [_change(name="service", full_name="alpha/service")]}
+    result = _html_diff(diff, names)
+    assert [row["name"] for row in result["repo_changes"]] == ["alpha/service"]
+    assert "html_history_unavailable" not in result
+    html = _render_html(report, diff_data=diff)
+    run = html.split("<h2>Run Changes</h2>", 1)[1].split("<h2>", 1)[0]
+    assert "alpha/service" in run
+    assert "beta/service" not in run
+
+
+def test_disagreeing_qualified_fields_are_not_attributed_to_either_owner():
+    from github_repo_auditor.web_export import _html_diff, _html_history_names
+
+    names = _html_history_names(_shared_service_report(), set())
+    diff = {
+        "repo_changes": [
+            _change(
+                name="service",
+                full_name="alpha/service",
+                repo_full_name="beta/service",
+            )
+        ]
+    }
+    result = _html_diff(diff, names)
+    assert result["repo_changes"] == []
+    assert result["html_unattributed_changes"] == [{"name": "service", "delta": 0.4}]
+    assert result["html_history_unavailable"] is True
+
+
+def test_qualified_tier_change_without_repo_change_is_verified_movement():
+    report = fixture_report().to_dict()
+    report["audits"] = [report["audits"][0]]
+    diff = {
+        "tier_changes": [
+            {
+                "name": "service",
+                "full_name": "alpha/service",
+                "old_tier": "wip",
+                "new_tier": "functional",
+                "old_score": 0.3,
+                "new_score": 0.7,
+            }
+        ]
+    }
+    html = _render_html(report, diff_data=diff)
+    cards = html.split("<h2>Repo Drilldowns</h2>", 1)[1].split("<h2>", 1)[0]
+    assert "Owner-bound history unavailable" not in cards
+
+
+def test_empty_comparison_preserves_recorded_aggregates():
+    report = fixture_report().to_dict()
+    report["run_change_counts"] = {"tier_promotions": 3, "tier_demotions": 0}
+    for diff in (None, {}):
+        html = _render_html(report, diff_data=diff)
+        run = html.split("<h2>Run Changes</h2>", 1)[1].split("<h2>", 1)[0]
+        assert "<strong>Promotions:</strong> 3 | <strong>Demotions:</strong> 0" in run
