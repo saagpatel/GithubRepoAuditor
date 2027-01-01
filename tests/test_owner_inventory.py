@@ -213,3 +213,62 @@ def test_strict_page(monkeypatch, fault):
     query = post.call_args.kwargs["json"]["query"]
     assert "viewer { login }" in query and "totalCount\n      pageInfo" in query
     assert "viewer" not in graphql_client.REPOS_QUERY
+
+
+def _owner_row():
+    node = _page("widget", False, None)["data"]["user"]["repositories"]["nodes"][0]
+    return {**graphql_client._map_to_rest_format(node), "owner": {"login": "sample"}}
+
+
+@pytest.mark.parametrize("flag", ["private", "fork", "archived"])
+@pytest.mark.parametrize("value", [None, 0, "false"])
+def test_strict_flags(monkeypatch, flag, value):
+    row = _owner_row()
+    row[flag] = value
+    client = GitHubClient()
+    monkeypatch.setattr(client, "get_authenticated_user", lambda: "sample")
+    monkeypatch.setattr(client, "_private_inventory", lambda: [row])
+    monkeypatch.setattr(client, "_request", Mock(side_effect=AssertionError))
+    with pytest.raises(ValueError, match="inventory row"):
+        client.get_repo_metadata("sample", fresh_owner_inventory=True)
+    page = _page("widget", False, None)
+    data = page["data"]["user"]["repositories"]
+    data["totalCount"] = 1
+    data["nodes"][0]["is" + flag.title()] = value
+    monkeypatch.setattr(
+        graphql_client.requests.Session,
+        "post",
+        Mock(return_value=Mock(status_code=200, json=lambda: page)),
+    )
+    with pytest.raises(ValueError, match="identity"):
+        graphql_client.bulk_fetch_repos("sample", "fixture", require_complete=True)
+
+
+@pytest.mark.parametrize("kind", ["http", "partial", "invalid", "empty", "valid"])
+def test_strict_languages(monkeypatch, kind):
+    import requests
+
+    client = GitHubClient()
+    monkeypatch.setattr(client, "get_authenticated_user", lambda: "sample")
+    monkeypatch.setattr(client, "_private_inventory", lambda: [_owner_row()])
+    payload = {"empty": {}, "invalid": {"Python": False}}.get(kind, {"Python": 42})
+    request = Mock(
+        return_value=Mock(
+            status_code=206 if kind == "partial" else 200, json=lambda: payload
+        )
+    )
+    if kind == "http":
+        request.side_effect = requests.HTTPError("forbidden")
+    monkeypatch.setattr(client, "_request", request)
+    if kind in ("valid", "empty"):
+        metadata, errors = client.get_repo_metadata(
+            "sample", fresh_owner_inventory=True
+        )
+        assert not errors and len(metadata) == 1 and metadata[0].languages == payload
+    else:
+        with pytest.raises(ValueError, match="Incomplete private owner metadata"):
+            client.get_repo_metadata("sample", fresh_owner_inventory=True)
+    request.assert_called_once()
+    if kind == "http":
+        monkeypatch.setattr(client, "_fetch_json", Mock(side_effect=requests.HTTPError))
+        assert client.get_languages("sample", "widget") == {}

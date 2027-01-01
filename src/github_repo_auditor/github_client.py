@@ -1513,7 +1513,11 @@ class GitHubClient:
             raw_repos = self._private_inventory()
             for row in raw_repos:
                 if (
-                    not _repo(row.get("name"))
+                    any(
+                        type(row.get(flag)) is not bool
+                        for flag in ("private", "fork", "archived")
+                    )
+                    or not _repo(row.get("name"))
                     or row["full_name"].lower() != f"{owner}/{row['name']}".lower()
                     or not isinstance(row.get("owner"), dict)
                     or row["owner"].get("login") != owner
@@ -1543,13 +1547,31 @@ class GitHubClient:
 
             try:
                 owner = repo_data["owner"]["login"]
-                languages = self.get_languages(owner, repo_name)
+                if fresh_owner_inventory:
+                    response = self._request(
+                        f"{API_BASE}/repos/{owner}/{repo_name}/languages"
+                    )
+                    languages = response.json()
+                    if (
+                        response.status_code != 200
+                        or not isinstance(languages, dict)
+                        or any(
+                            not isinstance(key, str)
+                            or not key.strip()
+                            or type(size) is not int
+                            or size < 0
+                            for key, size in languages.items()
+                        )
+                    ):
+                        raise ValueError("Invalid private language response.")
+                else:
+                    languages = self.get_languages(owner, repo_name)
                 meta = RepoMetadata.from_api_response(repo_data, languages=languages)
                 metadata.append(meta)
             except Exception as exc:
+                if fresh_owner_inventory:
+                    raise ValueError("Incomplete private owner metadata.") from None
                 logger.warning("Error processing %s: %s", full_name, exc)
                 errors.append({"repo": full_name, "error": str(exc)})
 
-        if fresh_owner_inventory and errors:
-            raise ValueError("Incomplete private owner inventory.")
         return metadata, errors

@@ -131,6 +131,10 @@ def bulk_fetch_repos(
                 if (
                     not isinstance(name, str)
                     or not name.isascii()
+                    or any(
+                        type(node.get(flag)) is not bool
+                        for flag in ("isPrivate", "isFork", "isArchived")
+                    )
                     or not _repo(node.get("name"))
                     or name.lower() != f"{username}/{node['name']}".lower()
                     or name.lower() in identities
