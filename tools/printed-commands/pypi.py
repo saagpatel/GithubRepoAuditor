@@ -148,14 +148,16 @@ def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
         about = email.parser.Parser().parsestr(read_member(archive, f"{infos[0]}/METADATA"), headersonly=True)
         if about.defects or any(len(about.get_all(header, [])) > 1 for header in ("Name", "Version", "License", "License-Expression")):
             raise Odd(f"the METADATA in {wheel['filename']} is malformed, or says one thing twice")
-        extras = read_extras({"provides_extra": about.get_all("Provides-Extra"), "requires_dist": about.get_all("Requires-Dist")})
+        extras = read_extras({"provides_extra": about.get_all("Provides-Extra", []), "requires_dist": about.get_all("Requires-Dist")})
         agrees = normalize_name("pypi", about.get("Name", "")) == normalize_name("pypi", name) and same("pypi", about.get("Version", ""), version)
         if not agrees:
             raise Odd(f"the METADATA in {wheel['filename']} does not agree with what PyPI says")
         # a compiled command has .exe at its end in a wheel for Windows, and is called without it
-        ending = ".exe" if re.search(r"-win(?:32|_\w+)(?:\.win(?:32|_\w+))*\.whl$", wheel["filename"]) else ""
-        if any(re.fullmatch(r"[^/]+\.data/data/(?:bin|Scripts)/[^/]+", n) for n in members):
+        ending = r"(?i)\.exe$" if re.search(r"-win(?:32|_\w+)(?:\.win(?:32|_\w+))*\.whl$", wheel["filename"]) else r"(?!)"
+        if any(re.fullmatch(r"(?i)[^/]+\.data/data/(?:bin|scripts)/[^/]+", n) for n in members):
             raise Odd(f"{wheel['filename']} brings commands as plain data, which are not read")
+        if odd := [n for n in members if re.match(r"[^/]+\.data/(?!(?:purelib|platlib|headers|scripts|data)/|$)", n)]:
+            raise Odd(f"{wheel['filename']} holds {odd[0]}, which is for no place that installers know")
         entries = entry_points(read_member(archive, f"{infos[0]}/entry_points.txt")) if f"{infos[0]}/entry_points.txt" in members else {}
         for command, target in entries.get("console_scripts", []):
             if not names_function(target):
@@ -166,7 +168,7 @@ def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
             if m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", member):
                 script = re.sub(r"(?i)(?:\.exe|-script\.py|\.pya)$", "", m.group(1))
                 if script == m.group(1) or script not in made:  # tool-script.py and tool.exe only start the entry called tool
-                    scripts.add(m.group(1).removesuffix(ending))
+                    scripts.add(re.sub(ending, "", m.group(1)))
     stated = read_license({"license_expression": about.get("License-Expression"), "license": about.get("License"), "classifiers": about.get_all("Classifier")})
     return Wheel(command_names(scripts, "the wheel"), extras, stated)
 

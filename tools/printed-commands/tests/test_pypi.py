@@ -119,6 +119,28 @@ class WheelTests(ToolTestCase):
         world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in ((plain, "any"), (wrapped, "win32"))))
         self.assertEqual(world.read()["commands"], ["tool"])
 
+    def test_a_wheel_that_asks_for_an_extra_it_does_not_list(self):
+        bare = wheel(about="Metadata-Version: 2.4\nName: demo\nVersion: 1.0\nRequires-Dist: abc; extra == 'b'\n")
+        for wheels in ([bare], [wheel(), bare], [bare, wheel()]):
+            for said in (["b", "x"], None):
+                world = World("pypi")
+                world.pypi["info"]["provides_extra"] = said
+                world.release(*((data, listed(data, filename=f"demo-1.0-{no}-py3-none-any.whl")) for no, data in enumerate(wheels, 1)))
+                with self.subTest(wheels=len(wheels), said=said), self.assertRaisesRegex(answers.Odd, "extra"):
+                    world.read()
+
+    def test_commands_of_a_wheel_for_windows(self):
+        for name in ("tool.exe", "tool.EXE", "tool.Exe"):
+            plain, built = wheel(None, **{"demo-1.0.data/scripts/tool": ""}), wheel(None, **{f"demo-1.0.data/scripts/{name}": ""})
+            world = World("pypi")
+            world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in ((plain, "any"), (built, "win_amd64"))))
+            self.assertEqual(world.read()["commands"], ["tool"], name)
+        for member in ("data/scripts/tool.exe", "data/Scripts/tool", "data/SCRIPTS/tool.exe", "data/Bin/tool", "Scripts/tool", "other/tool", "tool"):
+            world = World("pypi")
+            world.hold(wheel(None, **{f"demo-1.0.data/{member}": ""}))
+            with self.subTest(member), self.assertRaises(answers.Odd):
+                world.read()
+
     def test_lines_that_begin_with_a_semicolon(self):
         for text in ("[console_scripts]\n; comment\ntool=demo:main\n", "[console_scripts]\n;tool=demo:main\n", "; x\n[console_scripts]\ntool=demo:main\n", "[a]\n;b=c\n"):
             world = World("pypi")
