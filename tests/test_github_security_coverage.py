@@ -1692,6 +1692,22 @@ def test_page_probe_that_cannot_be_afforded_leaves_the_check_incomplete(
     assert not any("page" in (call[1].get("params") or {}) for call in session.calls)
 
 
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        lambda p: p.update(observed_at=None),
+        lambda p: p["conditional"].update(result="not_used"),
+    ],
+)
+def test_receipt_rejects_unproducible_full_page_without_link(tamper: Any) -> None:
+    page = _Response(200, [_dependabot(n, "high") for n in range(1, 101)])
+    page.links = {}
+    receipt = _one_repository(page, _Response(), _Response())
+    tamper(_providers(receipt)["dependabot"])
+    with pytest.raises(SecurityCoverageError):
+        validate_security_coverage_receipt(receipt, expected_cohort_count=1, now=NOW)
+
+
 def test_alerts_on_several_pages_are_read_in_full_every_time() -> None:
     tagged = {"ETag": '"page"'}
     receipt = _one_repository(
