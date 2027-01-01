@@ -307,13 +307,13 @@ def _load_truth_artifact(
             )
         )
         return None
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError, OSError):
         findings.append(
             SeamLintFinding(
                 check="schema_pin",
                 artifact=str(truth_path),
                 violation="truth artifact is not valid JSON",
-                detail=str(exc),
+                detail="Check the truth artifact encoding and structure.",
             )
         )
         return None
@@ -779,7 +779,7 @@ def _check_identity_resolution(
             identity_since=identity_since,
             strict=selected is not None,
         )
-    except (OSError, ValueError, sqlite3.Error):
+    except (OSError, ValueError, sqlite3.Error, RecursionError, OverflowError):
         if selected is None:
             raise
         return [
@@ -879,9 +879,29 @@ def _build_identity_resolver(truth: dict[str, Any]) -> dict[str, str]:
     return _resolver(truth, private_identity())
 
 
+def _validate_registry_input(truth):
+    rows = truth.get("projects", []) if isinstance(truth, dict) else None
+    if not isinstance(rows, list):
+        raise IdentityError("Invalid project list.")
+    for row in rows:
+        identity = row.get("identity") if isinstance(row, dict) else None
+        if not isinstance(identity, dict) or not isinstance(
+            row.get("declared") or {}, dict
+        ):
+            raise IdentityError("Invalid project identity.")
+        key = identity.get("project_key")
+        if not isinstance(key, str) or not key.strip():
+            raise IdentityError("Missing project key.")
+        for field in ("repo_full_name", "display_name"):
+            value = identity.get(field)
+            if value is not None and not isinstance(value, str):
+                raise IdentityError("Invalid project identity field.")
+
+
 def _resolver(truth, selected):
     if selected is None:
         return _public_resolver(truth)
+    _validate_registry_input(truth)
     # Delegate direct identities, overrides and title resolution to the renderer.
     # Skip external stores and give coalescing its own copy of the policy.
     registry = _build_registry(

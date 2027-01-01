@@ -301,7 +301,18 @@ def test_unresolved_title_reserves_slug(select, ambiguous):
     assert "oldname" not in lint._build_identity_resolver(dict(projects=rows))
 
 
-@pytest.mark.parametrize("problem", ["missing", "incorrect", "conflict"])
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "missing",
+        "incorrect",
+        "conflict",
+        "malformed",
+        "incomplete",
+        "invalid-field",
+        "deep",
+    ],
+)
 def test_invalid_policy_refreshes_worklist(
     select, monkeypatch, tmp_path, capsys, problem
 ):
@@ -317,7 +328,19 @@ def test_invalid_policy_refreshes_worklist(
     data = inputs()
     if problem == "conflict":
         data["registry"]["overrides"]["sample/widget"] = "private-unavailable"
-    path = select(data)
+    if problem in ("incomplete", "invalid-field"):
+        payload = json.loads(truth.read_text())
+        payload["projects"] = [
+            {
+                "identity": {}
+                if problem == "incomplete"
+                else {"project_key": "x", "repo_full_name": []}
+            }
+        ]
+        truth.write_text(json.dumps(payload))
+    if problem == "deep":
+        snapshot.write_text("[" * 10000 + "]" * 10000)
+    path = select(b"{" if problem == "malformed" else data)
     if problem == "missing":
         monkeypatch.delenv("GHRA_IDENTITY_SHA256")
     if problem == "incorrect":
@@ -340,8 +363,8 @@ def test_invalid_policy_refreshes_worklist(
     )
     output = capsys.readouterr()
     assert rc == 1 and json.loads(output.out)["state"] == "fail"
-    assert (
-        json.loads(worklist.read_text())["items"][0]["target_id"] == "identity-policy"
+    assert json.loads(worklist.read_text())["items"][0]["target_id"] == (
+        "identity-store" if problem == "deep" else "identity-policy"
     )
     text = output.out + output.err + worklist.read_text()
     for secret in (
