@@ -338,7 +338,7 @@ def _build_project_registry_json(snapshot, *, include_notion: bool) -> str:
         snapshot.to_dict(),
         selected,
         bridge_db_path=sources["bridge_db"],
-        notion_snapshot_path=sources["notion_snapshot"],
+        notion_snapshot_path=sources["notion_snapshot"] if include_notion else None,
         memory_dir=sources["memory_dir"],
         scoring_pageids=scoring_pageids,
         overrides_config_path=overrides_config_path,
@@ -683,10 +683,15 @@ def _publish_portfolio_truth_locked(
         cohort_transition_path,
     }
     _recover_interrupted_publication(output_dir, allowed_targets=allowed_targets)
+    # A run without Notion reads nothing of Notion's, earlier editions included.
     notion_context_fallback = (
-        load_prior_notion_context(latest_path) if allow_empty_notion else None
+        load_prior_notion_context(latest_path)
+        if include_notion and allow_empty_notion
+        else None
     )
-    prior_notion_generated_at = resolve_notion_origin(latest_path)
+    prior_notion_generated_at = (
+        resolve_notion_origin(latest_path) if include_notion else None
+    )
     prior_security_evidence = (
         _load_prior_security_alerts(
             latest_path,

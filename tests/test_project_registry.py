@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -448,6 +449,30 @@ def test_build_project_registry_takes_no_static_page_id_map():
 
     params = inspect.signature(build_project_registry).parameters
     assert "notion_project_map_path" not in params
+
+
+@pytest.mark.parametrize("age_hours, bound", [(1, "MCP Audit"), (31, None)])
+def test_an_expired_snapshot_names_no_project(
+    tmp_path: Path, age_hours: int, bound: str | None
+):
+    snap = tmp_path / "snapshot.json"
+    written = datetime.now(timezone.utc) - timedelta(hours=age_hours)
+    snap.write_text(
+        json.dumps(
+            {
+                "schema_version": "2.0.0",
+                "generated_at": written.isoformat(),
+                "projects": [{"title": "MCP Audit"}],
+            }
+        )
+    )
+
+    registry = build_project_registry(
+        SNAPSHOT, notion_snapshot_path=snap, overrides_config_path=None
+    )
+
+    by_key = {e["canonical_key"]: e for e in registry["entries"]}
+    assert by_key["MCPAudit"]["notion_local_title"] == bound
 
 
 # --- Ambiguous Notion bindings are refused, not resolved by entry order -----

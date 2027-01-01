@@ -881,6 +881,30 @@ def normalize_report_clock(now: datetime) -> datetime:
     return now.astimezone(timezone.utc)
 
 
+def notion_snapshot_expired(payload: object, *, now: datetime | None = None) -> bool:
+    """True when a snapshot's own date is past the freshness window.
+
+    A file that nothing writes any more must stop naming projects. A file with no
+    readable date is not called expired here: it never passes verification, and
+    only its titles are ever read.
+    """
+    if not isinstance(payload, dict):
+        return False
+    try:
+        generated_at = datetime.fromisoformat(
+            str(payload.get("generated_at", "")).replace("Z", "+00:00")
+        )
+    except ValueError:
+        return False
+    if generated_at.utcoffset() is None:
+        return False
+    clock = (
+        normalize_report_clock(now) if now is not None else datetime.now(timezone.utc)
+    )
+    age_hours = (clock - generated_at.astimezone(timezone.utc)).total_seconds() / 3600
+    return age_hours > MAX_NOTION_SNAPSHOT_AGE_HOURS
+
+
 def verified_notion_snapshot(
     snapshot_path: Path,
     *,
