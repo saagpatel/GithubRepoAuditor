@@ -42,9 +42,14 @@ def judge(url: str, code: int, body: bytes, said: bytes) -> bytes:
     if code or status != "200":
         raise Odd(f"{url}: {message.strip() or f'status {status}'}")
     try:
-        lengths = json.loads(headers or "").get("content-length", [])
+        said_of_it = {name.lower(): values for name, values in json.loads(headers or "").items()}
     except ValueError as exc:
         raise Odd(f"{url}: this curl does not report the headers ({exc})") from exc
+    lengths, pieces, packed = (said_of_it.get(name, []) for name in ("content-length", "transfer-encoding", "content-encoding"))
+    if "content-range" in said_of_it or [one.lower() for one in packed] not in ([], ["identity"]):
+        raise Odd(f"{url} sent a part of its answer, or packed it")
+    if [one.lower() for one in pieces] not in ([], ["chunked"]) or (pieces and lengths):  # two ways to say where it ends
+        raise Odd(f"{url} does not say clearly where its answer ends")
     if not all(re.fullmatch(r"[0-9]{1,20}", length) and int(length) == len(body) for length in lengths):  # an old curl takes the last of two
         raise Odd(f"{url} sent {len(body)} bytes and announced {' and '.join(lengths)}")
     return body

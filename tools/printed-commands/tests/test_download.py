@@ -21,12 +21,15 @@ class Server:
         self.socket = socket.create_server(("127.0.0.1", 0))
         self.url = f"http://127.0.0.1:{self.socket.getsockname()[1]}/a"
         self.over = threading.Event()
-        threading.Thread(target=self.serve, daemon=True).start()
+        self.socket.settimeout(0.05)
+        self.worker = threading.Thread(target=self.serve, daemon=True)
+        self.worker.start()
 
     def serve(self) -> None:
-        with contextlib.suppress(OSError):
-            while True:
+        while not self.over.is_set():
+            with contextlib.suppress(OSError):  # nobody asked for a moment, or curl left
                 connection, _ = self.socket.accept()
+                connection.settimeout(5)
                 with connection, contextlib.suppress(OSError):
                     self.asked.append(connection.recv(2000))
                     for piece in self.pieces:
@@ -40,6 +43,7 @@ class Server:
 
     def __exit__(self, *_):
         self.over.set()
+        self.worker.join(10)
         self.socket.close()
 
 
@@ -62,15 +66,17 @@ class DownloadTests(ToolTestCase):
 
     def test_answers_that_are_not_whole(self):
         for sent in (
-            answer("Content-Length: 9"), answer("Content-Length: 2\r\nContent-Length: 9"), answer("Content-Length: 9\r\nContent-Length: 2"), answer("Transfer-Encoding: chunked", b"1\r\n{\r\n1\r\n}"), answer("Transfer-Encoding: chunked", b"1\r\n{xx1\r\n}\r\n0\r\n\r\n"), b"", b"hello",
+            answer("Content-Length: 9"), answer("Content-Length: 2\r\nContent-Length: 9"), answer("Content-Length: 9\r\nContent-Length: 2"), answer("Content-Length: 2\r\nContent-Range: bytes 0-1/9"), answer("Content-Length: 2\r\nTransfer-Encoding: chunked", b"2\r\n{}\r\n0\r\n\r\n"), answer("Transfer-Encoding: chunked\r\nContent-Length: 2", b"2\r\n{}\r\n0\r\n\r\n"), answer("Transfer-Encoding: chunked", b"1\r\n{\r\n1\r\n}"), answer("Transfer-Encoding: chunked", b"1\r\n{xx1\r\n}\r\n0\r\n\r\n"), b"", b"hello",
         ):
-            with self.subTest(sent), Server(sent) as server, self.assertRaisesRegex(Odd, "http://127.0.0.1:.*(?:curl: |announced )"):
+            with self.subTest(sent), Server(sent) as server, self.assertRaisesRegex(Odd, "http://127.0.0.1:.*(?:curl: |announced |clearly |a part )"):
                 download.download(server.url)
 
     def test_what_curl_reports(self):
         """Also of a curl that is less strict about the headers than the one on this computer."""
         for body, report, good in (
-            (b"{}", '200{"content-length":["2"]}', True), (b"{}", "200{}", True), (b"{}", '200{"content-length":["002"]}', True), (b"{}", '200{"content-length":["+2"]}', False), (b"{}", '200{"content-length":[""]}', False), (b"{}", '200{"content-length":["2","2"]}', True), (b"{}", '200{"content-length":["9","2"]}', False), (b"{}", '200{"content-length":["2","9"]}', False),
+            (b"{}", '200{"content-length":["2"]}', True), (b"{}", "200{}", True), (b"{}", '200{"transfer-encoding":["Chunked"]}', True), (b"{}", '200{"Content-Encoding":["identity"],"Content-Length":["2"]}', True), (b"{}", '200{"content-length":["2"],"content-range":["bytes 0-1/100"]}', False),
+            *((b"{}", f'200{{{fields}}}', False) for fields in ('"transfer-encoding":["chunked"],"content-length":["2"]', '"content-length":["2"],"transfer-encoding":["chunked"]', '"transfer-encoding":["gzip"]', '"transfer-encoding":["gzip","chunked"]', '"content-encoding":["gzip"]', '"Content-Length":["9"]')),
+            (b"{}", '200{"content-length":["002"]}', True), (b"{}", '200{"content-length":["+2"]}', False), (b"{}", '200{"content-length":[""]}', False), (b"{}", '200{"content-length":["2","2"]}', True), (b"{}", '200{"content-length":["9","2"]}', False), (b"{}", '200{"content-length":["2","9"]}', False),
             (b"{}", '200{"content-length":["2, 2"]}', False), (b"{}", "200%{header_json}", False), (b"{}", "200", False), (b"{}", "", False), (b"{}", "200{", False), (b"{}", '206{"content-length":["2"]}', False),
         ):
             with self.subTest(report):
