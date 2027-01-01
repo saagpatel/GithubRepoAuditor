@@ -399,6 +399,8 @@ class _Entry:
         self.canonical_key = identity["project_key"]
         self.display_name = identity.get("display_name") or self.canonical_key
         self.repo_full_name = identity.get("repo_full_name") or None
+        if self.repo_full_name and has_supp_prefix(self.repo_full_name):
+            raise IdentityError("Reserved supplementary repository name.")
         if (
             source == "auditor"
             and self.repo_full_name
@@ -531,14 +533,23 @@ def _bind_supplements(entries, supplementary, overrides, *tables):
             raise IdentityError("Duplicate registry identity.")
         by_identity[identity] = entry
     remaining = []
+    keys = set()
+    identities = set()
     for row in supplementary:
         key = row["canonical_key"]
-        remote = identity_key((row["repo_full_name"] or ""))
-        match = by_identity.get(remote or identity_key(supp_key_for(key)))
+        remote = identity_key(row.get("repo_full_name") or "")
+        effective = remote or identity_key(supp_key_for(key))
+        if has_supp_prefix(remote) or key in keys or effective in identities:
+            raise IdentityError(
+                "Invalid supplementary repository or duplicate binding."
+            )
+        keys.add(key)
+        identities.add(effective)
+        match = by_identity.get(effective)
         if key in by_key and (
             by_key[key] is not match or (not remote and match.repo_full_name)
         ):
-            raise IdentityError("Conflicting private registry identity.")
+            raise IdentityError("Conflicting registry identity.")
         if match is None:
             remaining.append(row)
         else:
@@ -623,14 +634,8 @@ def _build_registry(
         )
         for p in snapshot.get("projects", [])
     ]
-    existing_keys = {entry.canonical_key for entry in entries}
-    if selected is not None:
-        supplementary = _bind_supplements(
-            entries, supplementary, overrides, memory_meta
-        )
+    supplementary = _bind_supplements(entries, supplementary, overrides, memory_meta)
     for supp in supplementary:
-        if supp["canonical_key"] in existing_keys:
-            continue
         entries.append(
             _Entry(
                 {
@@ -644,7 +649,6 @@ def _build_registry(
                 supp.get("note"),
             )
         )
-        existing_keys.add(supp["canonical_key"])
 
     by_key = {e.canonical_key: e for e in entries}
     index: dict[str, _Entry] = {}
@@ -888,6 +892,8 @@ def build_index(registry: dict) -> dict:
     ambiguous = set()
     norm2entry: dict[str, dict] = {}
     for entry in registry["entries"]:
+        if entry.get("repo_full_name") and has_supp_prefix(entry["repo_full_name"]):
+            raise IdentityError("Reserved supplementary repository name.")
         if (
             entry.get("source") != "supplementary"
             and entry.get("repo_full_name")

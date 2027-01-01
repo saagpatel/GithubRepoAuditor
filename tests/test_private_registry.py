@@ -662,3 +662,49 @@ def test_missing_metadata_parent(select, monkeypatch):
     data = reg.build_project_registry(dict(projects=[project("new", "sample/widget")]))
     assert not data["entries"][0]["coverage"]["memory"]
     assert data["unmatched"]["memory"] == [{"slug": "widget", "kind": "unmatched"}]
+
+
+def test_public_supplement_binding(monkeypatch):
+    monkeypatch.delenv("GHRA_IDENTITY_FILE", raising=False)
+    monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+    rows = sample()["registry"]["supplementary"]
+    monkeypatch.setattr(reg, "DEFAULT_SUPPLEMENTARY", rows)
+    truth = dict(projects=[project("widget", None)])
+    data = reg.build_project_registry(truth)
+    assert data["entry_count"] == 1
+    assert (
+        reg.resolve("supp:widget", reg.build_index(data))["canonical_key"] == "widget"
+    )
+    rows[0].update(canonical_key="widget", repo_full_name="other/gadget")
+    with pytest.raises(IdentityError):
+        reg.build_project_registry(dict(projects=[project("widget", "sample/widget")]))
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_reserved_remote(select, monkeypatch, private):
+    d = sample()
+    d["registry"]["supplementary"][0]["canonical_key"] = "supp:team/widget"
+    if private:
+        select(d)
+    else:
+        monkeypatch.delenv("GHRA_IDENTITY_FILE", raising=False)
+        monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+        monkeypatch.setattr(
+            reg, "DEFAULT_SUPPLEMENTARY", d["registry"]["supplementary"]
+        )
+    for remote in ("SUPP:team/widget", " supp:team/widget "):
+        with pytest.raises(IdentityError):
+            reg.build_project_registry(dict(projects=[project("local", remote)]))
+        with pytest.raises(IdentityError):
+            reg.build_index(
+                {
+                    "entries": [
+                        {
+                            "canonical_key": "local",
+                            "repo_full_name": remote,
+                            "source": "auditor",
+                            "display_name": "Other",
+                        }
+                    ]
+                }
+            )
