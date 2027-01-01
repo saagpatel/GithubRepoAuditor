@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
-from answers import readable
+from answers import once, readable
 from table import ConfigError, PackageTable
 from versions import npm_key, parse_version
 
@@ -30,7 +30,7 @@ GLOB_CHARS = re.compile(r"[*?\[]")
 
 def contains_words(want: str, command: str) -> bool:
     """Whole words only: `mcp-audit trust` does not cover `mcp-audit trust-key`."""
-    return re.search(rf"(?<![\w-])(?<!\w[.!+]){re.escape(want)}(?![\w+/!-]|\.[\w*]|\s*,\s*[<>=!~])", command) is not None
+    return re.search(rf"(?<![\w-])(?<![\w-][.!+]){re.escape(want)}(?![\w+/!-]|\.[\w*-]|\s*,\s*[<>=!~])", command) is not None
 
 
 def command_matches(entry: str, found: str) -> bool:
@@ -75,8 +75,12 @@ class AllowEntry:
         if row is None:
             return f"{self.pending['package']} is not in the package table, so its release cannot be awaited"
         store = self.pending.get("store", "pypi")
-        live, due = _order(store, row.get("live_version") or ""), _order(store, self.pending["version"])
-        if live is not None and due is not None and live >= due:
+        if row.get("live_version") is None:
+            return None  # nothing of it is published yet
+        live, due = _order(store, row["live_version"]), _order(store, self.pending["version"])
+        if live is None or due is None:
+            return f"the package table gives no readable live version of {self.pending['package']}, so its release cannot be awaited"
+        if live >= due:
             return (
                 f"{self.pending['package']} {self.pending['version']} is live now, so this entry no longer applies. "
                 "Run gen_cli_spec.py; if the command is still unknown, fix the line"
@@ -138,14 +142,14 @@ def read_entry(e: dict) -> AllowEntry:
 def load_allowlist(path: Optional[Path]) -> List[AllowEntry]:
     if path is None:
         return []
+    private = ".private." in Path(path).name.casefold()  # its entries are only shown by number
     try:
-        entries = json.loads(Path(path).read_text(encoding="utf-8"))["entries"]
+        entries = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=once)["entries"]
         if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
             raise ValueError("`entries` must be a list of objects")
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise ConfigError(f"cannot read allowlist {path}: {exc}") from exc
+        raise ConfigError(f"cannot read allowlist {Path(path).name if private else path}: {'it is not valid' if private else exc}") from (None if private else exc)
     out = []
-    private = ".private." in Path(path).name.casefold()  # its entries are only shown by number
     for i, e in enumerate(entries):
         try:
             entry = read_entry(e)

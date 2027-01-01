@@ -76,6 +76,17 @@ class MatchTests(unittest.TestCase):
                 load_allowlist(path)
             self.assertNotIn("secret-repo", str(caught.exception))
 
+    def test_a_field_that_is_there_twice(self):
+        text = '{"entries": [{"path": "secret-repo/one", "path": "*", "reason": "x"}]}'
+        for name in ("allowlist.json", "allowlist.private.json"):
+            path = new_folder() / name
+            for content in (text, text.replace('"path": "*"', '"secret-repo": 1, "secret-repo": 2'), '{"entries": [], "entries": []}'):
+                path.write_text(content)
+                with self.assertRaises(ConfigError) as caught:
+                    load_allowlist(path)
+                if "private" in name:
+                    self.assertNotIn("secret-repo", "".join(traceback.format_exception(caught.exception)))
+
     def test_path_codes_and_contains(self):
         e = entry(path="repo/docs/**", codes=["mcp-audit-scan-*"], contains="--json")
         self.assertTrue(e.matches("repo/docs/a/b.md", "mcp-audit-scan-refused", "mcp-audit scan --json x"))
@@ -145,6 +156,9 @@ class LoadTests(unittest.TestCase):
         for want, command in (("1.0", "pip install a==2.1.0"), ("2.1", "npx a@3.2.1"), ("report.json", "x my.report.json"), ("mcp-audit trust", "mcp-audit trust/x")):
             self.assertFalse(entry(contains=want).matches("repo/a.md", "c", command), want)
         self.assertTrue(entry(contains="mcp-audit trust").matches("repo/a.md", "c", ".venv/bin/mcp-audit trust x"))
+        for command in ("npx a@1.2.3-beta.-more", "npx a@1.2.3-beta.--", "npx a@1.2.3-beta.x", "npx a@1.2.3-beta-x", "npx a@0-.1.2.3-beta"):
+            self.assertFalse(entry(contains="1.2.3-beta").matches("repo/a.md", "c", command), command)
+        self.assertTrue(entry(contains="1.2.3-beta").matches("repo/a.md", "c", "npx a@1.2.3-beta. Then"))
         for longer in ("2.1.*", "2.1.0", "2.1rc1", "2.1+local", "2.10"):
             self.assertFalse(e.matches("repo/a.md", "c", f"pip install mcp-audits=={longer}"))
 
@@ -175,6 +189,14 @@ class PendingTests(unittest.TestCase):
         self.assertIsNone(e.expired(self.table(None)))
         for release in ({"package": "nobody"}, {"package": "mcp-audits", "store": "npm"}):
             self.assertIn("is not in the package table", entry(pending_release={"version": "3.1.0", **release}).expired(self.table("3.0.0")))
+
+    def test_a_live_version_that_cannot_be_read(self):
+        for store, name in (("pypi", "mcp-audits"), ("npm", "saagar-mcp-kit")):
+            e = entry(pending_release={"package": name, "version": "3.1.0", "store": store})
+            table = unittest.mock.Mock()
+            for live, expired in (("bad", True), ("", True), ("3", store == "npm"), ("3.0.0", False), (None, False)):
+                table.lookup.return_value = {"store": store, "name": name, "live_version": live}
+                self.assertEqual("no readable live version" in (e.expired(table) or ""), expired, (store, live))
 
     def test_an_entry_without_a_pending_release_never_expires(self):
         self.assertIsNone(entry().expired(self.table("9.0.0")))
