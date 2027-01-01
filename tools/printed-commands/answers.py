@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import re
+import time
 import urllib.parse
 import urllib.request
 from typing import Iterable
@@ -14,6 +15,7 @@ from versions import npm_key, parse_version
 
 USER_AGENT = "printed-commands-refresh"
 TIMEOUT = 25
+MAX_SECONDS = 300  # for one answer
 MAX_DOWNLOAD = 100_000_000  # bytes
 
 
@@ -50,7 +52,13 @@ def _download(url: str) -> bytes:
         with _OPENER.open(req, timeout=TIMEOUT) as resp:
             if resp.status != 200:  # 206 is a part of the answer, and 203 somebody else's version of it
                 raise Odd(f"{url} answered with status {resp.status}")
-            data = resp.read(MAX_DOWNLOAD + 1)
+            pieces, size, end = [], 0, time.monotonic() + MAX_SECONDS
+            while size <= MAX_DOWNLOAD and (piece := resp.read1(1_000_000)):
+                pieces.append(piece)
+                size += len(piece)
+                if time.monotonic() > end:  # TIMEOUT is for each read, and a slow answer has many
+                    raise Odd(f"{url} took longer than {MAX_SECONDS} seconds")
+            data = b"".join(pieces)
             missing = resp.length  # what the answer announced and did not send
     except (OSError, http.client.HTTPException) as exc:
         raise Odd(f"{url}: {exc or type(exc).__name__}") from exc  # a 404 for a manifest: it moved, so `repo` or `manifest` needs an edit

@@ -61,7 +61,7 @@ class World:
         }
         self.npm = {
             "name": "demo", "dist-tags": {"latest": "1.0.0"}, "maintainers": [{"name": "me"}], "time": {"1.0.0": "2026-01-01T00:00:00.000Z"},
-            "versions": {**{v: {"name": "demo", "version": v} for v in ("0.10.0", "0.9.0")}, "1.0.0": {"name": "demo", "version": "1.0.0", "bin": {"tool": "x.js", "other": "y.js"}, "license": "MIT"}},
+            "versions": {**{v: {"name": "demo", "version": v} for v in ("0.10.0", "0.9.0")}, "1.0.0": {"name": "demo", "version": "1.0.0", "dist": {"tarball": "https://registry.npmjs.org/demo/-/demo-1.0.0.tgz"}, "bin": {"tool": "x.js", "other": "y.js"}, "license": "MIT"}},
         }
         self.manifest = {"pyproject.toml": 'project = {name = "demo", version = "1.1"}', "package.json": '{"name": "demo", "version": "1.1.0"}'}
         self.head = f"ref: refs/heads/main\tHEAD\n{SHA}\tHEAD\n"

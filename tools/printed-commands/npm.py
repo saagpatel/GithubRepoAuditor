@@ -3,15 +3,24 @@ from __future__ import annotations
 
 import re
 
-from answers import Odd, check_versions, command_names, date, http_json, need, short_license, text
+from answers import Odd, check_versions, command_names, date, http_json, need, text
 from versions import npm_key
 
 
 def npm_license(version: dict) -> str | None:
-    value = version.get("license", version.get("licenses"))
-    parts = value if isinstance(value, list) else [value]
-    found = [short_license(need(p, "type", str, "npm") if isinstance(p, dict) else p, "npm") for p in parts]
-    return " OR ".join(found) if found and all(found) else None  # a part of a choice would be a wrong answer
+    """From `license`, or from `licenses`, which old packages have."""
+    stated = []
+    for value in (version.get("license"), version.get("licenses")):
+        if value is None:
+            continue
+        found = [need(p, "type", str, "npm") if isinstance(p, dict) else p for p in (value if isinstance(value, list) else [value])]
+        if any(p is not None and not isinstance(p, str) for p in found):
+            raise Odd("npm sent a license that is not text")
+        # None for a whole license text, and a part of a choice would be a wrong answer
+        stated.append(" OR ".join(found) if found and all(p and p.isprintable() and len(p) <= 300 for p in found) else None)
+    if len(set(stated)) > 1:
+        raise Odd("npm states two different licenses")
+    return stated[0] if stated else None
 
 
 def npm_commands(version: dict, name: str) -> list[str]:
@@ -23,7 +32,7 @@ def npm_commands(version: dict, name: str) -> list[str]:
         return []
     if isinstance(bins, str):
         text(bins, "the npm `bin`")
-        return [name.split("/")[-1]]
+        return command_names([name.split("/")[-1]], "the npm `bin`")
     if not isinstance(bins, dict):
         raise Odd("npm sent a `bin` that is neither a path nor a list of commands")
     for target in bins.values():
@@ -42,7 +51,17 @@ def read_npm(row: dict) -> dict:
         if (record.get("name"), record.get("version")) != (row["name"], v):
             raise Odd(f"npm's record of {v} does not name {row['name']} {v}")
     check_versions("npm", published)
+    for tag in data["dist-tags"]:
+        if need(data["dist-tags"], tag, str, "npm") not in published:
+            raise Odd(f"npm's tag {tag!r} names {data['dist-tags'][tag]}, which it does not list")
     version = need(published, live, dict, "npm")
+    if data.get("license") is not None and npm_license(data) != npm_license(version):
+        raise Odd(f"npm states one license for {row['name']} and another one for {live}")
+    if version.get("_id", f"{row['name']}@{live}") != f"{row['name']}@{live}":
+        raise Odd(f"npm's record of {live} has the id {version['_id']!r}")
+    address = f"https://registry.npmjs.org/{row['name']}/-/{row['name'].split('/')[-1]}-{live}.tgz"
+    if need(need(version, "dist", dict, "npm"), "tarball", str, "npm").lower() != address.lower():
+        raise Odd(f"npm's file of {live} is not where npm keeps {row['name']} {live}")
     maintainers = sorted({need(m, "name", str, "npm") for m in need(data, "maintainers", list, "npm")})
     if not all(re.fullmatch(r"[\w.~-]+", m, re.ASCII) for m in maintainers):  # the table is public: account names, and no mail addresses
         raise Odd("npm sent a maintainer that is not an account name")

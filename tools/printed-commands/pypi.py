@@ -1,4 +1,7 @@
-"""One package as PyPI and its wheels describe it. Nothing is installed or run."""
+"""One package as PyPI and its wheels describe it. Nothing is installed or run.
+
+Made for packages such as those in the table: with a few wheels, and the same commands on every system. Some large or very
+old packages are refused, for instance one with file names from before the rules for them, or with a command for Windows only."""
 from __future__ import annotations
 
 import configparser
@@ -27,12 +30,30 @@ def extra_names(value) -> list[str]:
     return found
 
 
+def declared_license(info: dict) -> str | None:
+    """The license as the package states it, however long: an expression, or the text of the older field on one line."""
+    found = []
+    for key in ("license_expression", "license"):
+        value = info.get(key)
+        if value is not None and not isinstance(value, str):
+            raise Odd(f"PyPI sent a {key} that is not text")
+        line = re.sub(r"\s*\n[ \t]*\|?\s*|\s+", " ", value or "").strip()  # METADATA folds a long text over several lines
+        if line and line.upper() != "UNKNOWN":
+            found.append(line)
+    if len(set(found)) > 1:
+        raise Odd("a package states two licenses, an expression and another one in the older field")
+    return found[0] if found else None
+
+
 def pypi_license(info: dict) -> str | None:
-    found = short_license(info.get("license_expression"), "PyPI") or short_license(info.get("license"), "PyPI")
+    declared_license(info)  # refuses two
+    if (info.get("license_expression") or "") != "":
+        return text(info["license_expression"], "the PyPI license expression")
+    found = short_license(info.get("license"), "PyPI")
     if found:
         return found
     classifiers = names(info["classifiers"] if info.get("classifiers") is not None else [], "the PyPI classifiers")
-    known = [c.rsplit(" :: ", 1)[-1].removesuffix(" License") for c in classifiers if c.startswith("License :: OSI Approved :: ")]
+    known = [c.rsplit(" :: ", 1)[-1].removesuffix(" License") for c in classifiers if c.startswith("License :: ") and c != "License :: OSI Approved"]
     return ", ".join(known) + " (from the classifier; the license field has no short name)" if known else None
 
 
@@ -63,17 +84,17 @@ def check_file(f: dict, name: str, version: str) -> None:
     if not any(normalize_name("pypi", a) == normalize_name("pypi", name) and same("pypi", b, version) for a, b in pairs):
         raise Odd(f"PyPI lists {filename!r} under {name} {version}")
     address = need(f, "url", str, "PyPI")
-    if not address.startswith(FILES) or urllib.parse.unquote(address.rsplit("/", 1)[1]) != filename:
+    if not address.startswith(FILES) or re.search(r"[?#]", address) or urllib.parse.unquote(address.rsplit("/", 1)[1]) != filename:
         raise Odd(f"the address of {filename} is not that file where PyPI keeps its files")
 
 
-def release_commands(files: list[dict], name: str, version: str, extras: list[str] | None, license_name: str | None) -> list[str] | None:
+def release_commands(files: list[dict], name: str, version: str, extras: list[str] | None, info: dict) -> list[str] | None:
     """Console commands of a release, or None when it has no wheel to read. The table has one list for every system."""
     found = []
     for f in files:
         if f["packagetype"] == "bdist_wheel":
             try:
-                found.append(wheel_commands(f, name, version, extras, license_name))
+                found.append(wheel_commands(f, name, version, extras, info))
             except (zipfile.BadZipFile, zlib.error, configparser.Error, KeyError, ValueError, NotImplementedError, RuntimeError, EOFError, OSError, OverflowError, struct.error) as exc:
                 raise Odd(f"{f['filename']} cannot be read: {exc}") from exc  # torn, packed in an unknown way, or locked
     if any(commands != found[0][0] for commands, _ in found):
@@ -101,7 +122,7 @@ def read_member(archive: zipfile.ZipFile, name: str) -> str:
     return data.decode("utf-8")
 
 
-def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | None, license_name: str | None) -> tuple[list[str], str | None]:
+def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | None, info: dict) -> tuple[list[str], str | None]:
     """The console commands in a wheel, and the license it names."""
     data = http_bytes(wheel["url"])
     if hashlib.sha256(data).hexdigest() != need(need(wheel, "digests", dict, "PyPI"), "sha256", str, "PyPI"):
@@ -121,18 +142,23 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | Non
                 raise Odd(f"{wheel['filename']} holds {top}, which is not {name} {version}")
         if len(infos) != 1:
             raise Odd(f"{wheel['filename']} does not say which package it holds")
-        about = email.parser.Parser().parsestr(read_member(archive, f"{infos[0]}/METADATA"))
+        about = email.parser.Parser().parsestr(read_member(archive, f"{infos[0]}/METADATA"), headersonly=True)
         if about.defects or any(len(about.get_all(header, [])) > 1 for header in ("Name", "Version", "License", "License-Expression")):
             raise Odd(f"the METADATA in {wheel['filename']} is malformed, or says one thing twice")
         own_extras = {normalize_name("pypi", e) for e in about.get_all("Provides-Extra", [])}
-        own_license = pypi_license({"license_expression": about.get("License-Expression"), "license": about.get("License"), "classifiers": about.get_all("Classifier")})
+        own = {"license_expression": about.get("License-Expression"), "license": about.get("License"), "classifiers": about.get_all("Classifier")}
+        licenses = [(declared_license(one), pypi_license(one)) for one in (own, info)]
         agrees = normalize_name("pypi", about.get("Name", "")) == normalize_name("pypi", name) and same("pypi", about.get("Version", ""), version)
         agrees = agrees and (extras is None or own_extras == {normalize_name("pypi", e) for e in extras})
-        if not agrees or (own_license and license_name and own_license != license_name):
+        stated = [full for full, _ in licenses if full]  # where neither states one, the classifiers speak
+        named = [short for _, short in licenses if short]
+        if not agrees or len(set(stated or named)) > 1 or (licenses[0][0] and not licenses[1][0] and licenses[1][1]):
             raise Odd(f"the METADATA in {wheel['filename']} does not agree with what PyPI says")
         # a compiled command has .exe at its end in a wheel for Windows, and is called without it
-        ending = ".exe" if re.search(r"-win(?:32|_\w+)\.whl$", wheel["filename"]) else ""
+        ending = ".exe" if re.search(r"-win(?:32|_\w+)(?:\.win(?:32|_\w+))*\.whl$", wheel["filename"]) else ""
         scripts = {m.group(1).removesuffix(ending) for n in members if (m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", n))}
+        if any(re.fullmatch(r"[^/]+\.data/data/(?:bin|Scripts)/[^/]+", n) for n in members):
+            raise Odd(f"{wheel['filename']} brings commands as plain data, which are not read")
         if f"{infos[0]}/entry_points.txt" in members:
             parser = configparser.ConfigParser(delimiters=("=",), interpolation=None, strict=False, default_section="\0")
             parser.optionxform = str  # command names keep their case
@@ -142,7 +168,7 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | Non
                     if not names_function(target):
                         raise Odd(f"{wheel['filename']} names no function for the command {command!r}")
                     scripts.add(command)
-    return command_names(scripts, "the wheel"), own_license
+    return command_names(scripts, "the wheel"), licenses[0][0] or licenses[0][1]
 
 
 def pypi_extras(info: dict) -> list[str] | None:
@@ -196,15 +222,14 @@ def read_pypi(row: dict) -> dict:
     if all(f["yanked"] for f in files) != need(info, "yanked", bool, "PyPI"):
         raise Odd(f"PyPI does not agree with itself on whether {live} is yanked")
     extras = pypi_extras(info)
-    license_name = pypi_license(info)
     return {
         "live_version": live,
-        "license": license_name,
+        "license": pypi_license(info),
         "store_url": f"https://pypi.org/project/{row['name']}/",
         "last_published": min((date(f["upload_time_iso_8601"]) for f in files), key=moment),
         "published_versions": sorted(versions, key=parse_version),
-        "commands": release_commands(files, row["name"], live, extras, license_name),
+        "commands": release_commands(files, row["name"], live, extras, info),
         "extras": extras,
-        "owner_basis": "source repo owner (the PyPI JSON API does not list maintainers)" if row.get("repo") else "as the table has it: there is no source repo" if row.get("owner") else "unknown",
+        "owner_basis": "source repo owner (PyPI's own list of owners is not read)" if row.get("repo") else "as the table has it: there is no source repo" if row.get("owner") else "unknown",
         "owner": row["repo"].split("/")[0] if row.get("repo") else row.get("owner"),
     }

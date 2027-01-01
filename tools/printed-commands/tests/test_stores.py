@@ -19,7 +19,7 @@ class GoodAnswerTests(ToolTestCase):
     def test_pypi(self):
         self.assertEqual(World("pypi").read(), {
             "live_version": "1.0", "license": "MIT", "store_url": "https://pypi.org/project/demo/", "last_published": "2026-01-01T00:00:00Z", "published_versions": ["0.9", "0.10", "1.0"],
-            "commands": ["other", "tool"], "extras": ["b", "x"], "owner": "someone", "owner_basis": "source repo owner (the PyPI JSON API does not list maintainers)",
+            "commands": ["other", "tool"], "extras": ["b", "x"], "owner": "someone", "owner_basis": "source repo owner (PyPI's own list of owners is not read)",
         })
 
     def test_npm(self):
@@ -96,6 +96,36 @@ class WheelTests(ToolTestCase):
             else:
                 with self.assertRaises(answers.Odd):
                     world.read()
+
+    def test_the_license_of_the_wheel_and_of_the_store(self):
+        long = "(MIT OR Apache-2.0) AND (BSD-3-Clause OR ISC) AND GPL-3.0-or-later WITH Classpath-exception-2.0"
+        told = "MIT License\n\nPermission is hereby granted, free of charge, to any person who has a copy of this software"
+        folded = told.replace("\n", "\n        ")
+        for store, own, want in (
+            ({"license": "MIT"}, f"License-Expression: {long}", answers.Odd), ({"license_expression": long, "license": None}, f"License-Expression: {long}", long), ({"license_expression": long, "license": None}, "License-Expression: MIT", answers.Odd),
+            ({"license": told}, f"License: {folded}", None), ({"license": told}, f"License: {folded} but not for you", answers.Odd), ({"license": "MIT"}, f"License: {folded}", answers.Odd), ({"license": None}, f"License-Expression: {long}", None),
+            ({"license": None, "classifiers": ["License :: OSI Approved :: MIT License"]}, "License-Expression: GPL-3.0-only", answers.Odd), ({"license": "UNKNOWN"}, "License: MIT", None), ({"license": "MIT"}, "License: UNKNOWN", "MIT"), ({"license": "MIT"}, "Classifier: License :: OSI Approved :: BSD License", "MIT"), ({"classifiers": ["License :: OSI Approved :: MIT License"]}, "Classifier: License :: OSI Approved :: BSD License", answers.Odd),
+        ):
+            world = World("pypi")
+            world.pypi["info"].update({"license": None, **store})
+            world.hold(wheel(about=ABOUT.replace("Version: 1.0", f"Version: 1.0\n{own}")))
+            with self.subTest(store=store, own=own):
+                if want is answers.Odd:
+                    with self.assertRaisesRegex(answers.Odd, "does not agree"):
+                        world.read()
+                else:
+                    self.assertEqual(world.read()["license"], want)
+
+    def test_metadata_that_looks_like_a_mail_with_parts(self):
+        for kind in ("multipart/mixed; boundary*=a; boundary*0=b", 'multipart/mixed; boundary="x"'):
+            world = World("pypi")
+            world.hold(wheel(about=ABOUT.replace("Version: 1.0", f"Version: 1.0\nContent-Type: {kind}") + "\n--x\n" * 1000))
+            self.assertEqual(world.read()["commands"], ["other", "tool"])
+
+    def test_a_wheel_for_two_kinds_of_windows(self):
+        world, data = World("pypi"), wheel(None, **{"demo-1.0.data/scripts/tool.exe": ""})
+        world.release((data, listed(data, filename="demo-1.0-py3-none-win32.win_amd64.whl")))
+        self.assertEqual(world.read()["commands"], ["tool"])
 
     def test_an_extra_named_twice(self):
         world = World("pypi")
@@ -200,6 +230,8 @@ class RefusalTests(ToolTestCase):
             *(("packed in a way", lambda w, m=method, d=damage: w.hold(repacked(m, d))) for method in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA) for damage in (False, True)), ("cannot be read", lambda w: w.hold(repacked(zipfile.ZIP_DEFLATED, True))),
             *(("no usable 'yanked'", lambda w, turn=turn: w.pypi["releases"].update({"0.9": [sdist("demo-0.9.tar.gz"), {k: v for k, v in sdist("demo-0.9.zip").items() if k != "yanked"}][::turn]})) for turn in (1, -1)),
             *(("is not that file where PyPI keeps", lambda w, v=version, u=url: w.pypi["releases"].update({v: [sdist(f"demo-{v}.tar.gz", url=u)]})) for version in ("0.9", "0.10") for url in (FILES + "other-9.tar.gz", "https://evil.invalid/demo-0.9.tar.gz", FILES.replace("https", "http") + "demo-0.9.tar.gz")),
+            *(("is not that file where PyPI keeps", lambda w, m=mark: w.pypi["releases"].update({"0.9": [sdist("demo-0.9.tar.gz", url=FILES + f"other-9.tar.gz{m}/demo-0.9.tar.gz")]})) for mark in "?#"),
+            ("two licenses", lambda w: w.pypi["info"].update(license_expression="MIT", license="GPL-3.0")), *(("commands as plain data", lambda w, n=name: w.hold(wheel(None, **{f"demo-1.0.data/data/{n}": ""}))) for name in ("bin/hidden", "Scripts/hidden.exe")),
             ("is not that file where PyPI keeps", lambda w: [part[1].update(url=FILES + "packages/other-9.tar.gz") for part in (w.pypi["urls"], w.pypi["releases"]["1.0"])]),
             *(("two files of the same name", lambda w, n=name: w.hold(twice(n))) for name in ("METADATA", "entry_points.txt")), ("two different file lists", lambda w: [part.append(part[1]) for part in (w.pypi["urls"], w.pypi["releases"]["1.0"])]), ("also lists 2.0", lambda w: w.pypi["releases"].update({"2.0": [sdist("demo-2.0.tar.gz")]})),
             ("also lists 0.10", lambda w: [f.update(yanked=True) for f in (*w.pypi["urls"], *w.pypi["releases"]["1.0"])]), ("on whether 1.0 is yanked", lambda w: w.pypi["info"].update(yanked=True)),
@@ -212,7 +244,10 @@ class RefusalTests(ToolTestCase):
         )
         self.assert_refused(
             "npm", ("neither a path nor a list", lambda w: w.npm["versions"]["1.0.0"].update(bin=5)), ("a folder of commands", lambda w: w.npm["versions"]["1.0.0"].update(bin=None, directories={"bin": "x"})),
-            ("not an account name", lambda w: w.npm.update(maintainers=[{"name": "a@b.invalid"}])), ("'v2.0.0' is not a version", lambda w: w.npm["versions"].update({"v2.0.0": {"name": "demo", "version": "v2.0.0"}})),
+            ("two different licenses", lambda w: w.npm["versions"]["1.0.0"].update(licenses=[{"type": "GPL-3.0"}])), ("one license for demo and another", lambda w: w.npm.update(license="GPL-3.0")), ("has the id 'other@9", lambda w: w.npm["versions"]["1.0.0"].update(_id="other@9.0.0")),
+            *(("is not where npm keeps|no usable", lambda w, d=dist: w.npm["versions"]["1.0.0"].update(dist=d)) for dist in (None, {}, {"tarball": "https://registry.npmjs.org/other/-/other-9.0.0.tgz"}, {"tarball": "https://evil.invalid/demo/-/demo-1.0.0.tgz"})),
+            ("cannot be a command name", lambda w: w.npm["versions"]["1.0.0"].update(bin={"-x": "cli.js"})), *(("names 2.0.0-beta.1, which it does not list", lambda w, d=dated: (w.npm["dist-tags"].update(next="2.0.0-beta.1"), w.npm["time"].update(d))) for dated in ({}, {"2.0.0-beta.1": "2026-01-02T00:00:00.000Z"})),
+            ("not usable text|no usable", lambda w: w.npm["dist-tags"].update(next=None)), ("not an account name", lambda w: w.npm.update(maintainers=[{"name": "a@b.invalid"}])), ("'v2.0.0' is not a version", lambda w: w.npm["versions"].update({"v2.0.0": {"name": "demo", "version": "v2.0.0"}})),
             ("a key is there twice", lambda w: setattr(w, "npm", json.dumps(w.npm).replace('{"name": "demo"', '{"name": "x", "name": "demo"', 1).encode())),
         )
 
@@ -272,6 +307,8 @@ class FetchTests(ToolTestCase):
                 return answers.http_bytes("https://a.invalid")
 
         self.assertEqual(fetch(side_effect=lambda *_, **__: Body(b"1234")), b"1234")
+        with unittest.mock.patch.object(answers, "MAX_SECONDS", -1), self.assertRaisesRegex(answers.Odd, "took longer than"):
+            fetch(side_effect=lambda *_, **__: Body(b"1234"))
         with unittest.mock.patch.object(answers, "MAX_DOWNLOAD", 3), self.assertRaisesRegex(answers.Odd, "https://a.invalid is larger"):
             fetch(side_effect=lambda *_, **__: Body(b"1234"))
         for error in (OSError("HTTP Error 404"), answers.http.client.IncompleteRead(b"")):
@@ -282,20 +319,26 @@ class FetchTests(ToolTestCase):
 class SmallPartTests(ToolTestCase):
     def test_licenses(self):
         long = "GPL-2.0-or-later WITH Classpath-exception-2.0"
-        self.assertEqual(pypi.pypi_license({"license_expression": long, "license": "x"}), long)
+        self.assertEqual(pypi.pypi_license({"license_expression": long, "license": ""}), long)
         text = {"license": "MIT License\n\nPermission is hereby granted", "classifiers": ["Topic :: X", "License :: OSI Approved :: MIT License"]}
         self.assertEqual(pypi.pypi_license(text), "MIT (from the classifier; the license field has no short name)")
+        self.assertEqual(pypi.pypi_license({"classifiers": ["License :: OSI Approved", "License :: Other/Proprietary License"]}), "Other/Proprietary (from the classifier; the license field has no short name)")
         text["classifiers"].append("License :: OSI Approved :: Apache Software License")
         self.assertTrue(pypi.pypi_license(text).startswith("Apache Software, MIT (from"))
         self.assertIsNone(pypi.pypi_license({"license": "UNKNOWN"}))
         self.assertEqual(npm.npm_license({"license": {"type": "MIT"}}), "MIT")
         self.assertEqual(npm.npm_license({"licenses": [{"type": "MIT"}, {"type": "ISC"}]}), "MIT OR ISC")
-        for part in ("x" * 81, None, ""):
+        self.assertEqual(npm.npm_license({"license": None, "licenses": [{"type": "GPL-3.0"}]}), "GPL-3.0")
+        self.assertEqual(npm.npm_license({"license": long * 2}), long * 2)
+        for part in ("x" * 301, None, ""):
             self.assertIsNone(npm.npm_license({"license": ["MIT", part]}))
 
     def test_npm_commands(self):
         self.assertEqual(npm.npm_commands({"bin": {"b": "x", "a": "y"}}, "@me/tool"), ["a", "b"])
         self.assertEqual(npm.npm_commands({"bin": "cli.js"}, "@me/tool"), ["tool"])
+        for name in ("@me/-x", "@me/.x"):
+            with self.assertRaisesRegex(answers.Odd, "cannot be a command name"):
+                npm.npm_commands({"bin": "cli.js"}, name)
 
     def test_what_counts_as_text(self):
         self.assertEqual(answers.text("a b", "x"), "a b")
