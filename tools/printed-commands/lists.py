@@ -150,10 +150,10 @@ def _object_pairs(text: str, starts: List[int], plain: bool, json_text: bool, us
         if words and len(words) == 1 and re.search(r"\s", words[0]):
             continue  # the text is a whole command and is read as such
         rest = read_list(args.group("args"), plain)
-        if words and rest and is_shell([*words, *rest]):
-            continue  # bash -c TEXT: the text is read where it stands
         if words and rest is not None:
             used.update({args.start("args") - 1, cmd.start("cmds") - 1})
+            if is_shell([*words, *rest]):
+                continue  # bash -c TEXT: the text is read where it stands
             yield first.start(), words + rest
 
 
@@ -203,12 +203,13 @@ def _yaml_end(lines: List[str], at: int, col: int) -> int:
     return end
 
 
-def _yaml_value(lines: List[str], at: int, col: int) -> Optional[List[str]]:
-    """The words of the key on line `at`: a scalar, [a, b] (also over several lines), or one item per line."""
+def _yaml_value(lines: List[str], at: int, col: int, bare: bool) -> Optional[List[str]]:
+    """The words of the key on line `at`: a scalar, [a, b] (also over several lines), or one item per line.
+    `bare`: an item without quotes is a word, and not the name of a variable."""
     value = YAML_MARK.sub("", (YAML_KEY.match(lines[at]).group("value") or "").strip())
     if value.startswith("["):
-        m = re.match(rf"\[({_LIST_BODY})\]", "\n".join([value, *lines[at + 1 : at + 60]]))
-        return read_list(m.group(1), True) if m else None
+        m = re.match(rf"\[({_LIST_BODY})\](?=[ \t]*(?:#|$))", "\n".join([value, *lines[at + 1 : at + 60]]), re.M)
+        return read_list(m.group(1), bare) if m else None
     if re.match(r"[|>][-+\d]*(?:\s|$)", value):
         return [" ".join(ln.strip() for ln in lines[at + 1 : _yaml_end(lines, at, col)])]
     if value and not value.startswith("#"):
@@ -259,7 +260,7 @@ def _yaml_sibling(lines: List[str], at: int, lead: str, step: int, name: str) ->
     return None
 
 
-def _yaml_pairs(text: str, used: set, spent: set) -> Iterator[Tuple[int, List[str]]]:
+def _yaml_pairs(text: str, used: set, spent: set, bare: bool, flows: List[Tuple[int, int]]) -> Iterator[Tuple[int, List[str]]]:
     """(position, words) of each YAML mapping that holds `command` and `args`, found by indentation. `spent`
     collects the numbers of the lines whose plain text is part of such a pair, so that nobody reads it again."""
     lines = text.split("\n")
@@ -273,7 +274,10 @@ def _yaml_pairs(text: str, used: set, spent: set) -> Iterator[Tuple[int, List[st
         if m is None or m.group("key") not in _YAML_ARGS:
             continue
         col = len(m.group("lead"))
-        words = None if _yaml_null(lines, at, col) else _yaml_value(lines, at, col)
+        flow = bisect.bisect_left(flows, (starts[at] + col,)) - 1
+        if flow >= 0 and starts[at] + col < flows[flow][1]:
+            continue  # inside {...}, which was read as a whole
+        words = None if _yaml_null(lines, at, col) else _yaml_value(lines, at, col, bare)
         if words is None:
             continue
         found = _yaml_sibling(lines, at, m.group("lead"), 1, m.group("key"))
@@ -281,7 +285,7 @@ def _yaml_pairs(text: str, used: set, spent: set) -> Iterator[Tuple[int, List[st
             found = _yaml_sibling(lines, at, m.group("lead"), -1, m.group("key"))
         if found is not None and _yaml_null(lines, found, col):
             found = None
-        args = _yaml_value(lines, found, col) if found is not None else None
+        args = _yaml_value(lines, found, col, bare) if found is not None else None
         texts: list = []
         if m.group("key") == "entrypoint":  # here a plain text is split into words, as a shell does
             texts = [k for k in (at, found) if k is not None and re.match(r"[^\[#*]", YAML_MARK.sub("", YAML_KEY.match(lines[k]).group("value") or ""))]
@@ -290,17 +294,17 @@ def _yaml_pairs(text: str, used: set, spent: set) -> Iterator[Tuple[int, List[st
             if args is not None:
                 words = split_words(" ".join(words)) if at in texts else words
                 args = split_words(" ".join(args)) if found in texts else args
+        if found is not None:
+            taken.add(found)
+        for k in (at, *([found] if found is not None else [])):
+            bracket = lines[k].find("[", YAML_KEY.match(lines[k]).end("key"))
+            used.add(starts[k] + bracket if bracket >= 0 else -1)
         if is_shell([*words, *(args or [])]) or not (words or args):
             continue  # the text after -c is read where it stands
         if args is None and (len(words) < 2 or found is not None):
             continue  # one word without arguments, or arguments that cannot be read
         if args is not None and len(words) == 1 and re.search(r"\s", words[0]):
             continue  # the whole line is a command and is read as such
-        for k in (at, *([found] if found is not None else [])):
-            bracket = lines[k].find("[", YAML_KEY.match(lines[k]).end("key"))
-            used.add(starts[k] + bracket if bracket >= 0 else -1)
-        if found is not None:
-            taken.add(found)
         for k in texts:
             spent.update(range(k + 1, _yaml_end(lines, k, col) + 1))
         first = at if found is None else min(at, found)
@@ -317,11 +321,12 @@ def _flow_words(found: dict) -> Optional[List[str]]:
     if command is None or (entry is None and (not command[2] or len(command[1]) < 2 or "args" in found)):
         return None
     words = [*(entry[1] if entry else []), *command[1]]
-    return words if words and not is_shell(words) else None
+    return words or None
 
 
-def _flow_pairs(text: str, used: set) -> Iterator[Tuple[int, List[str]]]:
-    """(position, words) of each {...} in YAML that holds a command in such a way. One pass, innermost first."""
+def _flow_pairs(text: str, used: set, flows: List[Tuple[int, int]]) -> Iterator[Tuple[int, List[str]]]:
+    """(position, words) of each {...} in YAML that holds a command in such a way. One pass, innermost first.
+    `flows` collects where each outermost one starts and ends."""
     pos = text.find("{")
     while pos >= 0:
         open_marks: List[dict] = []  # of each [ and { that is open: start, key, and what is found under each key
@@ -337,9 +342,11 @@ def _flow_pairs(text: str, used: set) -> Iterator[Tuple[int, List[str]]]:
                 open_marks.pop()
                 words = _flow_words(top["found"]) if top["map"] else None
                 if words:
-                    used.update(found[0] for found in top["found"].values())
-                    yield top["start"], words
+                    used.update(top["found"][key][0] for key in ("entrypoint", "command") if key in top["found"])
+                    if not is_shell(words):
+                        yield top["start"], words
                 if not open_marks:
+                    flows.append((top["start"], pos))
                     break
             elif mark == ",":
                 top["key"] = None
@@ -362,10 +369,12 @@ def _unquote_flow(m: re.Match) -> str:
 _LIST_KEY = re.compile(r"""(?:\b(?:command|cmd|entrypoint)["']?\s*[:=]|^\s*(?:RUN|CMD|ENTRYPOINT))\s*$""", re.I | re.M)
 
 
-def listed_commands(text: str, starts: List[int], plain: bool = False, json_text: bool = False, spent: Optional[set] = None) -> Iterator[Listed]:
-    """`command` and `args` pairs, and lists that start with a tool. `spent` collects the lines nobody should read again."""
+def listed_commands(text: str, starts: List[int], plain: bool = False, json_text: bool = False, code: bool = False, spent: Optional[set] = None) -> Iterator[Listed]:
+    """`command` and `args` pairs, and lists that start with a tool. `plain`: a YAML file. `code`: a word without quotes
+    is a variable. `spent` collects the lines nobody should read again."""
     used: set = set()
-    found = {(line_of(starts, pos), tuple(words)): None for pos, words in (*_object_pairs(text, starts, plain, json_text, used), *(_flow_pairs(text, used) if plain else ()), *_yaml_pairs(text, used, set() if spent is None else spent))}
+    flows: List[Tuple[int, int]] = []
+    found = {(line_of(starts, pos), tuple(words)): None for pos, words in (*_object_pairs(text, starts, plain, json_text, used), *(_flow_pairs(text, used, flows) if plain else ()), *_yaml_pairs(text, used, set() if spent is None else spent, not code, flows))}
     for line, words in found:
         yield Listed(line, list(words), True)
     for pos, words in _bare_lists(text, used):

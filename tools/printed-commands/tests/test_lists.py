@@ -11,7 +11,7 @@ from lists import is_shell, line_starts, listed_commands, read_list
 
 class ListTests(ToolTestCase):
     def lists(self, path: str, text: str):
-        found = listed_commands(text, line_starts(text), plain=path.endswith(".yml"), json_text=path.endswith(".json"))
+        found = listed_commands(text, line_starts(text), plain=path.endswith(".yml"), json_text=path.endswith(".json"), code=path.endswith((".py", ".js")))
         return [(item.line, item.words) for item in found]
 
     def yaml(self, text: str):
@@ -114,6 +114,27 @@ class ListTests(ToolTestCase):
             self.assertEqual(sure(f'run([{start} "pip", "install", "foo"])'), [(["pip", "install", "foo"], False)])
         self.assertEqual(sure('run(["uvx", name])'), [])
         self.assertEqual(sure('["echo", "uvx"]'), [])
+
+    def test_a_variable_is_no_word(self):
+        for path, key in (("a.py", '"command"'), ("a.js", "command")):
+            for end in (",", ""):
+                for items, want in (('"uvx", name', []), ('"uvx", "foo"', [(2, ["uvx", "foo"])])):
+                    self.assertEqual(self.lists(path, f"x = {{\n    {key}: [{items}]{end}\n}}"), want, (path, items))
+            self.assertEqual(self.lists(path, f'x = {{\n    {key}: "uvx",\n    "args": [name],\n}}'), [])
+        self.assertEqual(self.lists("a.md", 'x = {\n  command: ["uvx", name],\n}'), [])
+        self.assertEqual(self.lists("a.md", "command: [uvx, foo]  # why"), [(1, ["uvx", "foo"])])
+
+    def test_a_flow_mapping_is_read_as_a_whole(self):
+        for entry, want in (("echo", ["echo", "uvx", "foo"]), ("[echo]", ["echo", "uvx", "foo"]), ("[sh, -c]", None)):
+            for text in (f"app: {{entrypoint: {entry},\n  command: [uvx, foo]}}", f"app: {{\n  command: [uvx, foo],\n  entrypoint: {entry}}}"):
+                self.assertEqual(self.lists("a.yml", text), [(1, want)] if want else [], text)
+        self.assertEqual(self.lists("a.yml", 'app: {command: [echo, hi], x: ["uvx", "foo"]}\nb:\n  command: [uvx, bar]'), [(1, ["echo", "hi"]), (3, ["uvx", "bar"]), (1, ["uvx", "foo"])])
+
+    def test_words_after_the_text_of_a_shell_are_its_arguments(self):
+        for command in ("[uvx, foo]", '["uvx", "foo"]', "\n  - uvx\n  - foo"):
+            for text in (f"entrypoint: [sh, -c]\ncommand: {command}", f"command: {command}\nentrypoint: [sh, -c]", f"command: [sh, -c]\nargs: {command}"):
+                self.assertEqual(self.lists("a.yml", text), [], text)
+        self.assertEqual(self.lists("a.json", '{"command": ["sh", "-c"], "args": ["uvx", "foo"]}'), [])
 
     def test_read_list(self):
         for body, plain, want in (('"a", \'b\', ', False, ["a", "b"]), ("a, b c", True, ["a", "b c"]), ("a", False, None), ('"a" # x, "y"\n, "z"', False, ["a", "z"]), ("", False, []), ('"a", [1]', False, None)):
