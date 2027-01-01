@@ -62,10 +62,23 @@ class DownloadTests(ToolTestCase):
 
     def test_answers_that_are_not_whole(self):
         for sent in (
-            answer("Content-Length: 9"), answer("Content-Length: 2\r\nContent-Length: 9"), answer("Transfer-Encoding: chunked", b"1\r\n{\r\n1\r\n}"), answer("Transfer-Encoding: chunked", b"1\r\n{xx1\r\n}\r\n0\r\n\r\n"), b"", b"hello",
+            answer("Content-Length: 9"), answer("Content-Length: 2\r\nContent-Length: 9"), answer("Content-Length: 9\r\nContent-Length: 2"), answer("Transfer-Encoding: chunked", b"1\r\n{\r\n1\r\n}"), answer("Transfer-Encoding: chunked", b"1\r\n{xx1\r\n}\r\n0\r\n\r\n"), b"", b"hello",
         ):
-            with self.subTest(sent), Server(sent) as server, self.assertRaisesRegex(Odd, "http://127.0.0.1:.*curl: "):
+            with self.subTest(sent), Server(sent) as server, self.assertRaisesRegex(Odd, "http://127.0.0.1:.*(?:curl: |announced )"):
                 download.download(server.url)
+
+    def test_what_curl_reports(self):
+        """Also of a curl that is less strict about the headers than the one on this computer."""
+        for body, report, good in (
+            (b"{}", '200{"content-length":["2"]}', True), (b"{}", "200{}", True), (b"{}", '200{"content-length":["2","2"]}', True), (b"{}", '200{"content-length":["9","2"]}', False), (b"{}", '200{"content-length":["2","9"]}', False),
+            (b"{}", '200{"content-length":["2, 2"]}', False), (b"{}", "200%{header_json}", False), (b"{}", "200", False), (b"{}", "", False), (b"{}", "200{", False), (b"{}", '206{"content-length":["2"]}', False),
+        ):
+            done = unittest.mock.Mock(returncode=0, stdout=body, stderr=f"\n{report}\n".encode())
+            with self.subTest(report), unittest.mock.patch.object(download.subprocess, "run", return_value=done):
+                if good:
+                    self.assertEqual(download.download("http://a.invalid"), body)
+                else:
+                    self.assertRaises(Odd, download.download, "http://a.invalid")
 
     def test_other_answers(self):
         for status in ("206 Partial Content", "203 Other", "404 Not Found", "500 Broken", "302 Found"):
