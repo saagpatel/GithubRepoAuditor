@@ -6,12 +6,15 @@ import time
 import unittest
 
 from support import ToolTestCase
-from lists import is_shell, line_starts, listed_commands, read_list
+from lists import line_starts, listed_commands
+from objects import is_shell
+
+KINDS = {".yml": "yaml", ".json": "json", ".toml": "toml", ".py": "code", ".js": "code"}
 
 
 class ListTests(ToolTestCase):
     def lists(self, path: str, text: str):
-        found = listed_commands(text, line_starts(text), plain=path.endswith(".yml"), json_text=path.endswith(".json"), code=path.endswith((".py", ".js")))
+        found = listed_commands(text, line_starts(text), KINDS.get(path[1:], "any"))
         return [(item.line, item.words) for item in found]
 
     def yaml(self, text: str):
@@ -100,7 +103,7 @@ class ListTests(ToolTestCase):
             self.assertEqual(self.lists("a.yml", text), [], text)
         spent: set = set()
         text = "a: 1\nentrypoint: uvx\ncommand: >-\n  foo\n  bar\nb: 2"
-        self.assertEqual(len(list(listed_commands(text, line_starts(text), plain=True, spent=spent))), 1)
+        self.assertEqual(len(list(listed_commands(text, line_starts(text), "yaml", spent))), 1)
         self.assertEqual(spent, {2, 3, 4, 5})
 
     def test_lists_that_start_with_a_tool(self):
@@ -124,10 +127,35 @@ class ListTests(ToolTestCase):
         self.assertEqual(self.lists("a.md", 'x = {\n  command: ["uvx", name],\n}'), [])
         self.assertEqual(self.lists("a.md", "command: [uvx, foo]  # why"), [(1, ["uvx", "foo"])])
 
+    def test_a_variable_is_no_command(self):
+        for path, text in (
+            ("a.py", 'run(command=uvx, args=["foo"])'), ("a.py", 'run(args=["foo"], command=uvx)'), ("a.js", 'run({command: uvx, args: ["foo"]})'), ("a.js", 'run({args: ["foo"], command: uvx})'),
+            ("a.js", 'x = {\n  command: uvx,\n  args: ["foo"],\n}'), ("a.js", 'x = {\n  args: ["foo"],\n  command: uvx\n}'), ("a.py", 'command: uvx\nargs: ["foo"]'),
+        ):
+            self.assertEqual(self.lists(path, text), [], text)
+            self.assertEqual([w for _, w in self.lists(path, text.replace("uvx", '"uvx"'))], [["uvx", "foo"]], text)
+
+    def test_commented_settings(self):
+        for mark in ("#", "# ", "  #", "//"):
+            self.assertEqual(self.lists("a.yml", f"command: uvx\n{mark}command: npx\nargs: [foo]"), [(1, ["uvx", "foo"])], mark)
+            self.assertEqual(self.lists("a.toml", f'command = "uvx"\n{mark}command = "npx"\nargs = ["foo"]'), [(1, ["uvx", "foo"])], mark)
+        self.assertEqual(self.lists("a.toml", 'x = 1 #command = "npx"\nargs = ["foo"]'), [])
+        self.assertEqual(self.lists("a.yml", "# {\nb: {command: [uvx, foo]} # {\n"), [(2, ["uvx", "foo"])])
+
+    def test_indentation_in_toml_says_nothing(self):
+        for text in ('[t]\n  command = "uvx"\n# note\n  args = ["foo"]', '[t]\n  command = "uvx"\nargs = ["foo"]', '[t]\ncommand = "uvx"\n    args = ["foo"]', '[t]\n  args = ["foo"]\n\ncommand = "uvx"'):
+            self.assertEqual([w for _, w in self.lists("a.toml", text)], [["uvx", "foo"]], text)
+        self.assertEqual(self.lists("a.py", 'command = "uvx"\ndef f():\n    args = ["foo"]'), [])
+
+    def test_which_list_is_surely_a_command(self):
+        for before, sure in (("command: ", True), ("command:\n  ", True), ("CMD ", True), ("command:\n  - echo\n  - hi\nnames: ", False), ("command: x\nnames: ", False), ("x-command: ", False), ("CMD x\ny = ", False)):
+            text = before + '["uvx", "foo"]'
+            self.assertEqual([item.sure for item in listed_commands(text, line_starts(text)) if "uvx" in item.words], [sure], before)
+
     def test_a_flow_mapping_is_read_as_a_whole(self):
         for entry, want in (("echo", ["echo", "uvx", "foo"]), ("[echo]", ["echo", "uvx", "foo"]), ("[sh, -c]", None)):
-            for text in (f"app: {{entrypoint: {entry},\n  command: [uvx, foo]}}", f"app: {{\n  command: [uvx, foo],\n  entrypoint: {entry}}}"):
-                self.assertEqual(self.lists("a.yml", text), [(1, want)] if want else [], text)
+            for line, text in ((1, f"app: {{entrypoint: {entry},\n  command: [uvx, foo]}}"), (2, f"app: {{\n  command: [uvx, foo],\n  entrypoint: {entry}}}")):
+                self.assertEqual(self.lists("a.yml", text), [(line, want)] if want else [], text)
         self.assertEqual(self.lists("a.yml", 'app: {command: [echo, hi], x: ["uvx", "foo"]}\nb:\n  command: [uvx, bar]'), [(1, ["echo", "hi"]), (3, ["uvx", "bar"]), (1, ["uvx", "foo"])])
 
     def test_words_after_the_text_of_a_shell_are_its_arguments(self):
@@ -136,9 +164,69 @@ class ListTests(ToolTestCase):
                 self.assertEqual(self.lists("a.yml", text), [], text)
         self.assertEqual(self.lists("a.json", '{"command": ["sh", "-c"], "args": ["uvx", "foo"]}'), [])
 
-    def test_read_list(self):
-        for body, plain, want in (('"a", \'b\', ', False, ["a", "b"]), ("a, b c", True, ["a", "b c"]), ("a", False, None), ('"a" # x, "y"\n, "z"', False, ["a", "z"]), ("", False, []), ('"a", [1]', False, None)):
-            self.assertEqual(read_list(body, plain), want, body)
+    def words(self, path: str, text: str):
+        return [words for _, words in self.lists(path, text)]
+
+    def test_a_key_in_a_comment_or_a_text(self):
+        for path, text in (
+            ("a.toml", 'command = "uvx" # old command = "npx"\nargs = ["foo"]'), ("a.yml", "image: x # old command: npx\ncommand: uvx\nargs: [foo]"), ("a.js", 'x = {command: "uvx", // was command: "npx",\n args: ["foo"]}'),
+            ("a.yml", "command: uvx\ndescription: |\n  Pass args: [old] to it\nargs: [foo]"), ("a.yml", "d: |\n  the command: npx\nargs: [foo]\ncommand: uvx"), ("a.toml", "d = 'set command = \"npx\"'\nargs = [\"foo\"]\ncommand = \"uvx\""),
+            ("a.js", """{d: '5" x', command: 'uvx', e: '6"', args: ['foo']}"""), ("a.js", 'x = {command: "uvx", /* args: ["old"], */ args: ["foo"]}'), ("a.yml", 'image: "python" # {command: [npx, x]}\nb: {command: [uvx, foo]}'),
+            ("a.yml", "a: it's # {command: [npx, x]}\nb: {command: [uvx, foo]}"), ("a.json", '{"command": "uvx",\n"env":\n["a"]\n, "args": ["foo"]}'),
+        ):
+            self.assertEqual(self.words(path, text), [["uvx", "foo"]], text)
+
+    def test_a_value_that_is_more_than_a_text(self):
+        for text in (
+            '{"command": "uvx" + end, "args": ["foo"]}', '{"command": "uvx" if a else "npx", "args": ["foo"]}', '{"command": "uvx", "args": ["foo"] + more}', '{"command": "uvx", "args": ["foo"].concat(more)}', '{"command": a || "uvx", "args": ["foo"]}',
+            '{"command": "uvx",\n "args": ["foo"]\n + more}', '{"command": f"uvx{v}", "args": ["foo"]}', '{"command": `uvx${v}`, "args": ["foo"]}', '{"command": "uvx", "args": [*a, "foo"]}', '{"command": "uvx", "args": ["foo" "bar"]}',
+        ):
+            self.assertEqual(self.words("a.py", "x = " + text), [], text)
+        for text in ('{command: "uvx", args: ["foo"] as const}', 'f(command="uvx", args=["foo"])', 'command: str = "uvx"\nargs: list[str] = ["foo"]', 'const command = "uvx";\nconst args = ["foo"];', '{command: `uvx`, args: [r"foo"]}', 'command := "uvx"\nargs := ["foo"]'):
+            self.assertEqual(self.words("a.js" if "{" in text or "const" in text else "a.py", text), [["uvx", "foo"]], text)
+        for head in ("def f() -> None:", "if x:", "class A:", "x = {}", "else:"):
+            self.assertEqual(self.lists("a.py", f'{head}\n    command = "uvx"\n    args = ["foo"]\n    b = [*args]'), [(2, ["uvx", "foo"])], head)
+        self.assertEqual(self.words("a.js", 'x = {command:\n  "uvx", args:\n  ["foo"]}'), [["uvx", "foo"]])
+        self.assertEqual(self.words("a.py", 'command = \\\n  "uvx"\nargs = (\n  ["foo"])'), [])
+        self.assertEqual(self.words("a.py", 'if command == "uvx" and args == ["foo"]: pass'), [])
+
+    def test_strings_of_each_format(self):
+        for path, text, word in (
+            ("a.toml", 'command = """uvx"""\nargs = ["""foo"""]', "foo"), ("a.toml", "command = 'uvx'\nargs = ['''foo''']", "foo"), ("a.yml", "command: uvx\nargs: ['''foo''']", "'foo'"), ("a.yml", 'command: uvx\nargs: ["\\x41b"]', "Ab"),
+            ("a.toml", 'command = "uvx"\nargs = ["\\U00000041b"]', "Ab"), ("a.yml", 'command: uvx\nargs: ["c\\"d\\x41"]', 'c"dA'), ("a.py", "x(command='uvx', args=['a\\\\b'])", "a\\b"), ("a.js", "x({command: 'uvx', args: ['say \\'hi\\', now']})", "say 'hi', now"),
+            ("a.json", '{"command": "uvx", "args": ["\\ud83d\\ude00\\/"]}', "\U0001f600/"), ("a.py", 'x(command="uvx", args=["C:\\dir"])', "C:\\dir"), ("a.yml", 'command: uvx\nargs: ["a\n  b\n\n  c"]', "a b\nc"), ("a.py", 'x(command="uvx", args=["""a\nb"""])', "a\nb"),
+        ):
+            self.assertEqual(self.words(path, text), [["uvx", word]], text)
+
+    def test_what_yaml_allows_in_a_value(self):
+        for text in (
+            "entrypoint: [uvx]\ncommand: [foo, //srv/share, 3]", "command: uvx\nargs: [foo, //srv/share, !!str 3]", "command: uvx\nargs: [&a foo, //srv/share, 3]", "{entrypoint: [uvx], command: !!str foo //srv/share 3}", 's: {"entrypoint":uvx,"command":foo //srv/share 3}',
+            "s: {command: uvx, args: &a [foo, //srv/share, 3]}", "a: open { here\ns:\n  entrypoint: [uvx]\n  command: [foo, //srv/share, 3]\nb: close } x", "command: uvx\nargs:\n  [foo, //srv/share, 3]", "command: uvx\nargs:\n- foo\n-  //srv/share\n- 3",
+            "- - command: uvx\n    args: [foo, //srv/share, 3]", '"command": uvx\n"args": [foo, //srv/share, 3]', "a: 1\n? x\ncommand: uvx\nargs: [foo, //srv/share, 3]", "a:\n- command: uvx\n  x:\n  - args: [no]\n  args: [foo, //srv/share, 3]",
+        ):
+            self.assertEqual(self.words("a.yml", text), [["uvx", "foo", "//srv/share", "3"]], text)
+        for text in ("command: uvx\nargs: [*pkg, foo]", "command: uvx\nargs:\n  - *pkg\n  - foo", "command: *x\nargs: [foo]", "command: uvx\nargs:\n  - a: b", "command: uvx\nargs: {a: b}", "command: uvx\nargs: [[foo]]", "command:\n  args: [foo]", "command: uvx\nargs: [foo"):
+            self.assertEqual(self.words("a.yml", text), [], text)
+        self.assertEqual(self.words("a.yml", "{command: ~/bin/uvx, args: [foo]}"), [["~/bin/uvx", "foo"]])
+        self.assertEqual(self.words("a.yml", 'command: uvx\n  foo\nargs: [x]'), [])
+
+    def test_a_page(self):
+        self.assertEqual(self.words("a.md", '## A\nUse `command = "uvx"`.\n\n## B\nUse `args = ["foo"]`.'), [])
+        for text in (
+            'Use `command = "uvx"` and `args = ["foo"]`.', '```toml\n[a]\ncommand = "uvx"\n\nargs = ["foo"]\n```', '"command": "uvx",\n"args": ["foo"]', "```yaml\ncommand: uvx\nargs: [foo]\n```", 'A smiley :( and\n\n{"command": "uvx", "args": ["foo"]}', "don't\n\ncommand: uvx\nargs: ['foo']",
+            'server {\n  command = "uvx"\n  args = ["foo"]\n}', '{\n  // why\n  "command": "uvx",\n  "args": [\n    "foo", // x\n  ],\n}',
+        ):
+            self.assertEqual(self.words("a.md", text), [["uvx", "foo"]], text)
+        for text in ('```\ncommand = "uvx"\n```\n```\nargs = ["foo"]\n```', '{"command": "uvx"} and {"args": ["foo"]}', 'x = {\n  command: ["uvx", name]\n}', "command: uvx\nThen write\nargs: [foo]"):
+            self.assertEqual(self.words("a.md", text), [], text)
+
+    def test_settings_inside_a_text(self):
+        for path, text, line in (
+            ("a.py", 'D = """\nAdd:\n\n  {"command": "uvx", "args": ["foo"]}\n"""', 4), ("a.yml", 'data: |\n  {\n    "command": "uvx", "args": ["foo"]}\n', 3), ("a.js", """x = '{"command": "uvx", "args": ["foo"]}'""", 1), ("a.py", '"""\ncommand: uvx\nargs:\n  - foo\n"""', 2),
+            ("a.json", json.dumps({"text": json.dumps({"command": "uvx", "args": ["foo"]})}), 1),
+        ):
+            self.assertEqual(self.lists(path, text), [(line, ["uvx", "foo"])], text)
+        self.assertEqual(self.lists("a.py", '# run(["uvx", "foo"])\n# {"command": "npx", "args": ["bar"]}'), [(1, ["uvx", "foo"])])
 
     def test_is_shell(self):
         for words, want in ((["bash", "-c", "x"], True), (["/bin/sh", "-lc"], True), (["sh", "-e", "-c", "x"], True), (["bash", "x.sh"], False), ([], False), (["uvx", "-c"], False)):
@@ -147,7 +235,8 @@ class ListTests(ToolTestCase):
     def test_large_files_are_read_in_seconds(self):
         for path, text in (
             ("a.js", "x=[" + '{command:"uvx",args:["a"]},' * 20_000 + "]"), ("a.json", '{"command":"uvx",' + '"k":"v",' * 60_000 + '"args":["a"]}'), ("a.yml", "- {command: [uvx, a], x: 1}\n" * 15_000),
-            ("a.yml", "command: uvx\nargs:\n" + "  - a\n" * 30_000), ("a.yml", "{command " * 20_000), ("a.toml", '"""' * 20_001 + 'command="uvx"\n' * 3000),
+            ("a.yml", "command: uvx\nargs:\n" + "  - a\n" * 30_000), ("a.yml", "{command " * 20_000), ("a.yml", "# {\n" + "# " * 20_000 + "\n"), ("a.yml", "# {\n" * 20_000), ("a.yml", "a: {\n" + "# {\n" * 20_000), ("a.yml", "{ # x\n" * 20_000), ("a.yml", "{ : " * 20_000), ("a.js", '{command:"a",x:' * 2000 + '"' + '\\"' * 20_000), ("a.js", 'x = "command' + '\\"' * 40_000), ("a.json", '{"command":"a","x":' * 20_000 + "1" + "}" * 20_000), ("a.js", "command /*" * 20_000), ("a.md", "command (" * 20_000 + "]" * 20_000), ("a.py", "command `" * 20_001), ("a.yml", "command: {\n" * 20_000), ("a.yml", 'command: "\n' * 20_001),
+            ("a.toml", '"""' * 20_001 + 'command="uvx"\n' * 3000),
         ):
             start = time.process_time()
             self.lists(path, text)

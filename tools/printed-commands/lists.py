@@ -1,14 +1,13 @@
-"""Commands that a file gives as a list of words: `command` and `args`, compose, and lists such as ["uvx", "NAME"]."""
+"""Commands that a file gives as a list of words: `command` and `args`, compose, and lists such as ["uvx", "NAME"].
+
+objects.py reads what stands in brackets. This file reads YAML by its indentation, and puts both together."""
 from __future__ import annotations
 
 import bisect
-import json
 import re
-from typing import Iterator, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
-from words import split_words
-
-LONG_LINE = 4000  # generated or minified: read as it is, never joined with its neighbours
+from objects import END, HEADER, KEYS, WORTH, Finds, Value, read_flow, read_tokens, unquote
 
 
 class Listed(NamedTuple):
@@ -25,357 +24,260 @@ def line_of(starts: List[int], pos: int) -> int:
     return bisect.bisect_right(starts, pos)
 
 
-STRING_RE = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
-STR = r"""(?:"(?:[^"\\\n]|\\.)*+"|'(?:''|[^'\\\n]|\\(?:(?!'\s*(?:[,\]}#\n]|$)).)?)*+')"""  # a string on one line
-_COMMENT = r"(?<=[\s,\[])(?:\#|//)[^\n]*+"
-# The inside of [ ... ]: a bracket in a string or comment does not count. No nesting, and never endless.
-_LIST_BODY = rf"(?:{STR}|{_COMMENT}|[^\[\]\"']){{0,4000}}+"
+_ANCHOR = re.compile(r"(?:[&!][^\s\[\]{},]*(?:[ \t]+|$))+", re.M)  # or a tag, before the value
 _KEY = re.compile(
-    rf"""(?<![\w.-])(?P<q>["']?)(?:command(?P=q)\s*[:=]\s*(?:\[(?P<cmds>{_LIST_BODY})\]|(?P<cmd>{STR}|[\w./@-]++(?=[ \t]*(?:[,}}\n]|$|\#|//))))|args(?P=q)\s*[:=]\s*\[(?P<args>{_LIST_BODY})\])"""
+    r"""(?P<key>"(?:[^"\\\n]|\\.)*+"|'(?:''|[^'\n])*+'|(?:[^\s,\[\]{}#&*!|>'"%@`:-]|-(?=\S))(?:[^\s:#]|:(?=\S)|(?<=\S)\#|[ \t]+(?![\s\#]))*+)[ \t]*:(?=\s|$)[ \t]*""", re.M
 )
-# What the walk from one key to its partner steps over: strings, comments, brackets, and where an entry ends.
-_LONG_STR = r"(?:\"{3}[\s\S]*?\"{3}|'{3}[\s\S]*?'{3})"  # a string on several lines
-_STEP = re.compile(
-    rf"""{_LONG_STR}|^[ \t]*\[\[?(?:[\w. \t-]|{STR})+\]\]?[ \t]*(?:\#.*)?$|^[ \t]*(?:```|~~~)|^(?:---|\.\.\.)(?=\s|$)[^\n]*|{STR}|{_COMMENT}|[\[{{(]|[\]}})]""", re.MULTILINE
-)
-_ARGS_BARE = re.compile(
-    rf"""\[(?:\s|{_COMMENT})*+(?:(?:["'][\w./~-]{{0,200}}python[\d.]*["']|sys\.executable)\s*,\s*["']-m["']\s*,\s*|["'](?:CMD|sudo)["']\s*,\s*)?["'](?P<cmd>(?:[\w.~-]{{0,80}}/){{0,20}}(?:uvx?|npx|npm|pnpm|pnpx|bunx?|yarn|pipx|pip[\d.]*|mcp-audits?))["']\s*,(?P<args>{_LIST_BODY})\]""",
-)
-_ITEM = re.compile(rf"""\s*(?:(?P<quoted>{STR})|(?P<plain>[^\s"',\[\]{{}}][^,\[\]{{}}\n]*+))\s*(?:,|$)""")
+_QUOTED = re.compile(r""""(?:[^"\\]|\\[\s\S])*+"|'(?:''|[^'])*+'""")
+_BLOCK = re.compile(r"[|>][-+\d]*(?=\s|$)")
+_REST = re.compile(r"[ \t]*(?:(?<=\s)#[^\n]*)?$", re.M)  # nothing more on this line
 
 
-def unquote(raw: str) -> str:
-    if raw[0] == '"':
-        try:
-            return json.loads(raw)
-        except ValueError:
-            return raw[1:-1]  # an escape JSON does not know: keep the text as written
-    return raw[1:-1].replace("''", "'").replace("\\'", "'")  # as YAML and as source code write a quote
-
-
-def read_list(body: str, plain: bool) -> Optional[List[str]]:
-    """The items between [ and ], or None when one is not a string (bare words count only where `plain`)."""
-    body = re.sub(rf"({STR})|{_COMMENT}", lambda m: m.group(1) or "", body)
-    out: List[str] = []
-    pos = 0
-    while body[pos:].strip():
-        m = _ITEM.match(body, pos)
-        if m is None or (m.group("plain") and not plain):
-            return None
-        out.append(unquote(m.group("quoted")) if m.group("quoted") else m.group("plain").strip())
-        pos = m.end()
+def _block_text(mark: str, signs: str, col: int, lines: Sequence[str]) -> str:
+    """The text below | or >, without the line breaks at its end. `col`: of the key it belongs to."""
+    given = re.search(r"[1-9]", signs)  # how much further in the text stands, where it begins with a blank
+    first = next((ln for ln in lines if ln.strip()), "")
+    margin = max(col, 0) + int(given.group(0)) if given else len(first) - len(first.lstrip())
+    lines = [ln[margin:] if ln.strip() else "" for ln in lines]
+    if mark == "|":
+        return "\n".join(lines).rstrip("\n")
+    out, empty = "", 0
+    further = False  # a line that stands further in keeps its line breaks
+    for ln in lines:
+        if not ln:
+            empty += 1
+            continue
+        inward = ln[0] in " \t"
+        out += "\n" * (empty + (1 if further or inward else 0)) or " " if out else ""
+        out, empty, further = out + ln, 0, inward
     return out
 
 
-def _partner(text: str, pos: int, want_args: bool, whole: bool) -> Optional[re.Match]:
-    """The sibling `args` (or `command`) after pos in the same object, with any other keys in between. In JSON the
-    object itself (`whole`) is the limit."""
-    depth = 0
-    end = len(text) if whole else min(len(text), pos + 20_000)
-    key = _KEY.search(text, pos, end)
-    while pos < end:
-        if key and key.start() < pos:
-            key = _KEY.search(text, pos, end)
-        step = _STEP.search(text, pos, end)
-        if key and (step is None or key.start() <= step.start()):
-            if depth == 0:
-                return key if (key.group("args") is not None) == want_args else None
-            pos = key.end()
-            continue
-        if step is None:
-            return None
-        mark = step.group(0).strip()
-        if mark in ("[", "{", "("):
-            depth += 1
-        elif mark in ("]", "}", ")"):
-            depth -= 1
-            if depth < 0:
-                return None
-        elif not depth and mark[0] not in "\"'#/":
-            return None  # a TOML table header or the end of a fenced block or YAML document
-        pos = step.end()
-    return None
+class _Mapping:
+    __slots__ = ("col", "found", "key", "items", "dash")
+
+    def __init__(self, col: int):
+        self.col = col
+        self.found: Dict[str, Tuple[int, Value]] = {}
+        self.key = ""  # the one that still waits for its value
+        self.items: List[Value] = []  # its list so far, each on a line with a dash
+        self.dash = -1
 
 
-def _line_lead(text: str, starts: List[int], pos: int) -> Tuple[int, str]:
-    """(start of the line, its blanks and dashes) for the line that holds pos."""
-    start = starts[bisect.bisect_right(starts, pos) - 1]
-    return start, _LEAD.match(text, start).group(0)
+class _Lines:
+    def __init__(self, text: str, finds: Finds, depth: int, whole: bool):
+        self.text, self.finds, self.depth, self.whole = text, finds, depth, whole  # whole: a YAML file, not a page
+        self.lines, self.starts = text.split("\n"), line_starts(text)
+        self.open: List[_Mapping] = []  # the mappings around this line
 
+    def indent(self, i: int) -> int:
+        return len(self.lines[i]) - len(self.lines[i].lstrip())
 
-_LEAD = re.compile(r"[ \t-]*")
+    def stop(self, i: int) -> int:
+        return self.starts[i] + len(self.lines[i])
 
+    def below(self, i: int, col: int, flow: bool = False) -> int:
+        """The line after the value that begins on line `i`. The bracket that closes a list may stand below its key."""
+        end = i + 1
+        while end < len(self.lines) and (
+            not self.lines[end].strip() or self.indent(end) > col or (flow and self.indent(end) == col and self.lines[end].lstrip()[0] in "]}")
+        ):
+            end += 1
+        return end
 
-def _leaves_mapping(text: str, starts: List[int], first: re.Match, second: re.Match) -> bool:
-    """Keys at the start of a line may be YAML: a line indented less in between ends the mapping, and a
-    key in another column belongs to another one."""
-    if text.find("\n", first.end(), second.start()) < 0:
-        return False
-    start, lead = _line_lead(text, starts, first.start())
-    if start + len(lead) < first.start():
-        return False
-    other_start, other = _line_lead(text, starts, second.start())
-    if other_start + len(other) >= second.start() and len(other) != len(lead):
-        return True
-    between = text[first.end() : second.start()] + "x"
-    return any(len(ln) - len(ln.lstrip()) < len(lead) for ln in between.split("\n")[1:] if ln.strip())
+    def inner(self, start: int, end: int) -> None:
+        """A text may hold commands of its own, such as JSON in a block of text. In a page everything is read already."""
+        if self.whole:
+            self.finds.nested(self.text[start:end], start, self.depth)
 
+    # ------------------------------------------------ mappings
 
-def _commented(text: str, starts: List[int], m: re.Match) -> bool:
-    start = starts[bisect.bisect_right(starts, m.start()) - 1]
-    return re.compile(r"[ \t]*(?:#(?=\s)|//)").match(text, start, m.start()) is not None or text[max(0, m.start() - 2) : m.start()] == "# "
+    def settle(self, mapping: _Mapping) -> None:
+        self.fill(mapping)
+        args = mapping.found.get("args")
+        if args and args[1].kind == "text":
+            args[1].kind = "list"  # one argument, written without a list
+        self.finds.settle(mapping.found)
+        mapping.found = {}
 
+    def fill(self, mapping: _Mapping) -> None:
+        """The key that waited has the list below it, or nothing."""
+        if mapping.key in KEYS and mapping.items:
+            good = all(item.kind == "text" for item in mapping.items)
+            value = Value("list", [item.words[0] for item in mapping.items]) if good else Value("odd")
+            mapping.found[mapping.key] = (mapping.found[mapping.key][0], value)
+        mapping.key, mapping.items, mapping.dash = "", [], -1
 
-def is_shell(words: Sequence[str]) -> bool:
-    return bool(words) and re.fullmatch(r"(?:\S*/)?(?:ba|z|da)?sh", words[0]) is not None and any(re.fullmatch(r"-[a-z]*c", w) for w in words[1:3])
+    def leave(self, col: int) -> None:
+        """A line at this column ends every mapping further in."""
+        while self.open and self.open[-1].col > col:
+            self.settle(self.open.pop())
 
+    def put(self, value: Value) -> None:
+        """The value of the key that waits."""
+        mapping = self.open[-1]
+        if mapping.key in KEYS:
+            mapping.found[mapping.key] = (mapping.found[mapping.key][0], value)
+        mapping.key = ""
 
-def _object_pairs(text: str, starts: List[int], plain: bool, json_text: bool, used: set) -> Iterator[Tuple[int, List[str]]]:
-    """(position, words) of each object that holds `command` and `args`. `used` collects where its lists start."""
-    strings = [m.span() for m in re.finditer(rf"{_LONG_STR}|{STRING_RE.pattern}", text)]
-    for first in _KEY.finditer(text):
-        is_args = first.group("args") is not None
-        second = _partner(text, first.end(), not is_args, json_text)
-        if second is None or (not json_text and (_commented(text, starts, first) or _commented(text, starts, second) or _leaves_mapping(text, starts, first, second))):
-            continue
-        around = strings[bisect.bisect_left(strings, first.span()) - 1] if strings else (0, 0)
-        if around[0] < first.start() < around[1] <= second.start():
-            continue  # a word inside a text, not a key
-        cmd, args = (second, first) if is_args else (first, second)
-        if cmd.group("cmds") is not None:
-            words = read_list(cmd.group("cmds"), plain)
+    def enter(self, col: int, key: str, pos: int) -> None:
+        """A key at this column: in the mapping that is there, or in a new one."""
+        self.leave(col)
+        if not self.open or self.open[-1].col < col:
+            if self.open and self.open[-1].key and not self.open[-1].items:
+                self.put(Value("odd"))  # a mapping is the value of the key above
+            self.open.append(_Mapping(col))
+        mapping = self.open[-1]
+        self.fill(mapping)
+        if key in mapping.found:
+            self.settle(mapping)
+        mapping.key = key or " "
+        if key in KEYS:
+            mapping.found[key] = (pos, Value("null"))
+
+    # ------------------------------------------------ values
+
+    def value(self, i: int, pos: int, col: int) -> Tuple[Optional[Value], int]:
+        """The value at `pos` on line `i`, None when the line holds none, and the next line to read. `col`: of its key."""
+        text, stop = self.text, self.stop(i)
+        anchor = _ANCHOR.match(text, pos, stop)
+        pos = anchor.end() if anchor else pos
+        if pos >= stop or text[pos] == "#":
+            return None, i + 1
+        mark = text[pos]
+        if _BLOCK.match(text, pos):
+            end = self.below(i, col)
+            if end > i + 1:
+                self.inner(self.starts[i + 1], self.stop(end - 1))
+            return Value("text", [_block_text(mark, text[pos + 1 : pos + 3], col, self.lines[i + 1 : end])], lines=range(i + 1, end + 1)), end
+        if mark == "{" and not self.whole:
+            return Value("odd"), i + 1  # in a page it is as likely source code, and is read as that
+        if mark not in "[{\"'":
+            return self.plain(i, pos, col)
+        limit = self.stop(self.below(i, col, flow=True) - 1)
+        if mark in "[{":
+            value, end = read_flow(text, pos, limit, self.finds, self.depth)
+            if end < 0:  # many write the next lines no further in than the key
+                wide = next((k for k in range(i + 1, min(len(self.lines), i + 20)) if self.lines[k].strip() and self.indent(k) < col), min(len(self.lines), i + 20))
+                value, end = read_flow(text, pos, self.stop(wide - 1), self.finds, self.depth)
+        elif m := _QUOTED.match(text, pos, limit):
+            value, end = Value("text", [unquote(m.group(0), "yaml") or ""]), m.end()
+            self.inner(pos + 1, end - 1)
         else:
-            raw = cmd.group("cmd")
-            words = [unquote(raw) if raw[0] in "\"'" else raw]
-        if words and len(words) == 1 and re.search(r"\s", words[0]):
-            continue  # the text is a whole command and is read as such
-        rest = read_list(args.group("args"), plain)
-        if words and rest is not None:
-            used.update({args.start("args") - 1, cmd.start("cmds") - 1})
-            if is_shell([*words, *rest]):
-                continue  # bash -c TEXT: the text is read where it stands
-            yield first.start(), words + rest
+            end = -1
+        if end < 0 or not _REST.match(text, end):
+            return Value("odd", pos=pos), i + 1
+        last = line_of(self.starts, end - 1)
+        value.lines = range(i + 1, last + 1)
+        return value, last
+
+    def plain(self, i: int, pos: int, col: int) -> Tuple[Value, int]:
+        """A text without quotes. In a YAML file it may go on in the next lines, further in."""
+        parts, last, start = [], i, pos
+        while True:
+            line = self.text[pos : self.stop(last)]
+            note = re.search(r"(?:^|\s)#", line)
+            parts.append((line[: note.start()] if note else line).strip())
+            if note or not self.whole or last + 1 == len(self.lines) or not self.lines[last + 1].strip() or self.indent(last + 1) <= col:
+                break
+            pos = self.starts[last + 1] + self.indent(last + 1)
+            if self.text[pos] == "#" or _KEY.match(self.text, pos) or re.match(r"-(?:\s|$)", self.text[pos : pos + 2]):
+                break
+            last += 1
+        self.inner(start, self.stop(last))
+        value = " ".join(parts)
+        if value in ("null", "Null", "NULL", "~"):
+            return Value("null"), last + 1
+        good = value[:1] not in tuple("]},*|>%@`") and value[-1:] != ","
+        return Value("text" if good else "odd", [value], lines=range(i + 1, last + 2)), last + 1
+
+    # ------------------------------------------------ lines
+
+    def line(self, i: int, ranges: Sequence[Tuple[int, int]]) -> int:
+        """Read line `i`, and give the next one to read."""
+        line, col, stop = self.lines[i], self.indent(i), self.stop(i)
+        pos = self.starts[i] + col
+        if not line.strip():
+            return i + 1
+        k = bisect.bisect_left(ranges, (pos,)) - 1
+        if k >= 0 and pos <= ranges[k][1]:
+            return i + 1  # inside an object that is read already
+        if line[col] == "#":
+            if self.whole:
+                self.finds.nested(line, self.starts[i], self.depth, note=True)
+            return i + 1
+        if END.match(line) or (not self.whole and HEADER.match(line, col)):
+            self.leave(-1)
+            return i + 1
+        dashes = []
+        while pos < stop and self.text[pos] == "-" and (pos + 1 == stop or self.text[pos + 1] in " \t"):
+            dashes.append(pos - self.starts[i])
+            pos += 1
+            while pos < stop and self.text[pos] in " \t":
+                pos += 1
+        owner = None  # the mapping whose key has this list
+        if dashes:
+            self.leave(dashes[0])
+            owner = self.open[-1] if self.open and self.open[-1].key and self.open[-1].dash in (-1, dashes[0]) else None
+            if owner:
+                owner.dash = dashes[0]
+        if key := _KEY.match(self.text, pos, stop):
+            if owner:
+                owner.items.append(Value("odd"))
+            name = key.group("key")
+            at = pos - self.starts[i]
+            self.enter(at, unquote(name, "yaml") or "" if name[0] in "\"'" else name, pos)
+            value, following = self.value(i, key.end(), at)
+            if value:
+                self.put(value)
+            return following
+        if dashes:
+            value, following = self.value(i, pos, dashes[-1])
+            if owner:
+                owner.items.append(value if value and len(dashes) == 1 else Value("odd"))
+            return following
+        last = self.open[-1] if self.open else None
+        if last and last.key and not last.items and last.col < col:  # the value stands below its key
+            value, following = self.value(i, pos, last.col)
+            self.put(value or Value("odd"))
+            return following
+        self.leave(col if self.whole else col - 1)
+        if self.whole and line[col] in "[{":
+            return self.value(i, pos, col - 1)[1]
+        self.inner(self.starts[i], stop)
+        return i + 1
+
+    def read(self, ranges: Sequence[Tuple[int, int]]) -> None:
+        i = 0
+        while i < len(self.lines):
+            i = self.line(i, ranges)
+        self.leave(-1)
 
 
-def _bare_lists(text: str, used: set) -> Iterator[Tuple[int, List[str]]]:
-    """(position, words) of each list that starts with a launcher and is not part of a pair."""
-    for m in _ARGS_BARE.finditer(text):
-        rest = read_list(m.group("args"), False) if m.start() not in used else None
-        if rest is not None:
-            yield m.start(), [m.group("cmd"), *rest]
+def _read_page(text: str, finds: Finds, depth: int = 0) -> None:
+    """A text of any kind, such as a page or a comment: what its brackets hold, and the YAML around them."""
+    _Lines(text, finds, depth, False).read(read_tokens(text, "any", finds, depth))
 
 
-_YAML_ARGS = {"command": "args", "entrypoint": "command"}  # Kubernetes and MCP settings, and docker-compose
-YAML_KEY = re.compile(r"""^(?P<lead>[ \t]*(?:-[ \t]+)*)(?P<q>["']?)(?P<key>[\w.-]+)(?P=q):(?:[ \t]+(?P<value>.*))?$""")
-YAML_MARK = re.compile(r"^(?:[&!][^\s\[\]{}]*(?:\s+|$))+")  # an anchor or a tag before the value
-_YAML_END = re.compile(r"^(?:---|\.\.\.)(?:\s|$)|^\s*(?:```|~~~)")
+_LIST_KEY = re.compile(r"""(?:(?<![\w.-])(?:command|cmd|entrypoint)["']?\s*[:=]|^\s*(?:RUN|CMD|ENTRYPOINT))\s*\Z""", re.I | re.M)
 
 
-def indent(line: str) -> int:
-    return len(line) - len(line.lstrip())
-
-
-def _scalar(value: str) -> Optional[str]:
-    """One YAML value on one line, without quotes or a comment; None when it is anything else."""
-    value = value.strip()
-    if value[:1] in ("\"", "'"):
-        m = re.match(STR, value)
-        return unquote(m.group(0)) if m and re.fullmatch(r"\s*|\s+#.*", value[m.end() :]) else None
-    comment = re.search(r"\s#", value)
-    value = value[: comment.start()].rstrip() if comment else value
-    return value if value and value[0] not in "#[]{},&*|>!%@`" and value[-1] != "," else None
-
-
-def _yaml_null(lines: List[str], at: int, col: int) -> bool:
-    """`key: null`, `key: ~` and `key:` with nothing below it say the same as no such key."""
-    value = YAML_MARK.sub("", YAML_KEY.match(lines[at]).group("value") or "")
-    if value and value[0] != "#":
-        return re.fullmatch(r"(?:null|Null|NULL|~)(?:\s+#.*)?\s*", value) is not None
-    below = next((ln for ln in lines[at + 1 :] if ln.strip() and not ln.lstrip().startswith("#")), "")
-    return indent(below) <= col and not re.match(rf"[ \t]{{{col}}}-(?:\s|$)", below) or not below
-
-
-def _yaml_end(lines: List[str], at: int, col: int) -> int:
-    """The line after the value of the key on line `at`."""
-    end = at + 1
-    while end < len(lines) and (not lines[end].strip() or indent(lines[end]) > col):
-        end += 1
-    return end
-
-
-def _yaml_value(lines: List[str], at: int, col: int, bare: bool) -> Optional[List[str]]:
-    """The words of the key on line `at`: a scalar, [a, b] (also over several lines), or one item per line.
-    `bare`: an item without quotes is a word, and not the name of a variable."""
-    value = YAML_MARK.sub("", (YAML_KEY.match(lines[at]).group("value") or "").strip())
-    if value.startswith("["):
-        m = re.match(rf"\[({_LIST_BODY})\](?=[ \t]*(?:#|$))", "\n".join([value, *lines[at + 1 : at + 60]]), re.M)
-        return read_list(m.group(1), bare) if m else None
-    if re.match(r"[|>][-+\d]*(?:\s|$)", value):
-        return [" ".join(ln.strip() for ln in lines[at + 1 : _yaml_end(lines, at, col)])]
-    if value and not value.startswith("#"):
-        one = _scalar(value)
-        return None if one is None else [one]
-    out: List[str] = []
-    k = at + 1
-    while k < len(lines):
-        line = lines[k]
-        text = line.strip()
-        k += 1
-        if not text or text.startswith("#"):
-            continue
-        if not re.match(r"-(?:\s|$)", text) or indent(line) < col:
-            break
-        text = YAML_MARK.sub("", text[1:].strip())
-        if re.match(r"[|>][-+\d]*(?:\s|$)", text):
-            end = _yaml_end(lines, k - 1, indent(line))
-            item: Optional[str] = ("\n" if text[0] == "|" else " ").join(ln.strip() for ln in lines[k:end]).strip()
-            k = end
-        else:
-            item = _scalar(text)
-        if item is None:
-            return None
-        out.append(item)
-    return out or None
-
-
-def _yaml_sibling(lines: List[str], at: int, lead: str, step: int, name: str) -> Optional[int]:
-    """The line of the arguments key in the mapping that holds the command key on line `at`."""
-    if step < 0 and "-" in lead:
-        return None  # a list item starts its own mapping
-    col = len(lead)
-    for k in range(at + step, max(-1, at - 400) if step < 0 else min(len(lines), at + 400), step):
-        line = lines[k]
-        if _YAML_END.match(line) and indent(line) <= col:
-            return None
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        key = YAML_KEY.match(line)
-        if key and len(key.group("lead")) == col and (step < 0 or indent(line) == col):
-            if key.group("key") == _YAML_ARGS[name]:
-                return k
-            if key.group("key") == name:
-                return None
-        if indent(line) < col:
-            return None  # the mapping ends, or a new list item starts
-    return None
-
-
-def _yaml_pairs(text: str, used: set, spent: set, bare: bool, flows: List[Tuple[int, int]]) -> Iterator[Tuple[int, List[str]]]:
-    """(position, words) of each YAML mapping that holds `command` and `args`, found by indentation. `spent`
-    collects the numbers of the lines whose plain text is part of such a pair, so that nobody reads it again."""
-    lines = text.split("\n")
-    starts = line_starts(text)
-    out: dict = {}
-    taken = set()  # the `command` lines that are the arguments of an `entrypoint`
-    for at, line in enumerate(lines):
-        if ("command" not in line and "entrypoint" not in line) or len(line) > LONG_LINE:
-            continue
-        m = YAML_KEY.match(line)
-        if m is None or m.group("key") not in _YAML_ARGS:
-            continue
-        col = len(m.group("lead"))
-        flow = bisect.bisect_left(flows, (starts[at] + col,)) - 1
-        if flow >= 0 and starts[at] + col < flows[flow][1]:
-            continue  # inside {...}, which was read as a whole
-        words = None if _yaml_null(lines, at, col) else _yaml_value(lines, at, col, bare)
-        if words is None:
-            continue
-        found = _yaml_sibling(lines, at, m.group("lead"), 1, m.group("key"))
-        if found is None:
-            found = _yaml_sibling(lines, at, m.group("lead"), -1, m.group("key"))
-        if found is not None and _yaml_null(lines, found, col):
-            found = None
-        args = _yaml_value(lines, found, col, bare) if found is not None else None
-        texts: list = []
-        if m.group("key") == "entrypoint":  # here a plain text is split into words, as a shell does
-            texts = [k for k in (at, found) if k is not None and re.match(r"[^\[#*]", YAML_MARK.sub("", YAML_KEY.match(lines[k]).group("value") or ""))]
-            if found is None and texts:
-                continue
-            if args is not None:
-                words = split_words(" ".join(words)) if at in texts else words
-                args = split_words(" ".join(args)) if found in texts else args
-        if found is not None:
-            taken.add(found)
-        for k in (at, *([found] if found is not None else [])):
-            bracket = lines[k].find("[", YAML_KEY.match(lines[k]).end("key"))
-            used.add(starts[k] + bracket if bracket >= 0 else -1)
-        if is_shell([*words, *(args or [])]) or not (words or args):
-            continue  # the text after -c is read where it stands
-        if args is None and (len(words) < 2 or found is not None):
-            continue  # one word without arguments, or arguments that cannot be read
-        if args is not None and len(words) == 1 and re.search(r"\s", words[0]):
-            continue  # the whole line is a command and is read as such
-        for k in texts:
-            spent.update(range(k + 1, _yaml_end(lines, k, col) + 1))
-        first = at if found is None else min(at, found)
-        out[at] = (starts[first] + len(YAML_KEY.match(lines[first]).group("lead")), words + (args or []))
-    yield from (pair for at, pair in out.items() if at not in taken)
-
-
-_FLOW = re.compile(rf"""\s*(?:#[^\n]*\s*)*(?:(?P<string>{STR})|(?P<mark>[\[\]{{}},])|(?P<colon>:(?=[\s,\[\]{{}}"']))|(?P<plain>(?:[^\s,\[\]{{}}:#"']|:(?=[^\s,\[\]{{}}])|(?<=\S)#)(?:[^,\[\]{{}}\n:#]|:(?=[^\s,\[\]{{}}])|(?<=\S)#)*))""")
-
-
-def _flow_words(found: dict) -> Optional[List[str]]:
-    """The command of one {...}: of `entrypoint` and `command`, or of a `command` list on its own."""
-    entry, command = found.get("entrypoint"), found.get("command")
-    if command is None or (entry is None and (not command[2] or len(command[1]) < 2 or "args" in found)):
-        return None
-    words = [*(entry[1] if entry else []), *command[1]]
-    return words or None
-
-
-def _flow_pairs(text: str, used: set, flows: List[Tuple[int, int]]) -> Iterator[Tuple[int, List[str]]]:
-    """(position, words) of each {...} in YAML that holds a command in such a way. One pass, innermost first.
-    `flows` collects where each outermost one starts and ends."""
-    pos = text.find("{")
-    while pos >= 0:
-        open_marks: List[dict] = []  # of each [ and { that is open: start, key, and what is found under each key
-        while m := _FLOW.match(text, pos):
-            pos = m.end()
-            mark = m.group("mark")
-            top = open_marks[-1] if open_marks else None
-            if mark in ("[", "{"):
-                if top and top["key"] and mark == "[" and top["map"]:
-                    top["found"][top["key"]] = (m.start("mark"), [], True)
-                open_marks.append({"start": m.start("mark"), "map": mark == "{", "key": None, "found": {}})
-            elif mark in ("]", "}"):
-                open_marks.pop()
-                words = _flow_words(top["found"]) if top["map"] else None
-                if words:
-                    used.update(top["found"][key][0] for key in ("entrypoint", "command") if key in top["found"])
-                    if not is_shell(words):
-                        yield top["start"], words
-                if not open_marks:
-                    flows.append((top["start"], pos))
-                    break
-            elif mark == ",":
-                top["key"] = None
-            elif not m.group("colon"):
-                word = _unquote_flow(m)
-                above = open_marks[-2] if len(open_marks) > 1 else None
-                if top["map"] and top["key"] is None:
-                    top["key"] = word
-                elif top["map"] and top["key"] not in top["found"] and word not in ("null", "~"):
-                    top["found"][top["key"]] = (m.start(), split_words(word), False)
-                elif not top["map"] and above and above["map"] and above["key"] in above["found"]:
-                    above["found"][above["key"]][1].append(word)
-        pos = text.find("{", pos)
-
-
-def _unquote_flow(m: re.Match) -> str:
-    return unquote(m.group("string")) if m.group("string") else m.group("plain").strip()
-
-
-_LIST_KEY = re.compile(r"""(?:\b(?:command|cmd|entrypoint)["']?\s*[:=]|^\s*(?:RUN|CMD|ENTRYPOINT))\s*$""", re.I | re.M)
-
-
-def listed_commands(text: str, starts: List[int], plain: bool = False, json_text: bool = False, code: bool = False, spent: Optional[set] = None) -> Iterator[Listed]:
-    """`command` and `args` pairs, and lists that start with a tool. `plain`: a YAML file. `code`: a word without quotes
-    is a variable. `spent` collects the lines nobody should read again."""
-    used: set = set()
-    flows: List[Tuple[int, int]] = []
-    found = {(line_of(starts, pos), tuple(words)): None for pos, words in (*_object_pairs(text, starts, plain, json_text, used), *(_flow_pairs(text, used, flows) if plain else ()), *_yaml_pairs(text, used, set() if spent is None else spent, not code, flows))}
-    for line, words in found:
+def listed_commands(text: str, starts: List[int], kind: str = "any", spent: Optional[set] = None) -> Iterator[Listed]:
+    """`command` and `args` pairs, and lists that start with a tool. `kind`: json, yaml, toml, code, or any for a text
+    that may hold all of them. `spent` collects the lines nobody should read again."""
+    if not WORTH.search(text):
+        return
+    finds = Finds(_read_page)
+    if kind == "yaml":
+        _Lines(text, finds, 0, True).read(())
+    elif kind == "any":
+        _read_page(text, finds)
+    else:
+        read_tokens(text, kind, finds)
+    if spent is not None:
+        spent.update(finds.spent)
+    for line, words in dict.fromkeys((line_of(starts, pos), tuple(words)) for pos, words in sorted(finds.sure)):
         yield Listed(line, list(words), True)
-    for pos, words in _bare_lists(text, used):
-        yield Listed(line_of(starts, pos), words, _LIST_KEY.search(text[max(0, pos - 40) : pos]) is not None)
+    for pos, words in dict.fromkeys((pos, tuple(words)) for pos, words in sorted(finds.bare)):
+        if pos not in finds.used:
+            yield Listed(line_of(starts, pos), list(words), _LIST_KEY.search(text, max(0, pos - 40), pos) is not None)
