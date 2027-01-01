@@ -87,21 +87,22 @@ def _read(path: Path) -> bytes:
     """Opened from the top down, one folder after the other, and never through a link: so what was checked is what is read,
     also when a folder is swapped for a link in between. The path must be one without links."""
     place = path.absolute()
-    folders = [os.open(place.anchor, _PASS | os.O_DIRECTORY)]
+    folder = os.open(place.anchor, _PASS | os.O_DIRECTORY)
     try:
         for part in place.parts[1:-1]:
-            folders.append(os.open(part, _PASS | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folders[-1]))
+            inner = os.open(part, _PASS | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = inner
 
         def opener(name: str, flags: int) -> int:
-            return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folders[-1])  # a named pipe would make it wait
+            return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)  # a named pipe would make it wait
 
         with open(place.name, "rb", opener=opener) as file:
             if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
                 raise OSError(0, "not a regular file")
             data = file.read(MAX_FILE_BYTES + 1)
     finally:
-        for folder in folders:
-            os.close(folder)
+        os.close(folder)
     if len(data) > MAX_FILE_BYTES:
         raise OSError(0, f"larger than {MAX_FILE_BYTES // 1_000_000} MB")
     return data
