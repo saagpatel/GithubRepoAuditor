@@ -98,6 +98,18 @@ class FetchTests(ToolTestCase):
                     with self.assertRaises(answers.Odd):
                         answers.http_json("https://a.invalid")
 
+    def test_an_answer_in_pieces(self):
+        for how in ("chunked", "Chunked"):
+            with Server(f"HTTP/1.1 200 OK\r\nTransfer-Encoding: {how}\r\n\r\n1\r\n{{\r\n1\r\n}}\r\n0\r\n\r\n".encode()) as server, plain():
+                self.assertEqual(answers.http_json(server.url), {})
+
+    def test_an_answer_is_not_kept(self):
+        download = answers._Download("https://a.invalid")
+        for result in ({"return_value": b"{}"}, {"side_effect": answers.Odd("x")}):
+            with unittest.mock.patch.object(answers, "_read", **result), contextlib.suppress(answers.Odd):
+                self.assertEqual(download.run(), b"{}")
+            self.assertEqual(download.result, [])
+
     def test_json_without_end(self):
         with unittest.mock.patch.object(answers, "_download", return_value=b"[" * 200_000), self.assertRaisesRegex(answers.Odd, "JSON that can be read"):
             answers.http_json("https://a.invalid")
@@ -150,7 +162,7 @@ class FetchTests(ToolTestCase):
 
     def test_how_long_an_answer_is(self):
         for headers, good in (
-            ("Content-Length: 2", True), ("Content-Length: 2, 2", True), ("Content-Length: 2\r\nContent-Length: 2", True), ("Transfer-Encoding: x", True), ("Content-Length: 2\r\nContent-Length: 9", False), ("Content-Length: 9, 9", False),
+            ("Content-Length: 2", True), ("Content-Length: 2, 2", True), ("Content-Length: 2\r\nContent-Length: 2", True), ("Content-Encoding: identity", True), *((f"{kind}: {how}", False) for kind, how in (("Transfer-Encoding", "x"), ("Transfer-Encoding", "gzip"), ("Transfer-Encoding", "gzip, chunked"), ("Transfer-Encoding", "chunked\r\nTransfer-Encoding: gzip"), ("Content-Encoding", "gzip"), ("Content-Encoding", "br"))), ("Content-Length: 2\r\nContent-Length: 9", False), ("Content-Length: 9, 9", False),
             ("Content-Length: 2, 9", False), ("Content-Length: 1", False), ("Content-Length: +2", False), ("Content-Length: two", False), ("Content-Length:", False), ("Content-Length: 2\r\nTransfer-Encoding: chunked", False),
         ):
             with self.subTest(headers), Server(f"HTTP/1.1 200 OK\r\nConnection: close\r\n{headers}\r\n\r\n{{}}".encode()) as server, plain():
@@ -200,6 +212,17 @@ class FetchTests(ToolTestCase):
 
 
 class ValueTests(ToolTestCase):
+    def test_dates(self):
+        for value in ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.123Z", "2026-01-01T00:00:00+02:00", "2026-01-01"):
+            self.assertEqual(answers.date(value), value)
+        for value in ("2026-01-01Z", "2026-01-01T00:00:00ZZ", "2026-13-01T00:00:00Z", "soon", "2999-01-01"):
+            self.assertRaises(answers.Odd, answers.date, value)
+
+    def test_numbers_that_are_not_json(self):
+        for body in (b'{"a": NaN}', b"[Infinity]", b"-Infinity"):
+            with unittest.mock.patch.object(answers, "_download", return_value=body), self.assertRaisesRegex(answers.Odd, "is not JSON"):
+                answers.http_json("https://a.invalid")
+
     def test_what_counts_as_text(self):
         self.assertEqual(answers.text("a b", "x"), "a b")
         for value in (None, 5, "", " ", " a", "a ", "a\nb", "\x1b[0m", "a\u2028b", "x" * 301):

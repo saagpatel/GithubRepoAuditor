@@ -71,9 +71,10 @@ class _Download:
         if worker.is_alive():  # asked before it is cut off: what it still brings is not whole
             self.cut()
             self.check()
-        if isinstance(self.result[0], Exception):
-            raise self.result[0]
-        return self.result[0]
+        result = self.result.pop()  # the handlers of urllib keep this object for a while, and it need not keep 100 MB
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 _Connection = http.client.HTTPSConnection
@@ -114,10 +115,14 @@ def _opener(download: _Download) -> urllib.request.OpenerDirector:
 
 def _announced(url: str, headers) -> int | None:
     """How long the answer says it is; None when it comes in pieces that say so themselves, or ends with the connection."""
+    coded = [value.strip().lower() for value in headers.get_all("Content-Encoding", [])]
+    pieces = [value.strip().lower() for value in headers.get_all("Transfer-Encoding", [])]
+    if coded not in ([], ["identity"]) or pieces not in ([], ["chunked"]):  # http.client undoes nothing else
+        raise Odd(f"{url} sent its answer packed as {', '.join(coded + pieces)}")
     lengths = {part.strip() for value in headers.get_all("Content-Length", []) for part in value.split(",")}
     if not lengths:
         return None
-    if len(lengths) > 1 or headers.get("Transfer-Encoding") or not re.fullmatch(r"[0-9]{1,15}", *lengths):
+    if len(lengths) > 1 or pieces or not re.fullmatch(r"[0-9]{1,15}", *lengths):
         raise Odd(f"{url} does not say clearly how long its answer is")
     return int(*lengths)
 
@@ -161,9 +166,13 @@ def once(pairs: list[tuple[str, object]]) -> dict:
     return found
 
 
+def no_number(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
 def http_json(url: str):
     try:
-        return json.loads(http_bytes(url), object_pairs_hook=once)
+        return json.loads(http_bytes(url), object_pairs_hook=once, parse_constant=no_number)
     except (ValueError, RecursionError) as exc:
         raise Odd(f"{url} did not send JSON that can be read: {exc}") from exc
 
@@ -198,7 +207,7 @@ def command_names(value, what: str) -> list[str]:
 
 def moment(value: str) -> _dt.datetime:
     try:
-        when = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        when = _dt.datetime.fromisoformat(value)
     except ValueError as exc:
         raise Odd(f"{value!r} is no date") from exc
     return when if when.tzinfo else when.replace(tzinfo=_dt.timezone.utc)
