@@ -336,10 +336,21 @@ def sync_campaign_actions(
     apply: bool = False,
     previous_state: dict | None = None,
     sync_mode: str = "reconcile",
+    selection=None,
 ) -> tuple[list[dict], dict[str, dict], list[dict]]:
     """Create or update managed Notion action and campaign records."""
     if not apply:
         return [], {}, []
+
+    from github_repo_auditor.notion_export import private_export_requested
+    from github_repo_auditor.private_identity import IdentityError
+
+    if selection is None and private_export_requested():
+        raise IdentityError("Private campaign requires independent audit coverage.")
+    if selection is not None:
+        allowed = set(selection.identities)
+        if any((a["repo"], a.get("repo_full_name")) not in allowed for a in actions):
+            raise IdentityError("Campaign action is outside the checked audit scope.")
 
     token = get_notion_token()
     if not token:
@@ -373,13 +384,12 @@ def sync_campaign_actions(
     external_refs: dict[str, dict] = {}
     managed_state_drift: list[dict] = []
     previous_actions = (previous_state or {}).get("actions", {})
-    project_map = {}
-    try:
+    if selection is not None:
+        project_map = selection.project_map()
+    else:
         from github_repo_auditor.notion_export import _load_project_map
 
         project_map = _load_project_map(config_dir)
-    except Exception:
-        project_map = {}
 
     if action_collection_id:
         for action in actions:

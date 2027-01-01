@@ -7,10 +7,13 @@ Notion Operating System's external-signal-sync.ts.
 from __future__ import annotations
 
 import json
+import os
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 from github_repo_auditor.registry_parser import _normalize
+from github_repo_auditor.private_identity import IdentityError, check_audit_coverage
 
 RAW_EXCERPT_LIMIT = 2000
 
@@ -174,13 +177,63 @@ def generate_project_map(notion_sources_path: Path, output_path: Path) -> int:
     return len(mapping)
 
 
+def private_export_requested() -> bool:
+    return "GHRA_IDENTITY_FILE" in os.environ or "GHRA_IDENTITY_SHA256" in os.environ
+
+
+@dataclass(frozen=True)
+class ExportSelection:
+    """Validated report spellings and exact destinations for one run."""
+
+    identities: tuple[tuple[str, str], ...]
+    bindings: tuple[tuple[str, str], ...]
+
+    def project_map(self) -> dict[str, dict]:
+        return {name: {"localProjectId": page} for name, page in self.bindings}
+
+
+def _identities(audits: list) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (row["metadata"]["name"], row["metadata"]["full_name"]) for row in audits
+    )
+
+
+def select_export(
+    audits: list, expected: frozenset[str], *, targeted: bool, campaign: bool
+) -> ExportSelection:
+    private = check_audit_coverage(
+        audits, expected_repositories=expected, targeted=targeted, owner_only=campaign
+    )
+    if private is None:
+        raise IdentityError("Missing private export selection.")
+    pages = {key.casefold(): value for key, value in private["projects"].items()}
+    identities = _identities(audits)
+    return ExportSelection(
+        identities,
+        tuple(
+            (name, pages[name.casefold()])
+            for name, _ in identities
+            if name.casefold() in pages
+        ),
+    )
+
+
 def export_notion_events(
     report_data: dict,
     output_dir: Path,
     config_dir: Path = Path("config"),
+    *,
+    selection: ExportSelection | None = None,
 ) -> dict:
     """Generate Notion audit event JSON. Returns {events_path, event_count, unmapped}."""
-    mapping = _load_project_map(config_dir)
+    if selection is not None:
+        if selection.identities != _identities(report_data["audits"]):
+            raise IdentityError("Notion export identities changed after validation.")
+        mapping = selection.project_map()
+    elif private_export_requested():
+        raise IdentityError("Private export requires independent audit coverage.")
+    else:
+        mapping = _load_project_map(config_dir)
     date = report_data.get("generated_at", "")[:10]
     if not date:
         date = datetime.now(timezone.utc).strftime("%Y-%m-%d")

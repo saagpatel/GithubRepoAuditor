@@ -38,6 +38,9 @@ OK = {"created": 1, "deduped": 0, "updated_projects": 1, "errors": 0}
         (RuntimeError("private detail"), "failed"),
         ({}, "failed"),
         (OK, "success"),
+        (OK, "private"),
+        (OK, "private_target"),
+        (OK, "private_unchanged"),
         ({**OK, "created": 0, "deduped": 1, "updated_projects": 0}, "success"),
         ({**OK, "created": 0, "updated_projects": 0}, "empty"),
         (None, "export"),
@@ -77,10 +80,12 @@ def test_sync_gate_preserves_local_reports(
         output_dir=str(tmp_path),
         skip_forks=False,
         skip_archived=False,
-        repos=[sample_metadata.name] if expected == "targeted" else None,
+        repos=[sample_metadata.name]
+        if expected in ("targeted", "private_target")
+        else None,
         diff=None,
         campaign=None,
-        incremental=expected == "unchanged",
+        incremental=expected in ("unchanged", "private_unchanged"),
         username="example",
         create_issues=True,
         portfolio_profile="default",
@@ -99,7 +104,7 @@ def test_sync_gate_preserves_local_reports(
         governance_view="all",
         watch=expected == "watch",
     )
-    if expected in ("targeted", "unchanged"):
+    if expected in ("targeted", "unchanged", "private_target", "private_unchanged"):
         report.baseline_context = run_audit.build_baseline_context_from_args(
             args, scoring_profile="default", portfolio_baseline_size=1
         )
@@ -157,6 +162,18 @@ def test_sync_gate_preserves_local_reports(
         else {sample_metadata.name: {"localProjectId": "project"}}
     )
     monkeypatch.setattr(notion_export, "_load_project_map", Mock(return_value=mapping))
+    if expected.startswith("private"):
+        monkeypatch.setenv("GHRA_IDENTITY_FILE", "fixture")
+        monkeypatch.setattr(
+            "github_repo_auditor.private_identity.private_identity",
+            Mock(
+                return_value={
+                    "owner": "user",
+                    "projects": {"TEST-REPO": "approved"},
+                    "required_projects": {"TEST-REPO": "approved"},
+                }
+            ),
+        )
     sync = Mock(return_value=outcome)
     if expected == "project_rejected":
         sync = Mock(wraps=notion_sync.sync_notion_events)
@@ -241,12 +258,18 @@ def test_sync_gate_preserves_local_reports(
         run()
     assert sync.call_count == int(expected != "export")
     assert [fn.call_count for fn in followups] == [
-        int(expected in ("success", "empty"))
+        int(expected in ("success", "empty") or expected.startswith("private"))
     ] * 7
-    if expected in ("targeted", "unchanged"):
+    if expected in ("targeted", "unchanged", "private_target", "private_unchanged"):
         issues.assert_not_called()
     else:
         issues.assert_called_once()
     html.assert_called_once()
     events = next(tmp_path.glob("notion-audit-events-*.json"))
     assert len(json.loads(events.read_text())["events"]) == int(expected != "empty")
+    if expected.startswith("private"):
+        assert (
+            json.loads(events.read_text())["events"][0]["localProjectId"] == "approved"
+        )
+        for fn in (followups[1], followups[4]):
+            assert fn.call_args.args[1] == {"test-repo": {"localProjectId": "approved"}}
