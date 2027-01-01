@@ -1657,6 +1657,9 @@ def _fetch_provider(
         if not next_url and len(page) >= _ALERTS_PER_PAGE and not response.links:
             # A full page without any link does not prove it was the last, and
             # the next one could not be asked for by number.
+        if len(page) >= _ALERTS_PER_PAGE and not response.links:
+            # A full page without any link does not prove it was the last, and
+            # Dependabot has no page number to ask for the next one.
             return (
                 _provider_result(
                     provider,
