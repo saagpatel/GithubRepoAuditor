@@ -497,6 +497,34 @@ class TestBurndownGrouping:
         assert report.distinct_advisories == 1
         assert report.entries[0].affected_repo_count == 2
 
+    def test_one_advisory_keeps_a_row_per_package_and_fixed_version(self) -> None:
+        base = {
+            "ecosystem": "npm",
+            "scope": "runtime",
+            "severity": "high",
+            "ghsa_id": "GHSA-shared",
+            "manifest_path": "package.json",
+        }
+        rows = [
+            {**base, "package": "lodash", "first_patched_version": "4.17.21"},
+            {**base, "package": "lodash-es", "first_patched_version": "4.17.22"},
+            {**base, "package": "lodash", "first_patched_version": "3.10.2"},
+        ]
+        data = {"repo": {"dependabot": {}, "dependabot_details": rows}}
+
+        report = build_security_burndown(data)
+
+        assert [(e.package, e.first_patched_version) for e in report.entries] == [
+            ("lodash", "3.10.2"),
+            ("lodash", "4.17.21"),
+            ("lodash-es", "4.17.22"),
+        ]
+        assert report.distinct_advisories == 1
+        assert report.repos_touched == 1
+        markdown = render_burndown_markdown(report)
+        assert "| GHSA-shared (npm/lodash-es) | HIGH | 4.17.22 |" in markdown
+        assert "| GHSA-shared (npm/lodash) | HIGH | 3.10.2 |" in markdown
+
     def test_critical_and_high_same_advisory_reports_critical(self) -> None:
         """If the same advisory appears as both critical and high, report critical."""
         base = {
@@ -1029,8 +1057,9 @@ class TestUnreadRepos:
         (written,) = tmp_path.glob("security-burndown-*.md")
         text = written.read_text(encoding="utf-8")
         assert ("Incomplete" not in text) is complete
-        row = "| GHSA-0000-0000-0001 | CRITICAL | 4.17.21 | repo |"
-        assert (row in text) is bool(found)
+        for package in ("axios", "lodash"):
+            row = f"| GHSA-0000-0000-0001 (npm/{package}) | CRITICAL | 4.17.21 | repo |"
+            assert (row in text) is (package in found)
         assert "clear" not in text
 
     def test_audit_reads_the_alerts_once_and_saves_what_it_read(
