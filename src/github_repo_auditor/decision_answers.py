@@ -301,6 +301,32 @@ def _digest_rows(path: Path) -> tuple[list[dict[str, Any]], set[str]]:
     return asked, {key for key in keys if isinstance(key, str)}
 
 
+def _matches_question(item: dict[str, Any], fingerprint: str) -> bool:
+    """Bind undo to the displayed question, whose key selects the stored entry."""
+    # Match the actionable fingerprint contract in portfolio_decision_queue.
+    fields = (
+        "decision_key",
+        "decision_question",
+        "owner",
+        "allowed_outcomes",
+        "approval_boundary",
+        "evidence_reference",
+        "valid_until",
+        "readback_contract",
+    )
+    try:
+        payload = {field: item[field] for field in fields}
+        payload["schema_version"] = "portfolio_decision_fingerprint_v1"
+        text = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        )
+        return (
+            fingerprint == "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+        )
+    except (KeyError, ValueError, RecursionError):
+        return False
+
+
 def record_answer(
     outcome: str,
     fingerprint: str,
@@ -328,16 +354,29 @@ def record_answer(
                 f"The file with your answers is damaged, so nothing was changed. Move "
                 f"it away and answer again: {answers_path}"
             )
-        # Answers to questions that have ended say nothing any more.
-        answers = {key: entry for key, entry in answers.items() if key in keys}
         key = item.get("decision_key")
         if not isinstance(key, str):
             raise AnswersError("The daily report is damaged. Nothing was saved.")
         if outcome == "undo":
+            # A withdrawal only names one question. An older digest can omit
+            # unrelated answers that were recorded after it was published.
+            if (
+                not _SHA256_ID.fullmatch(key)
+                or not _matches_question(item, fingerprint)
+                or sum(
+                    row.get("decision_key") == key
+                    or row.get("decision_fingerprint") == fingerprint
+                    for row in asked
+                )
+                != 1
+            ):
+                raise AnswersError("The daily report is damaged. Nothing was saved.")
             if answers.pop(key, None) is None:
                 return "There was no answer to take back."
             _write(answers_path, answers)
             return "Taken back. The question is asked again with the next daily check."
+        # Answers to questions that have ended say nothing any more.
+        answers = {key: entry for key, entry in answers.items() if key in keys}
         alerts = _listed(item)
         if alerts is None:
             raise AnswersError(
