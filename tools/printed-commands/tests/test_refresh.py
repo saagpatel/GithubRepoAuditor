@@ -70,7 +70,7 @@ class World:
         self.asked.append(url)
         if url.startswith("https://raw.githubusercontent.com/"):
             return self.manifest[url.rsplit("/", 1)[1]].encode()
-        answer = self.file if "files.invalid" in url else self.pypi if "pypi.org" in url else self.npm
+        answer = self.file if url.startswith("https://files.invalid/") else self.pypi if url.startswith("https://pypi.org/pypi/") else self.npm
         return answer if isinstance(answer, bytes) else json.dumps(answer).encode()
 
     def git(self, repo: str, *args: str) -> str:
