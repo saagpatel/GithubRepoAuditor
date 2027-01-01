@@ -129,6 +129,30 @@ class WheelTests(ToolTestCase):
                 with self.subTest(wheels=len(wheels), said=said), self.assertRaisesRegex(answers.Odd, "extra"):
                     world.read()
 
+    def test_two_files_for_one_place(self):
+        other = ABOUT.replace("Version: 1.0\n", "Version: 1.0\nLicense-Expression: GPL-3.0-only\n")
+        for name, body in (
+            ("demo-1.0.data/purelib/demo-1.0.dist-info/METADATA", other), ("demo-1.0.data/platlib/demo-1.0.dist-info/METADATA", other), ("demo-1.0.data/purelib/demo-1.0.dist-info/entry_points.txt", "[console_scripts]\nx = a:b\n"), ("demo-1.0.data/platlib/demo-1.0.dist-info/entry_points.txt", ""),
+            ("demo-1.0.data/purelib/other-2.0.dist-info/METADATA", other), ("demo-1.0.data/purelib/demo.egg-info/PKG-INFO", other), ("demo-1.0.data/data/lib/python3.12/site-packages/demo-1.0.dist-info/METADATA", other), ("demo-1.0.data/purelib/demo/__init__.py", "x"), ("demo-1.0.dist-info/metadata", other), ("Demo/__init__.py", ""),
+        ):
+            world = World("pypi")
+            world.hold(wheel(None, **{name: body}))
+            with self.subTest(name), self.assertRaises(answers.Odd):
+                world.read()
+        world = World("pypi")
+        world.hold(wheel(None, **{"demo-1.0.data/purelib/demo/more.py": "", "demo-1.0.data/scripts/demo": ""}))
+        self.assertEqual(world.read()["commands"], ["demo"])
+
+    def test_extras_that_a_command_needs(self):
+        for asked, good in (("", True), (" [x]", True), ("[b,x]", True), (" [ b , X ]", True), ("[missing]", False), ("[x, missing]", False), ("[bad name]", False), ("[,]", False), ("[x,]", False), ("[]", False), ("[x][b]", False), ("[x] b", False)):
+            world = World("pypi")
+            world.hold(wheel(f"[console_scripts]\ntool = demo:main{asked}\n"))
+            with self.subTest(asked):
+                if good:
+                    self.assertEqual(world.read()["commands"], ["tool"])
+                else:
+                    self.assertRaises(answers.Odd, world.read)
+
     def test_commands_of_a_wheel_for_windows(self):
         for name in ("tool.exe", "tool.EXE", "tool.Exe"):
             plain, built = wheel(None, **{"demo-1.0.data/scripts/tool": ""}), wheel(None, **{f"demo-1.0.data/scripts/{name}": ""})
@@ -358,7 +382,7 @@ class RefusalTests(ToolTestCase):
             *(("is not that file where PyPI keeps", lambda w, m=mark: w.pypi["releases"].update({"0.9": [sdist("demo-0.9.tar.gz", url=FILES + f"other-9.tar.gz{m}/demo-0.9.tar.gz")]})) for mark in "?#"),
             ("two licenses", lambda w: w.pypi["info"].update(license_expression="MIT", license="GPL-3.0")), *(("commands as plain data", lambda w, n=name: w.hold(wheel(None, **{f"demo-1.0.data/data/{n}": ""}))) for name in ("bin/hidden", "Scripts/hidden.exe")),
             ("is not that file where PyPI keeps", lambda w: [part[1].update(url=FILES + "packages/other-9.tar.gz") for part in (w.pypi["urls"], w.pypi["releases"]["1.0"])]),
-            *(("two files of the same name", lambda w, n=name: w.hold(twice(n))) for name in ("METADATA", "entry_points.txt")), ("two different file lists", lambda w: [part.append(part[1]) for part in (w.pypi["urls"], w.pypi["releases"]["1.0"])]), ("also lists 2.0", lambda w: w.pypi["releases"].update({"2.0": [sdist("demo-2.0.tar.gz")]})),
+            *(("two files for the same place", lambda w, n=name: w.hold(twice(n))) for name in ("METADATA", "entry_points.txt")), ("two different file lists", lambda w: [part.append(part[1]) for part in (w.pypi["urls"], w.pypi["releases"]["1.0"])]), ("also lists 2.0", lambda w: w.pypi["releases"].update({"2.0": [sdist("demo-2.0.tar.gz")]})),
             ("also lists 0.10", lambda w: [f.update(yanked=True) for f in (*w.pypi["urls"], *w.pypi["releases"]["1.0"])]), ("on whether 1.0 is yanked", lambda w: w.pypi["info"].update(yanked=True)),
             ("under two spellings", lambda w: w.pypi["releases"].update({"0.9.0": [sdist("demo-0.9.0.tar.gz")]})),
             *(("under demo 0.5", lambda w, k=kind, n=name: w.pypi["releases"].update({"0.5": [sdist(n, packagetype=k)]})) for kind, name in (

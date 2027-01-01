@@ -86,12 +86,15 @@ def read_wheels(files: list[dict], name: str, version: str, fetch: Fetch) -> lis
 
 _ABOUT_EXTRA = re.compile(r"""\bextra\s*={2,3}\s*["']([^"']+)["']|["']([^"']+)["']\s*={2,3}\s*extra\b""")
 # module:function, with the extras it needs; an entry without one starts nothing
-_ENTRY_POINT = re.compile(r"([\w.]+)[ \t]*:[ \t]*([\w.]+)[ \t]*(?:\[[\w., \t-]*\])?")
+_ENTRY_POINT = re.compile(r"([\w.]+)[ \t]*:[ \t]*([\w.]+)[ \t]*(?:\[([^\[\]]*)\])?")
 
 
-def names_function(target: str) -> bool:
+def extras_of(target: str) -> list[str] | None:
+    """The extras that an entry such as module:function [a, b] asks for, or None when it names no function."""
     m = _ENTRY_POINT.fullmatch(target)
-    return m is not None and all(part.isidentifier() and not keyword.iskeyword(part) for path in m.groups() for part in path.split("."))
+    if m is None or not all(part.isidentifier() and not keyword.iskeyword(part) for path in m.group(1, 2) for part in path.split(".")):
+        return None
+    return [] if m.group(3) is None else extra_names([one.strip(" \t") for one in m.group(3).split(",")])
 
 
 def entry_points(listed: str) -> dict[str, list[tuple[str, str]]]:
@@ -135,8 +138,11 @@ def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
         members = archive.namelist()
         if odd := [n for n in members if "\\" in n or not {"", ".", ".."}.isdisjoint(n.removesuffix("/").split("/"))]:
             raise Odd(f"{wheel['filename']} holds {odd[0]}, which an installer writes to another place")
-        if len(set(members)) < len(members):
-            raise Odd(f"{wheel['filename']} holds two files of the same name")
+        places = [re.sub(r"^[^/]+\.data/(?:purelib|platlib)/", "", n).casefold() for n in members if not n.endswith("/")]
+        if len(set(places)) < len(places):  # many disks do not tell capitals apart
+            raise Odd(f"{wheel['filename']} holds two files for the same place")
+        if odd := [n for n in members if re.match(r"[^/]+\.data/(?:.*/)?[^/]+\.(?:dist|egg)-info(?:/|$)", n, re.IGNORECASE)]:
+            raise Odd(f"{wheel['filename']} holds {odd[0]}, which describes a package from a second place")
         tops = {n.split("/")[0] for n in members if "/" in n}
         infos = [t for t in tops if t.endswith(".dist-info")]
         for top in [*infos, *(t for t in tops if t.endswith(".data"))]:
@@ -160,8 +166,10 @@ def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
             raise Odd(f"{wheel['filename']} holds {odd[0]}, which is for no place that installers know")
         entries = entry_points(read_member(archive, f"{infos[0]}/entry_points.txt")) if f"{infos[0]}/entry_points.txt" in members else {}
         for command, target in entries.get("console_scripts", []):
-            if not names_function(target):
+            asked = extras_of(target)
+            if asked is None:
                 raise Odd(f"{wheel['filename']} names no function for the command {command!r}")
+            extras.asked.update(_plain(asked))
         scripts = {name for name, _ in entries.get("console_scripts", [])}
         made = scripts | {name for name, _ in entries.get("gui_scripts", [])}
         for member in members:
