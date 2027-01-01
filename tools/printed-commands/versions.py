@@ -109,7 +109,11 @@ def _pep440_clause(version: str, have: Version, op: str, text: str) -> Optional[
     return have >= want and have.epoch == want.epoch and release == given
 
 
-_NPM_BODY = re.compile(r"^v?(?P<nums>(?:\d+|[xX*])(?:\.(?:\d+|[xX*])){0,2})(?P<pre>-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+_NUM = r"(?:0|[1-9]\d*)"  # SemVer allows no leading zeros
+_ID = rf"(?:{_NUM}|\d*[A-Za-z-][0-9A-Za-z-]*)"
+_NPM_BODY = re.compile(
+    rf"^v?(?P<nums>(?:{_NUM}|[xX*])(?:\.(?:{_NUM}|[xX*])){{0,2}})(?P<pre>-{_ID}(?:\.{_ID})*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$", re.ASCII
+)
 _HYPHEN = re.compile(r"^(\S+)\s+-\s+(\S+)$")
 
 
@@ -121,15 +125,12 @@ def npm_satisfied(version: str, spec: str) -> Optional[bool]:
     have = _npm_parts(version)
     if have is None or len(have[0]) != 3:
         return None
+    results = [_npm_one(have, alt) for alt in spec.split("||")]
+    if None in results:
+        return None  # npm refuses the whole range when one alternative is malformed
     if any(_is_any(alt) for alt in spec.split("||")):
         return have[1][1] == (1,)  # npm then ignores the other alternatives, and * takes no pre-release
-    unsure = False
-    for alt in spec.split("||"):
-        res = _npm_one(have, alt.strip())
-        if res:
-            return True
-        unsure = unsure or res is None
-    return None if unsure else False
+    return True in results
 
 
 def _npm_parts(text: str) -> Optional[tuple]:
@@ -138,10 +139,13 @@ def _npm_parts(text: str) -> Optional[tuple]:
     if not m:
         return None
     nums: List[int] = []
-    for piece in m.group("nums").split("."):
+    pieces = m.group("nums").split(".")
+    for piece in pieces:
         if not piece.isdigit():
             break
         nums.append(int(piece))
+    if any(piece.isdigit() for piece in pieces[len(nums) :]):
+        return None  # 1.x.3: no number after an x
     if m.group("pre") and len(nums) < 3:
         return None
     return nums, (nums, _semver_pre(m.group("pre")))
@@ -167,6 +171,8 @@ def _comparators(spec: str) -> List[str]:
     hyphen = _HYPHEN.match(spec.strip())
     if hyphen:
         spec = f">={hyphen.group(1)} <={hyphen.group(2)}"
+    if re.search(r"[<>=^~]\s+[<>=^~]", spec):
+        return ["?"]  # "> = 1": an operator torn in two, unreadable
     return re.sub(r"(>=|<=|>|<|=|\^|~>?)\s+", r"\1", spec).split() or ["*"]
 
 
@@ -174,7 +180,7 @@ def _is_any(spec: str) -> bool:
     """Every comparator lets every release in: *, x, or >=0.0.0."""
     for part in _comparators(spec):
         op, body = _OPERATOR.match(part).groups()
-        want = _npm_parts(body) if body else ([], None)
+        want = _npm_parts(body)
         if want is None or op in ("<", ">"):
             return False
         if want[0] and not (op == ">=" and not any(want[0]) and want[1][1] == (1,)):
@@ -185,14 +191,14 @@ def _is_any(spec: str) -> bool:
 def _npm_one(have: tuple, spec: str) -> Optional[bool]:
     parts = _comparators(spec)
     results = [_npm_comparator(have, part) for part in parts]
-    if have[1][1] != (1,) and None not in results:
+    if None in results:
+        return None
+    if have[1][1] != (1,):
         # npm lets a pre-release in only when the range names a pre-release of the same three numbers
         named = [_npm_parts(re.sub(r"^[\^~<>=]+", "", part)) for part in parts]
         if not any(n and n[0] == have[0] and n[1][1] != (1,) for n in named):
             return False
-    if False in results:
-        return False
-    return None if None in results else True
+    return False not in results
 
 
 def _npm_comparator(have: tuple, part: str) -> Optional[bool]:

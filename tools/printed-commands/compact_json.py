@@ -6,6 +6,7 @@ plain values is wrapped, several to a line, so adding a version touches a line o
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 WIDTH = 110
@@ -36,6 +37,11 @@ def dumps(value: Any, indent: int = 0, width: int = WIDTH) -> str:
 
 
 def dump_file(path, value: Any) -> None:
-    from pathlib import Path
-
-    Path(path).write_text(dumps(value) + "\n")
+    """Write beside the file and swap it in, so a stopped run leaves the old file whole."""
+    data = (dumps(value) + "\n").encode("utf-8")
+    part = Path(f"{path}.part")
+    try:
+        part.write_bytes(data)
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)

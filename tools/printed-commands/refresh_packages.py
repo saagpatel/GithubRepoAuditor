@@ -4,11 +4,13 @@
 Network script, read-only: it calls the public PyPI and npm JSON APIs, reads the
 command names inside the published wheel (never installing or running it), runs
 `git ls-remote` against public repos, and reads each repo's manifest from
-raw.githubusercontent.com. A row without a manifest uses the store only. It never publishes, tags or writes anywhere but the
-packages.json it is given.
+raw.githubusercontent.com. A row without a manifest uses the store only. Nothing
+is published or tagged, and only the given packages.json is written.
 
-Each row in packages.json carries static fields (name, store, repo, manifest,
-found_by, note) that a person edits, and live fields this script fills in.
+A person edits the fields name, store, repo, manifest, found_by, note,
+tag_prefixes, deprecated and successor, and `source` where there is no manifest.
+This script fills in the rest. When an answer is partial or odd, the row stays as
+it was, its date included, and the run ends with status 1.
 
 Usage:
     python3 refresh_packages.py                 # refresh every row in place
@@ -21,21 +23,22 @@ import argparse
 import configparser
 import datetime as _dt
 import hashlib
-import http.client
 import io
 import json
+import os
 import re
 import subprocess
 import sys
-import urllib.error
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from compact_json import dump_file  # noqa: E402
+from compact_json import dump_file, dumps  # noqa: E402
 from versions import npm_key, parse_version  # noqa: E402
 
 USER_AGENT = "printed-commands-refresh"
@@ -51,13 +54,7 @@ LIVE_ORDER = (
 
 
 def now_pacific() -> str:
-    try:
-        from zoneinfo import ZoneInfo
-
-        t = _dt.datetime.now(ZoneInfo("America/Los_Angeles"))
-    except Exception:  # pragma: no cover - tz database missing
-        t = _dt.datetime.now(_dt.timezone.utc)
-    return t.replace(microsecond=0).isoformat()
+    return _dt.datetime.now(ZoneInfo("America/Los_Angeles")).replace(microsecond=0).isoformat()
 
 
 def http_json(url: str):
@@ -79,13 +76,19 @@ def http_bytes(url: str) -> bytes:
 
 
 def git_remote(repo: str, *args: str, patterns: tuple = ()) -> str:
-    url = f"https://github.com/{repo}.git"
-    out = subprocess.run(
-        # no credential helper: the table is public, so a private repo must fail here, not be read
-        ["git", "-c", "credential.helper=", "ls-remote", *args, url, *patterns],
-        capture_output=True, text=True, timeout=60, check=False,
-        env={"GIT_TERMINAL_PROMPT": "0", "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME": str(Path.home())},
-    )
+    """`git ls-remote` as a stranger would run it. The table is public, so a private repo must fail here, not be
+    read: no saved sign-in, no config of this user or machine, no repository around it, and HTTPS only."""
+    with tempfile.TemporaryDirectory(prefix="printed-commands-git-") as empty:
+        out = subprocess.run(
+            ["git", "-c", "credential.helper=", "ls-remote", *args, f"https://github.com/{repo}.git", *patterns],
+            capture_output=True, text=True, timeout=60, check=False, cwd=empty,
+            env={
+                "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME": empty, "XDG_CONFIG_HOME": empty,
+                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CEILING_DIRECTORIES": str(Path(empty).parent), "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "",
+                "GIT_ALLOW_PROTOCOL": "https",
+            },
+        )
     if out.returncode != 0:
         raise RuntimeError(f"git ls-remote {repo} failed: {out.stderr.strip()[:200]}")
     return out.stdout
@@ -117,90 +120,108 @@ def read_manifest(repo: str, ref: str, path: str) -> dict:
 
 
 def match_tag(tags: list[str], name: str, version: str, prefixes: list[str]) -> str | None:
-    """Return the tag that names this version, or None."""
-    candidates = [f"v{version}", version, f"{name}-v{version}", f"{name}@{version}", f"{name}-{version}"]
-    candidates += [f"{p}{version}" for p in prefixes]
-    present = set(tags)
-    for cand in candidates:
-        if cand in present:
-            return cand
+    """Return the tag that names this version, or None. A repo with several products gives each its own prefix,
+    so a row with prefixes never takes a plain v1.0: that tag belongs to another product."""
+    plain = [] if prefixes else [f"v{version}", version]
+    own = [f"{p}{version}" for p in prefixes]
+    for tag in [*own, *plain, f"{name}-v{version}", f"{name}@{version}", f"{name}-{version}"]:
+        if tag in tags:
+            return tag
     return None
 
 
-def latest_tag_version(tags: list[str]) -> str | None:
-    best = None
+def latest_tag_version(tags: list[str], prefixes: list[str]) -> str | None:
+    """The newest version any tag of this product names."""
+    found = []
     for tag in tags:
-        raw = tag[1:] if tag[:1] == "v" else tag
-        v = parse_version(raw)
-        if v is not None and (best is None or v > best[0]):
-            best = (v, raw)
-    return best[1] if best else None
+        for prefix in prefixes or ["v", ""]:
+            if tag.startswith(prefix) and parse_version(tag[len(prefix) :]) is not None:
+                found.append(tag[len(prefix) :])
+                break
+    return max(found, key=parse_version, default=None)
 
 
-def clean_license(value) -> str | None:
-    if not value:
-        return None
+def short_license(value) -> str | None:
+    """A license name from a store field; None when the field is empty or holds a whole license text."""
+    if isinstance(value, list):
+        return " OR ".join(filter(None, map(short_license, value))) or None
     if isinstance(value, dict):
-        value = value.get("text") or value.get("file") or value.get("type") or ""
-    value = str(value).strip()
-    if not value or len(value) > 40 or "\n" in value:
-        return None
+        value = value.get("type") or value.get("text") or value.get("file")
+    value = str(value or "").strip()
+    return value if value and len(value) <= 40 and "\n" not in value else None
+
+
+def pypi_license(info: dict) -> str | None:
+    if info.get("license_expression"):
+        return str(info["license_expression"]).strip()
+    name = short_license(info.get("license"))
+    if name:
+        return name
+    for c in info.get("classifiers") or []:
+        if c.startswith("License :: OSI Approved :: "):
+            return c.rsplit(" :: ", 1)[-1].removesuffix(" License") + " (from the classifier; the license field has no short name)"
+    return None
+
+
+def need(data, key: str, kind: type, source: str):
+    """A field the store always sends. Without it the answer is partial, and the row must stay as it is."""
+    value = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(value, kind):
+        raise RuntimeError(f"{source} sent no usable {key!r}, so the row was left as it is")
     return value
 
 
-def _classifier_license(classifiers: list) -> str | None:
-    for c in classifiers:
-        if c.startswith("License :: OSI Approved :: "):
-            name = c.rsplit(" :: ", 1)[-1].removesuffix(" License")
-            return f"{name} (classifier only; the store license field is empty)"
-    return None
+def keeps_history(row: dict, versions: list[str], source: str) -> None:
+    gone = [v for v in row.get("published_versions") or [] if v not in versions]
+    if gone:
+        raise RuntimeError(f"{source} no longer lists {', '.join(gone[:3])}; if that is right, remove it from the row by hand")
 
 
 def refresh_pypi(row: dict) -> dict:
     data = http_json(f"https://pypi.org/pypi/{row['name']}/json")
-    info = data["info"]
-    versions = []
-    last = None
-    if not data.get("releases"):  # the store may stop sending the history; keep what the row already knows
-        raise RuntimeError("PyPI sent no release history, so the row was left as it is")
-    releases = dict(data["releases"])
-    releases[info["version"]] = releases.get(info["version"]) or data.get("urls") or []
-    for ver, files in releases.items():
-        if files:  # a yanked version stays: it was published, and an exact pin still installs it
-            versions.append(ver)
-            if ver == info["version"]:
-                last = min(f["upload_time_iso_8601"] for f in files)
-    versions.sort(key=lambda v: (parse_version(v) is not None, parse_version(v) or v))
+    info = need(data, "info", dict, "PyPI")
+    live = need(info, "version", str, "PyPI")
+    for key in ("license", "provides_extra"):  # always sent, null when empty
+        if key not in info:
+            raise RuntimeError(f"PyPI sent no {key!r}, so the row was left as it is")
+    releases = dict(need(data, "releases", dict, "PyPI"))
+    releases[live] = releases.get(live) or data.get("urls") or []
+    if not releases[live]:
+        raise RuntimeError(f"PyPI lists no files for {live}, so the row was left as it is")
+    # A yanked version stays: it was published, and an exact pin still installs it.
+    versions = sorted((v for v, files in releases.items() if files), key=lambda v: (parse_version(v) is not None, parse_version(v) or v))
+    keeps_history(row, versions, "PyPI")
     return {
-        "live_version": info["version"],
-        "license": clean_license(info.get("license_expression") or info.get("license"))
-        or _classifier_license(info.get("classifiers") or []),
+        "live_version": live,
+        "license": pypi_license(info),
         "store_url": f"https://pypi.org/project/{row['name']}/",
-        "last_published": last,
+        "last_published": min(need(f, "upload_time_iso_8601", str, "PyPI") for f in releases[live]),
         "published_versions": versions,
-        "commands": wheel_commands(releases[info["version"]]),
-        "extras": sorted(info.get("provides_extra") or []),
+        "commands": wheel_commands(releases[live]),
+        "extras": sorted(info["provides_extra"] or []),
         "owner_basis": "source repo owner (the PyPI JSON API does not list maintainers)",
-        "owner": row["repo"].split("/")[0],
+        "owner": row["repo"].split("/")[0] if row.get("repo") else row.get("owner"),
     }
 
 
 def refresh_npm(row: dict) -> dict:
     data = http_json("https://registry.npmjs.org/" + row["name"].replace("/", "%2f"))
-    live = data["dist-tags"]["latest"]
-    vdata = data["versions"][live]
-    versions = sorted(data["versions"], key=npm_key)
-    maint = sorted({m["name"] for m in data.get("maintainers", []) if m.get("name")})
+    live = need(need(data, "dist-tags", dict, "npm"), "latest", str, "npm")
+    published = need(data, "versions", dict, "npm")
+    version = need(published, live, dict, "npm")
+    versions = sorted(published, key=npm_key)
+    keeps_history(row, versions, "npm")
+    maintainers = sorted({need(m, "name", str, "npm") for m in need(data, "maintainers", list, "npm")})
     return {
         "live_version": live,
-        "license": clean_license(vdata.get("license")),
+        "license": short_license(version.get("license") or version.get("licenses")),
         "store_url": f"https://www.npmjs.com/package/{row['name']}",
-        "last_published": data.get("time", {}).get(live),
+        "last_published": need(need(data, "time", dict, "npm"), live, str, "npm"),
         "published_versions": versions,
-        "commands": npm_commands(vdata, row["name"]),
+        "commands": npm_commands(version, row["name"]),
         "extras": [],
-        "owner_basis": "npm maintainers (account names only)",
-        "owner": ", ".join(maint) or row["repo"].split("/")[0],
+        "owner_basis": "npm maintainers (account names only)" if maintainers else "unknown: npm lists no maintainers",
+        "owner": ", ".join(maintainers) or None,
     }
 
 
@@ -213,30 +234,36 @@ def wheel_commands(files: list[dict]) -> list[str] | None:
     if hashlib.sha256(data).hexdigest() != wheel["digests"]["sha256"]:
         raise RuntimeError(f"{wheel['filename']} does not match the digest the store gives")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        name = next((n for n in archive.namelist() if re.fullmatch(r"[^/]+\.dist-info/entry_points\.txt", n)), None)
-        if name is None:
-            return []
-        parser = configparser.ConfigParser(delimiters=("=",), interpolation=None)
-        parser.optionxform = str  # command names keep their case
-        parser.read_string(archive.read(name).decode("utf-8"))
-    return sorted(parser["console_scripts"]) if parser.has_section("console_scripts") else []
+        names = archive.namelist()
+        # only at the top: a bundled copy of another package has its own files further down
+        scripts = {m.group(1) for n in names if (m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", n))}
+        entry = next((n for n in names if re.fullmatch(r"[^/]+\.dist-info/entry_points\.txt", n)), None)
+        if entry:
+            parser = configparser.ConfigParser(delimiters=("=",), interpolation=None, strict=False, default_section="\0")
+            parser.optionxform = str  # command names keep their case
+            parser.read_string(archive.read(entry).decode("utf-8"))
+            if parser.has_section("console_scripts"):
+                scripts |= set(parser["console_scripts"])
+    return sorted(scripts)
 
 
-def npm_commands(version_data: dict, name: str) -> list[str]:
+def npm_commands(version: dict, name: str) -> list[str]:
     """Commands of the published npm version, from the `bin` field the registry keeps for it."""
-    bins = version_data.get("bin")
+    bins = version.get("bin") or {}
     if isinstance(bins, str):
         return [name.split("/")[-1]]
-    return sorted(bins or {})
+    if not isinstance(bins, dict):
+        raise RuntimeError("npm sent a `bin` that is neither a path nor a list of commands")
+    return sorted(bins)
 
 
-def code_version_of(store: str, manifest: dict, tags: list[str]) -> str | None:
+def code_version_of(store: str, manifest: dict, tags: list[str], prefixes: list[str]) -> str | None:
     if store == "pypi":
         proj = manifest.get("project", {})
         if proj.get("version"):
             return str(proj["version"])
         if "version" in proj.get("dynamic", []):
-            tag = latest_tag_version(tags)
+            tag = latest_tag_version(tags, prefixes)
             return f"{tag} (dynamic, latest git tag)" if tag else "dynamic"
         return None
     return str(manifest.get("version")) if manifest.get("version") else None
@@ -252,18 +279,22 @@ def source_fields(row: dict, live: str) -> dict:
     repo = row["repo"]
     branch = default_branch(repo)
     tags = remote_tags(repo)
-    tag = match_tag(tags, row["name"], live, list(row.get("tag_prefixes") or []))
+    prefixes = list(row.get("tag_prefixes") or [])
+    tag = match_tag(tags, row["name"], live, prefixes)
     return {
         "source": f"https://github.com/{repo}",
         "default_branch": branch,
-        "code_version": code_version_of(row["store"], read_manifest(repo, branch, row["manifest"]), tags),
+        "code_version": code_version_of(row["store"], read_manifest(repo, branch, row["manifest"]), tags, prefixes),
         "release_tag": tag,
         "tag_status": "found" if tag else "none: no git tag names the live version",
     }
 
 
 def refresh_row(row: dict) -> dict:
-    store_part = refresh_pypi(row) if row["store"] == "pypi" else refresh_npm(row)
+    stores = {"pypi": refresh_pypi, "npm": refresh_npm}
+    if row["store"] not in stores:
+        raise RuntimeError(f"unknown store {row['store']!r}")
+    store_part = stores[row["store"]](row)
     out = {**row, **store_part, **source_fields(row, store_part["live_version"]), "last_checked": now_pacific()}
     ordered = {k: out[k] for k in LIVE_ORDER if k in out}
     for k in out:
@@ -279,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     path = Path(args.file)
-    doc = json.loads(path.read_text())
+    doc = json.loads(path.read_text(encoding="utf-8"))
     unknown = sorted(set(args.only) - {row["name"] for row in doc["packages"]})
     if unknown:
         print(f"error: no such package in {path.name}: {', '.join(unknown)}", file=sys.stderr)
@@ -293,8 +324,9 @@ def main(argv: list[str] | None = None) -> int:
             continue
         try:
             fresh = refresh_row(row)
-        except (urllib.error.URLError, RuntimeError, KeyError, ValueError, OSError, zipfile.BadZipFile, configparser.Error, subprocess.SubprocessError, http.client.HTTPException) as exc:
-            print(f"FAIL {row['name']}: {exc}", file=sys.stderr)
+            dumps(fresh).encode("utf-8")  # must be savable, or it would take the other rows with it
+        except Exception as exc:  # whatever one answer holds, the other rows are still checked and saved
+            print(f"FAIL {row['name']}: {exc or type(exc).__name__}", file=sys.stderr)
             failures += 1
             new_rows.append(row)
             continue

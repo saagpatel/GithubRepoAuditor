@@ -18,6 +18,17 @@ def normalize_name(store: str, name: str) -> str:
     return name.lower()
 
 
+def check_fields(row: dict) -> None:
+    """The fields the rules read: null or the right type, so that no rule meets a surprise."""
+    for key in ("published_versions", "commands", "extras"):
+        value = row.get(key)
+        if value is not None and not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
+            raise ConfigError(f"{row['name']}: {key} must be a list of text")
+    for key in ("live_version", "successor"):
+        if not isinstance(row.get(key) or "", str):
+            raise ConfigError(f"{row['name']}: {key} must be text")
+
+
 @dataclass
 class PackageTable:
     rows: Dict[Tuple[str, str], dict]
@@ -27,7 +38,7 @@ class PackageTable:
     @classmethod
     def load(cls, path: Path) -> "PackageTable":
         try:
-            doc = json.loads(Path(path).read_text())
+            doc = json.loads(Path(path).read_text(encoding="utf-8"))
             packages = doc["packages"]
             if not isinstance(packages, list) or not all(isinstance(row, dict) for row in packages):
                 raise ValueError("`packages` must be a list of objects")
@@ -44,7 +55,11 @@ class PackageTable:
                     raise ConfigError(f"package row without {key}: {row}")
             if row["store"] not in ("pypi", "npm"):
                 raise ConfigError(f"unknown store for {row['name']}: {row['store']}")
-            rows[(row["store"], normalize_name(row["store"], row["name"]))] = row
+            check_fields(row)
+            key = (row["store"], normalize_name(row["store"], row["name"]))
+            if key in rows:
+                raise ConfigError(f"two rows for the same package: {rows[key]['name']} and {row['name']}")
+            rows[key] = row
         wrong = {}
         for bad, good in wrong_names.items():
             if normalize_name("pypi", bad) == normalize_name("pypi", good) or any(normalize_name(s, bad) == n for s, n in rows):

@@ -76,6 +76,12 @@ class VersionTests(ToolTestCase):
             with self.subTest(version=version, spec=spec):
                 self.assertIs(versions.npm_satisfied(version, spec), want)
 
+    def test_malformed_npm_ranges_are_unreadable(self):
+        for spec in ("^", "~", ">=", "=", "0.02.0", "1.0.0-01", "x.1", "1.x.0", "==1.0.0", "1.0.0 || ^", "* || nonsense", "1.0.0-", "> = 1", "1..0", "1.0.0+"):
+            with self.subTest(spec):
+                self.assertIsNone(versions.npm_satisfied("0.2.0", spec))
+        self.assertTrue(versions.npm_satisfied("1.0.0", "=v1.0.0+build.01"))
+
     def test_epochs_local_builds_and_short_post_releases(self):
         for version, spec, want in (
             ("1.0", ">=1!1.0", False), ("1!1.0", ">=2.0", True), ("4.2.0+cu1", "==4.2.0", True), ("4.2.0", "==4.2.0+cu1", False),

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import unittest
+import unittest.mock
+from pathlib import Path
 
 from support import TOOL, new_folder
 import compact_json
@@ -62,7 +64,33 @@ class TableTests(unittest.TestCase):
                 PackageTable.load(path)
 
 
+    def test_fields_of_the_wrong_type_and_double_rows_are_errors(self):
+        row = {"name": "demo", "store": "pypi", "live_version": "1.0"}
+        for bad in ({"extras": [1]}, {"extras": "x"}, {"live_version": 4.2}, {"published_versions": [4.2]}, {"commands": 5}, {"commands": "audit"}):
+            path = new_folder() / "packages.json"
+            path.write_text(json.dumps({"packages": [{**row, **bad}]}))
+            with self.subTest(bad), self.assertRaises(ConfigError):
+                PackageTable.load(path)
+        path.write_text(json.dumps({"packages": [{**row, "name": "vcr-core"}, {**row, "name": "vcr_core"}]}))
+        with self.assertRaisesRegex(ConfigError, "two rows"):
+            PackageTable.load(path)
+        path.write_text(json.dumps({"packages": [{**row, "extras": None, "commands": None, "published_versions": None}]}))
+        self.assertIsNone(PackageTable.load(path).lookup("pypi", "Demo")["extras"])
+
+
 class CompactJsonTests(unittest.TestCase):
+    def test_a_failed_write_leaves_the_old_file(self):
+        path = new_folder() / "x.json"
+        compact_json.dump_file(path, {"é": 1})
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"é": 1})
+        for name, error in (("write_bytes", OSError("full")), ("replace", OSError("no"))):
+            with unittest.mock.patch.object(Path, name, side_effect=error), self.assertRaises(OSError):
+                compact_json.dump_file(path, {"b": 2})
+        with self.assertRaises(UnicodeEncodeError):
+            compact_json.dump_file(path, {"b": "\ud800"})
+        self.assertEqual([p.name for p in path.parent.iterdir()], ["x.json"])
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"é": 1})
+
     def test_round_trips_and_keeps_one_field_per_line(self):
         doc = {"name": "x" * 60, "other": "y" * 60, "versions": [f"1.{i}.0" for i in range(40)], "tiny": {"a": 1}}
         text = compact_json.dumps(doc)

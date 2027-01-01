@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import html
 import json
-import re
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -39,7 +38,7 @@ def drift(row: dict) -> Optional[str]:
     """Say when the code on the default branch is ahead of, or behind, the live version."""
     live, code = row.get("live_version"), (row.get("code_version") or "").split(" ")[0]
     if row.get("store") == "npm":
-        lk, ck = (npm_key(v) if re.match(r"\d+\.\d+\.\d+", v) else None for v in (live or "", code))
+        lk, ck = (key if len(key[0]) == 3 else None for key in (npm_key(live or ""), npm_key(code)))
     else:
         lk, ck = parse_version(live or ""), parse_version(code)
     if lk is None or ck is None or lk == ck:
@@ -72,6 +71,10 @@ def cell_text(row: dict, key: str) -> str:
     return "" if value is None else str(value)
 
 
+def is_link(value) -> bool:
+    return isinstance(value, str) and value.startswith("https://")
+
+
 def render_html(doc: dict) -> str:
     rows = doc["packages"]
     head = "".join(f"<th scope=\"col\">{html.escape(label)}</th>" for label, _ in COLUMNS)
@@ -80,9 +83,9 @@ def render_html(doc: dict) -> str:
         cells = []
         for _, key in COLUMNS:
             text = html.escape(cell_text(row, key))
-            if key == "name" and row.get("store_url"):
+            if key == "name" and is_link(row.get("store_url")):
                 text = f'<a href="{html.escape(row["store_url"])}">{text}</a>'
-            elif key == "source" and row.get("source"):
+            elif key == "source" and is_link(row.get("source")):
                 text = f'<a href="{html.escape(row["source"])}">{html.escape(row["source"].replace("https://github.com/", ""))}</a>'
             elif key == "release_tag" and not row.get("release_tag"):
                 text = f'<span class="none">{text}</span>'
@@ -116,7 +119,7 @@ def render_html(doc: dict) -> str:
 </head>
 <body>
 <h1>Published packages</h1>
-<p>{len(rows)} packages. {n_search} found by search, {n_none} without a git tag for the live version. Last checked {checked} (Pacific). Source: packages.json, rewritten by refresh_packages.py from the public store pages and each repo.</p>
+<p>{len(rows)} packages. {n_search} found by search, {n_none} without a git tag for the live version. Last checked {checked} (Pacific). Source: packages.json, rewritten by refresh_packages.py from the public stores and each repo that has a manifest here.</p>
 <div class="wrap">
 <table>
 <thead><tr>{head}</tr></thead>
@@ -130,31 +133,14 @@ def render_html(doc: dict) -> str:
 """
 
 
-def render_markdown(doc: dict) -> str:
-    rows = doc["packages"]
-    lines = [
-        "# Published packages",
-        "",
-        f"{len(rows)} packages. Last checked {doc.get('checked_at', '')} (Pacific).",
-        "",
-        "| " + " | ".join(label for label, _ in COLUMNS) + " |",
-        "| " + " | ".join("---" for _ in COLUMNS) + " |",
-    ]
-    for row in rows:
-        cells = [cell_text(row, key).replace("|", "\\|") for _, key in COLUMNS]
-        lines.append("| " + " | ".join(cells) + " |")
-    return "\n".join(lines) + "\n"
-
-
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--packages", type=Path, default=HERE / "packages.json")
-    ap.add_argument("--markdown", action="store_true")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args(argv)
-    doc = json.loads(args.packages.read_text())
-    out = args.out or HERE / ("packages.md" if args.markdown else "packages.html")
-    out.write_text(render_markdown(doc) if args.markdown else render_html(doc))
+    doc = json.loads(args.packages.read_text(encoding="utf-8"))
+    out = args.out or HERE / "packages.html"
+    out.write_text(render_html(doc), encoding="utf-8")
     print(f"wrote {out}")
     return 0
 
