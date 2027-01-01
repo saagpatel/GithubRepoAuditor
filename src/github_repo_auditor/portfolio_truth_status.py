@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -25,7 +26,7 @@ def load_release_count_by_name(
     if audit_path is None:
         logging.getLogger(__name__).warning(
             "--portfolio-truth-include-release-count requires a prior audit run; "
-            "no audit-report-%s-*.json found in %s — skipping release_count overlay",
+            "no audit-report-%s-<date>.json found in %s — skipping release_count overlay",
             username,
             output_dir,
         )
@@ -63,7 +64,7 @@ def load_degraded_dimensions_by_name(
     if audit_path is None:
         logging.getLogger(__name__).warning(
             "--portfolio-truth-include-degraded-dimensions requires a prior audit run; "
-            "no audit-report-%s-*.json found in %s — skipping degraded_dimensions overlay",
+            "no audit-report-%s-<date>.json found in %s — skipping degraded_dimensions overlay",
             username,
             output_dir,
         )
@@ -93,9 +94,23 @@ def load_degraded_dimensions_by_name(
     return result
 
 
+def _dated_login_files(output_dir: Path, prefix: str, username: str) -> list[Path]:
+    """Return ``<prefix>-<username>-<date>.json`` files for exactly this login.
+
+    The date must follow the login directly: a ``<prefix>-<login>-*`` glob
+    would also take files from longer logins such as ``<login>-work``.
+    """
+    name = re.compile(rf"{prefix}-{re.escape(username)}-\d{{4}}-\d{{2}}-\d{{2}}\.json")
+    return [
+        path
+        for path in output_dir.glob(f"{prefix}-*.json")
+        if name.fullmatch(path.name)
+    ]
+
+
 def latest_audit_report_path(*, output_dir: Path, username: str) -> Path | None:
     return max(
-        output_dir.glob(f"audit-report-{username}-*.json"),
+        _dated_login_files(output_dir, "audit-report", username),
         key=lambda path: (path.stat().st_mtime_ns, path.name),
         default=None,
     )
@@ -159,17 +174,22 @@ def load_repo_status_from_audit_by_name(
     return _repo_status_entries_from_metadata(repo_metadata, source="audit_report")
 
 
+def ghas_alerts_files(*, output_dir: Path, username: str) -> list[Path]:
+    """Return this login's dated GHAS alert files, oldest modification first."""
+    return sorted(
+        _dated_login_files(output_dir, "ghas-alerts", username),
+        key=lambda path: path.stat().st_mtime,
+    )
+
+
 def load_security_alerts_by_name(
     *, output_dir: Path, username: str
 ) -> dict[str, dict] | None:
-    ghas_files = sorted(
-        output_dir.glob(f"ghas-alerts-{username}-*.json"),
-        key=lambda path: path.stat().st_mtime,
-    )
+    ghas_files = ghas_alerts_files(output_dir=output_dir, username=username)
     if not ghas_files:
         logging.getLogger(__name__).warning(
             "--portfolio-truth-include-security requires a prior `audit report --ghas-alerts` "
-            "run; no ghas-alerts-%s-*.json found in %s — skipping security overlay",
+            "run; no ghas-alerts-%s-<date>.json found in %s — skipping security overlay",
             username,
             output_dir,
         )
