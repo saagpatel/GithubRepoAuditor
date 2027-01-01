@@ -2,11 +2,9 @@
 from __future__ import annotations
 
 import json
-import tempfile
 import unittest
-from pathlib import Path
 
-from support import TOOL
+from support import TOOL, new_folder
 import compact_json
 from table import ConfigError, PackageTable
 
@@ -47,10 +45,18 @@ class TableTests(unittest.TestCase):
         table = PackageTable.load(TOOL / "packages.json")
         self.assertEqual(len(table.rows), len(self.doc["packages"]))
 
+    def test_malformed_tables_are_errors(self):
+        rows = self.doc["packages"]
+        for doc in ([], {}, {"packages": ["x"]}, {"packages": rows, "owned_prefixes": "saagar-"}, {"packages": rows, "known_wrong_names": ["a"]}, {"packages": [{"name": 5, "store": "npm"}]}):
+            path = new_folder() / "packages.json"
+            path.write_text(json.dumps(doc))
+            with self.subTest(str(doc)[:60]), self.assertRaises(ConfigError):
+                PackageTable.load(path)
+
     def test_a_correct_spelling_cannot_be_listed_as_wrong(self):
         for bad in ("vcr_core", "VCR.Core", "mcp-trust"):
             doc = {"packages": self.doc["packages"], "known_wrong_names": {bad: "vcr-core"}}
-            path = Path(tempfile.mkdtemp()) / "packages.json"
+            path = new_folder() / "packages.json"
             path.write_text(json.dumps(doc))
             with self.subTest(bad), self.assertRaisesRegex(ConfigError, "correct spelling"):
                 PackageTable.load(path)

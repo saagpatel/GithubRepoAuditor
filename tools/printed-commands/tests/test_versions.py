@@ -45,7 +45,7 @@ class VersionTests(ToolTestCase):
             ("0.2.0", ">0.1", True), ("0.1.0", "<0.1", False), ("0.2.0", "^0", True), ("1.0.0", "^0", False),
             ("0.0.9", "^0.0", True), ("0.1.0", "^0.0", False), ("0.0.4", "^0.0.3", False), ("1.4.2", "~1", True),
             ("2.0.0", "~1", False), ("2.3.9", "1.2 - 2.3", True), ("2.4.0", "1.2 - 2.3", False), ("1.4.2", "^2 || ^1.4", True),
-            ("1.4.2", "next", None), ("1.0.0-beta.1", "^1.0.0", None), ("1.0.0-beta.1", "1.0.0-beta.1", True),
+            ("1.4.2", "next", None), ("1.0.0-beta.1", "^1.0.0", False), ("1.0.0-beta.1", "1.0.0-beta.1", True),
         ):
             with self.subTest(version=version, spec=spec):
                 self.assertIs(versions.npm_satisfied(version, spec), want)
@@ -59,6 +59,35 @@ class VersionTests(ToolTestCase):
         self.assertFalse(sat("1.0.post1", ">1.0"))
         self.assertFalse(sat("2.0rc1", "~=1.4"))
         self.assertTrue(sat("1", "==1.0.*"))
+
+    def test_epochs_local_builds_and_short_post_releases(self):
+        for version, spec, want in (
+            ("1.0", ">=1!1.0", False), ("1!1.0", ">=2.0", True), ("4.2.0+cu1", "==4.2.0", True), ("4.2.0", "==4.2.0+cu1", False),
+            ("4.2.0.post1", "==4.2.0-1", True), ("1.5", "~=1.4.5", False), ("1.4.5", "~=1.4.5rc1", True), ("3.0", "~=3", None),
+        ):
+            with self.subTest(version=version, spec=spec):
+                self.assertIs(versions.pep440_satisfied(version, spec), want)
+        self.assertLess(versions.parse_version("2.0"), versions.parse_version("1!1.0"))
+
+    def test_npm_pre_releases_in_ranges(self):
+        for version, spec, want in (
+            ("1.2.3-beta.4", "^1.2.3-beta.2", True), ("1.2.3-beta.4", "^2", False), ("1.2.3-beta.4", "*", False), ("1.2.5", "~>1.2.0", True),
+        ):
+            with self.subTest(version=version, spec=spec):
+                self.assertIs(versions.npm_satisfied(version, spec), want)
+
+    def test_exact_text_and_malformed_wildcards(self):
+        sat = versions.pep440_satisfied
+        self.assertFalse(sat("4.2.0", "===4.2"))
+        self.assertTrue(sat("4.2.0", "===4.2.0"))
+        self.assertIsNone(sat("4.2.0", "==4.invalid.*"))
+
+    def test_npm_pre_releases_follow_semver(self):
+        sat = versions.npm_satisfied
+        self.assertFalse(sat("1.0.0-beta", "1.0.0-beta.0"))
+        self.assertTrue(sat("1.0.0", ">=1.0.0-post.1"))
+        order = ["1.0.0-1", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0", "1.0.1"]
+        self.assertEqual(sorted(reversed(order), key=versions.npm_key), order)
 
 
 if __name__ == "__main__":

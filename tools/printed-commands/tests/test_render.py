@@ -34,6 +34,11 @@ class RenderTests(unittest.TestCase):
             self.assertIn(row["name"], page)
         self.assertNotRegex(page, r"https?://(?!github\.com|pypi\.org|www\.npmjs\.com)")
 
+    def test_drift_follows_the_order_of_the_store(self):
+        self.assertIn("ahead", render_packages.drift({"store": "npm", "live_version": "1.0.0", "code_version": "2.0.0-next.1"}))
+        self.assertIn("behind", render_packages.drift({"store": "pypi", "live_version": "1.0", "code_version": "1.0rc1"}))
+        self.assertIsNone(render_packages.drift({"store": "pypi", "live_version": "1.0", "code_version": "dynamic"}))
+
     def test_the_shipped_page_is_current(self):
         self.assertEqual((TOOL / "packages.html").read_text().strip(), render_packages.render_html(self.doc).strip())
 

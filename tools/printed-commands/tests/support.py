@@ -1,6 +1,8 @@
 """Shared helpers for the checker's tests."""
 from __future__ import annotations
 
+import atexit
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,9 +25,16 @@ def line_of(path: Path, needle: str) -> int:
     raise AssertionError(f"{needle!r} not in {path}")
 
 
+def new_folder() -> Path:
+    """A temporary folder that is gone when the tests end."""
+    folder = Path(tempfile.mkdtemp(prefix="printed-commands-"))
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
+    return folder
+
+
 def write_tree(files: dict[str, str]) -> Path:
     """A throwaway scan root named `repo` holding the given files."""
-    root = Path(tempfile.mkdtemp()) / "repo"
+    root = new_folder() / "repo"
     for name, text in files.items():
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text(text)

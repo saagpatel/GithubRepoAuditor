@@ -3,15 +3,15 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.client
 import io
 import json
-import tempfile
+import subprocess
 import unittest
 import unittest.mock
 import zipfile
-from pathlib import Path
 
-from support import TOOL, ToolTestCase
+from support import TOOL, ToolTestCase, new_folder
 import refresh_packages as refresh
 
 
@@ -85,10 +85,37 @@ class RefreshTests(ToolTestCase):
                 self.assertTrue(fresh["tag_status"].startswith("not checked"))
 
 
+    def test_yanked_and_unlisted_releases_were_still_published(self):
+        data = wheel(None)
+        yanked = {**wheel_file(data), "yanked": True}
+        for answer in (pypi_answer([yanked]), {**pypi_answer([]), "releases": {}, "urls": [yanked]}):
+            with (
+                unittest.mock.patch.object(refresh, "http_json", return_value=answer),
+                unittest.mock.patch.object(refresh, "http_bytes", return_value=data),
+            ):
+                row = refresh.refresh_pypi(ROW)
+            self.assertEqual((row["published_versions"], row["last_published"]), (["1.0"], "2026-01-01T00:00:00Z"))
+
+    def test_only_the_wheels_own_commands_count(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("demo/_vendor/other-2.dist-info/entry_points.txt", "[console_scripts]\nwrong = x:y\n")
+            archive.writestr("demo-1.0.dist-info/entry_points.txt", "[console_scripts]\nright = x:y\n")
+        with unittest.mock.patch.object(refresh, "http_bytes", return_value=data.getvalue()):
+            self.assertEqual(refresh.wheel_commands([wheel_file(data.getvalue())]), ["right"])
+
+    def test_license_objects(self):
+        self.assertEqual(refresh.clean_license({"type": "MIT"}), "MIT")
+        self.assertIsNone(refresh.clean_license({}))
+
+    def test_a_new_store_only_row_needs_no_source(self):
+        self.assertIsNone(refresh.source_fields({**ROW, "manifest": None}, "1.0")["source"])
+
+
 class MainTests(ToolTestCase):
     def run_main(self, *args: str, refresh_row) -> tuple[int, str]:
         """(exit status, checked_at afterwards) for a table of two packages."""
-        path = Path(tempfile.mkdtemp()) / "packages.json"
+        path = new_folder() / "packages.json"
         rows = [{**ROW, "name": n, "live_version": "1.0"} for n in ("one", "two")]
         path.write_text(json.dumps({"checked_at": "before", "packages": rows}))
         quiet = io.StringIO()
@@ -111,6 +138,19 @@ class MainTests(ToolTestCase):
 
         self.assertEqual(self.run_main(refresh_row=one_fails), (1, "before"))
         self.assertEqual(self.run_main("--only", "one", refresh_row=dict), (0, "before"))
+
+    def test_a_slow_repo_does_not_stop_the_others(self):
+        seen = []
+
+        def first_times_out(row):
+            seen.append(row["name"])
+            if row["name"] == "one":
+                raise subprocess.TimeoutExpired("git", 60) if slow else http.client.IncompleteRead(b"")
+            return dict(row)
+
+        for slow in (True, False):
+            self.assertEqual(self.run_main(refresh_row=first_times_out), (1, "before"))
+        self.assertEqual(seen, ["one", "two"] * 2)
 
     def test_an_unknown_name_is_an_error(self):
         never = AssertionError("nothing may be refreshed")

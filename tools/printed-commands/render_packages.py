@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import re
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -18,7 +19,7 @@ from typing import List, Optional
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from versions import parse_version  # noqa: E402
+from versions import npm_key, parse_version  # noqa: E402
 
 COLUMNS = (
     ("Package", "name"),
@@ -37,7 +38,10 @@ COLUMNS = (
 def drift(row: dict) -> Optional[str]:
     """Say when the code on the default branch is ahead of, or behind, the live version."""
     live, code = row.get("live_version"), (row.get("code_version") or "").split(" ")[0]
-    lk, ck = parse_version(live or ""), parse_version(code)
+    if row.get("store") == "npm":
+        lk, ck = (npm_key(v) if re.match(r"\d+\.\d+\.\d+", v) else None for v in (live or "", code))
+    else:
+        lk, ck = parse_version(live or ""), parse_version(code)
     if lk is None or ck is None or lk == ck:
         return None
     return "code is ahead of the store" if ck > lk else "code is behind the store"
@@ -45,7 +49,7 @@ def drift(row: dict) -> Optional[str]:
 
 def notes(row: dict) -> List[str]:
     out = []
-    if row.get("found_by") == "search":
+    if row.get("found_by") == "search" and not (row.get("note") or "").lower().startswith("found by search"):
         out.append("found by search")
     if row.get("deprecated"):
         out.append("deprecated" + (f", use {row['successor']}" if row.get("successor") else ""))

@@ -21,8 +21,10 @@ import argparse
 import configparser
 import datetime as _dt
 import hashlib
+import http.client
 import io
 import json
+import re
 import subprocess
 import sys
 import urllib.error
@@ -34,7 +36,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from compact_json import dump_file  # noqa: E402
-from versions import parse_version  # noqa: E402
+from versions import npm_key, parse_version  # noqa: E402
 
 USER_AGENT = "printed-commands-refresh"
 TIMEOUT = 25
@@ -138,9 +140,9 @@ def clean_license(value) -> str | None:
     if not value:
         return None
     if isinstance(value, dict):
-        value = value.get("text") or value.get("file")
+        value = value.get("text") or value.get("file") or value.get("type") or ""
     value = str(value).strip()
-    if len(value) > 40 or "\n" in value:
+    if not value or len(value) > 40 or "\n" in value:
         return None
     return value
 
@@ -158,14 +160,14 @@ def refresh_pypi(row: dict) -> dict:
     info = data["info"]
     versions = []
     last = None
-    for ver, files in data["releases"].items():
-        live_files = [f for f in files if not f.get("yanked")]
-        if live_files:
+    releases = {**(data.get("releases") or {})}
+    releases[info["version"]] = releases.get(info["version"]) or data.get("urls") or []
+    for ver, files in releases.items():
+        if files:  # a yanked version stays: it was published, and an exact pin still installs it
             versions.append(ver)
-            stamp = min(f["upload_time_iso_8601"] for f in live_files)
             if ver == info["version"]:
-                last = stamp
-    versions.sort(key=lambda v: parse_version(v) or ())
+                last = min(f["upload_time_iso_8601"] for f in files)
+    versions.sort(key=lambda v: (parse_version(v) is not None, parse_version(v) or v))
     return {
         "live_version": info["version"],
         "license": clean_license(info.get("license_expression") or info.get("license"))
@@ -173,7 +175,7 @@ def refresh_pypi(row: dict) -> dict:
         "store_url": f"https://pypi.org/project/{row['name']}/",
         "last_published": last,
         "published_versions": versions,
-        "commands": wheel_commands(data["releases"].get(info["version"]) or data.get("urls") or []),
+        "commands": wheel_commands(releases[info["version"]]),
         "extras": sorted(info.get("provides_extra") or []),
         "owner_basis": "source repo owner (the PyPI JSON API does not list maintainers)",
         "owner": row["repo"].split("/")[0],
@@ -184,7 +186,7 @@ def refresh_npm(row: dict) -> dict:
     data = http_json("https://registry.npmjs.org/" + row["name"].replace("/", "%2f"))
     live = data["dist-tags"]["latest"]
     vdata = data["versions"][live]
-    versions = sorted(data["versions"], key=lambda v: parse_version(v) or ())
+    versions = sorted(data["versions"], key=npm_key)
     maint = sorted({m["name"] for m in data.get("maintainers", []) if m.get("name")})
     return {
         "live_version": live,
@@ -201,14 +203,14 @@ def refresh_npm(row: dict) -> dict:
 
 def wheel_commands(files: list[dict]) -> list[str] | None:
     """Console commands of the published wheel, or None when the release has no wheel to read."""
-    wheel = next((f for f in files if f.get("packagetype") == "bdist_wheel" and not f.get("yanked")), None)
+    wheel = next((f for f in files if f.get("packagetype") == "bdist_wheel"), None)
     if wheel is None:
         return None
     data = http_bytes(wheel["url"])
     if hashlib.sha256(data).hexdigest() != wheel["digests"]["sha256"]:
         raise RuntimeError(f"{wheel['filename']} does not match the digest the store gives")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        name = next((n for n in archive.namelist() if n.endswith(".dist-info/entry_points.txt")), None)
+        name = next((n for n in archive.namelist() if re.fullmatch(r"[^/]+\.dist-info/entry_points\.txt", n)), None)
         if name is None:
             return []
         parser = configparser.ConfigParser(delimiters=("=",), interpolation=None)
@@ -243,7 +245,7 @@ NOT_READ = "not checked: the source repo is not read for this row"
 def source_fields(row: dict, live: str) -> dict:
     """What the source repo says. A row without a manifest is store-only: its link is kept, nothing is fetched."""
     if not row.get("manifest"):
-        return {"source": row["source"], "default_branch": None, "code_version": None, "release_tag": None, "tag_status": NOT_READ}
+        return {"source": row.get("source"), "default_branch": None, "code_version": None, "release_tag": None, "tag_status": NOT_READ}
     repo = row["repo"]
     branch = default_branch(repo)
     tags = remote_tags(repo)
@@ -288,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         try:
             fresh = refresh_row(row)
-        except (urllib.error.URLError, RuntimeError, KeyError, ValueError, OSError, zipfile.BadZipFile, configparser.Error) as exc:
+        except (urllib.error.URLError, RuntimeError, KeyError, ValueError, OSError, zipfile.BadZipFile, configparser.Error, subprocess.SubprocessError, http.client.HTTPException) as exc:
             print(f"FAIL {row['name']}: {exc}", file=sys.stderr)
             failures += 1
             new_rows.append(row)
