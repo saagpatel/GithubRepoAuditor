@@ -100,6 +100,44 @@ class WheelTests(ToolTestCase):
                 else:
                     self.assertRaises(answers.Odd, world.read)
 
+    def test_a_source_that_contradicts_itself(self):
+        gpl, mit = "License-Expression: GPL-3.0-only", "Classifier: License :: OSI Approved :: MIT License"
+        for store, own, good in (
+            ({"license_expression": "GPL-3.0-only"}, gpl, True), ({"license_expression": "GPL-3.0-only", "classifiers": ["License :: OSI Approved :: MIT License"]}, gpl, False), ({"license_expression": "GPL-3.0-only"}, f"{gpl}\n{mit}", False),
+            ({"license": "GPL-3.0-only", "classifiers": ["License :: OSI Approved :: MIT License"]}, "License: GPL-3.0-only", False), ({"license": "MIT License", "classifiers": ["License :: OSI Approved :: MIT License"]}, f"License: MIT License\n{mit}", True),
+            ({"license": "see LICENSE", "classifiers": ["License :: OSI Approved :: MIT License"]}, f"License: see LICENSE\n{mit}", True),
+        ):
+            world = World("pypi")
+            world.pypi["info"].update({"license": None, **store})
+            world.hold(wheel(about=ABOUT.replace("Version: 1.0", f"Version: 1.0\n{own}")))
+            with self.subTest(store=store, own=own):
+                if good:
+                    self.assertEqual(world.read()["license"], store.get("license_expression") or store["license"])
+                else:
+                    self.assertRaises(answers.Odd, world.read)
+
+    def test_the_extras_of_the_wheels(self):
+        wants = "Requires-Dist: a; extra == 'b'"
+        for first, second, extras in (
+            ("b x", "b x", None), ("b x", "x b", None), ("b x", "b z", answers.Odd), ("b x", "", answers.Odd),
+        ):
+            world = World("pypi")
+            world.pypi["info"].update(provides_extra=None, requires_dist=["a; extra == 'b'"])
+            wheels = [wheel(about="Metadata-Version: 2.4\nName: demo\nVersion: 1.0\n" + "".join(f"Provides-Extra: {e}\n" for e in names.split())) for names in (first, second)]
+            world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in zip(wheels, ("any", "win32"))))
+            with self.subTest(first=first, second=second):
+                if extras is None:
+                    self.assertIsNone(world.read()["extras"])
+                else:
+                    self.assertRaisesRegex(answers.Odd, "the same extras", world.read)
+        for line, good in ((wants, True), (wants.replace("'b'", "'zzz'"), False), ("Requires-Dist: a; python_version > '3'", True)):
+            world = World("pypi")
+            world.hold(wheel(about=ABOUT.replace("Version: 1.0", f"Version: 1.0\n{line}")))
+            if good:
+                self.assertEqual(world.read()["extras"], ["b", "x"])
+            else:
+                self.assertRaisesRegex(answers.Odd, "an extra that it does not list", world.read)
+
     def test_what_a_classifier_can_mean(self):
         v3, later, v2 = "GNU General Public License v3 (GPLv3)", "GNU General Public License v3 or later (GPLv3+)", "GNU General Public License v2 (GPLv2)"
         for classifier, name, good in (
@@ -127,7 +165,7 @@ class WheelTests(ToolTestCase):
             world.hold(wheel(about=ABOUT.replace("Version: 1.0", f"Version: 1.0\n{own}")))
             with self.subTest(store=store, own=own):
                 if want is answers.Odd:
-                    with self.assertRaisesRegex(answers.Odd, "does not agree"):
+                    with self.assertRaisesRegex(answers.Odd, "does not agree|states the license"):
                         world.read()
                 else:
                     self.assertEqual(world.read()["license"], want)
@@ -284,7 +322,7 @@ class SmallPartTests(ToolTestCase):
     def test_licenses(self):
         long = "GPL-2.0-or-later WITH Classpath-exception-2.0"
         self.assertEqual(pypi.pypi_license({"license_expression": long, "license": ""}), long)
-        text = {"license": "MIT License\n\nPermission is hereby granted", "classifiers": ["Topic :: X", "License :: OSI Approved :: MIT License"]}
+        text = {"license": "A License\n\nPermission is hereby granted", "classifiers": ["Topic :: X", "License :: OSI Approved :: MIT License"]}
         self.assertEqual(pypi.pypi_license(text), "MIT (from the classifier; the license field has no short name)")
         self.assertEqual(pypi.pypi_license({"classifiers": ["License :: OSI Approved", "License :: Other/Proprietary License"]}), "Other/Proprietary (from the classifier; the license field has no short name)")
         text["classifiers"].append("License :: OSI Approved :: Apache Software License")
