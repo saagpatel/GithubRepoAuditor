@@ -1,0 +1,71 @@
+"""Words: where a command ends, and which words are filled in later."""
+from __future__ import annotations
+
+import time
+import unittest
+
+from support import ToolTestCase
+from words import is_placeholder, split_words, strip_trailing_punct, tokenize
+
+
+class WordTests(ToolTestCase):
+    def test_a_command_ends_at_an_operator_comment_or_sentence(self):
+        self.assertEqual(tokenize("uvx foo --bar && echo hi")[0], ["uvx", "foo", "--bar"])
+        self.assertEqual(tokenize("pip install foo  # why")[0], ["pip", "install", "foo"])
+        self.assertEqual(tokenize("run pip install foo, then rest")[0][-1], "foo")
+        self.assertEqual(tokenize('x "two words" y')[0], ["x", "two words", "y"])
+        self.assertEqual(tokenize('uvx foo KEY:"a b" --flag')[0], ["uvx", "foo", "KEY:a b", "--flag"])
+        line = 'say "run \\"uvx foo\\" now"'
+        self.assertEqual(tokenize(line, line.index("uvx"))[0], ["uvx", "foo"])
+        for quote in "\"'":
+            line = f"uvx foo \\{quote}a\\{quote} && echo ok"
+            words, end = tokenize(line)[:2]
+            self.assertEqual((words, line[end:].strip()[:2]), (["uvx", "foo", f"{quote}a{quote}"], "&&"))
+        self.assertEqual(tokenize("uvx foo \\\\ b")[0], ["uvx", "foo", "\\", "b"])
+
+    def test_placeholders(self):
+        for word in ("$CFG", "<PATH>", "${HOME}", "REPORT", "{{x}}", "..."):
+            self.assertTrue(is_placeholder(word), word)
+        for word in ("check", "./mcp.json", "mcp-audits", "<0.2.0"):
+            self.assertFalse(is_placeholder(word), word)
+
+    def test_quotes_and_marks(self):
+        for text, want in (
+            ("a '' b", ["a", "", "b"]), ('a "C:\\new" b', ["a", "C:\\new", "b"]), ('a "x \\"y\\"" b', ["a", 'x "y"', "b"]), ("foo==4.2.0. Then b", ["foo==4.2.0"]), ('a "x." b', ["a", "x.", "b"]),
+            ("a b\\<4 c\\&d e", ["a", "b<4", "c&d", "e"]), ("a C:\\x\\y b", ["a", "C:\\x\\y", "b"]), ('a b">=9.0" c', ["a", "b>=9.0", "c"]), ("a @x/y@'1.2' c", ["a", "@x/y@1.2", "c"]), ('a b" c "d"', ["a", "b"]), ('a b"+"c', ["a", "b"]), ('a b"]', ["a", "b"]), ("a 'it'\\''s b' c", ["a", "it's b", "c"]), ("a }", ["a"]), ("a */", ["a"]), ("a ..", ["a", ".."]), ("a 2>x", ["a"]), ("a <NAME> b", ["a", "<NAME>", "b"]), ("a (b)", ["a"]), ("a `", ["a"]),
+        ):
+            with self.subTest(text):
+                self.assertEqual(tokenize(text)[0], want)
+        for text, want in (
+            ('uvx foo --d "," --help', ["uvx", "foo", "--d", ",", "--help"]), ("uvx foo ' a' b", ["uvx", "foo", " a", "b"]), ('uvx foo --d=";" x', ["uvx", "foo", "--d=;", "x"]), ('uvx foo ")"', ["uvx", "foo", ")"]),
+            ("uvx foo --text \"it's fine\" --delim ',' --flag", ["uvx", "foo", "--text", "it's fine", "--delim", ",", "--flag"]), ('uvx a "b \\" c" "," d', ["uvx", "a", 'b " c', ",", "d"]), ("uvx a 'b\"' \",\" d", ["uvx", "a", 'b"', ",", "d"]),
+            ('uvx foo " , and "x" b', ["uvx", "foo"]), ("uvx foo ',", ["uvx", "foo"]),
+        ):
+            self.assertEqual(tokenize(text)[0], want, text)
+        for text in ('Run "uvx foo " , then "x" b', "say 'uvx foo ' , ' b", """a "it's uvx foo " , "b" """, '["uvx foo ", "x"]'):
+            self.assertEqual(tokenize(text, text.index("uvx"))[0], ["uvx", "foo"], text)
+        for word, want in (("foo.", "foo"), ("foo**", "foo"), ("foo*", "foo"), ("==1.*", "==1.*"), ("..", ".."), ("foo”", "foo")):
+            self.assertEqual(strip_trailing_punct(word), want)
+
+    def test_quotes_before_the_command(self):
+        for before in ("don't ", '"a" ', "'a\"b' ", '\\" ', "it's 'a' "):
+            self.assertEqual(tokenize(before + 'uvx "," b', len(before))[0], ["uvx", ",", "b"], before)
+        start = time.process_time()
+        self.assertEqual(len(tokenize("uvx " + '"," ' * 50_000)[0]), 50_001)
+        self.assertLess(time.process_time() - start, 8)
+
+    def test_split_words(self):
+        for text, want in (
+            ("@a/b@1.0 x", ["@a/b@1.0", "x"]), ('"a b" c.', ["a b", "c."]), ("a 'b c'd \\'e\\' ''", ["a", "b cd", "'e'", ""]), ('a="x \\"y\\"" [z] #1', ['a=x "y"', "[z]", "#1"]), ("", []), ("  ", []),
+        ):
+            self.assertEqual(split_words(text), want)
+
+    def test_the_time_grows_with_the_word(self):
+        for word in ("a" * 200_000 + "[" + "]" * 200_000, "a[" * 100_000, "\\]" * 100_000, "'[" * 100_000, "a<b>" * 100_000):
+            start = time.process_time()
+            tokenize("uvx " + word)
+            self.assertLess(time.process_time() - start, 5, word[:10])
+
+
+if __name__ == "__main__":
+    unittest.main()
