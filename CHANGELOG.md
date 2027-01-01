@@ -13,7 +13,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
-- Add an offline private input reader and compare audit identities against an independently supplied repository set. No application entry point selects it yet.
+- Add an offline private input reader and compare audit identities against an independently supplied repository set. The registry renderer can use it. Qualified lookups preserve ownership and ambiguous bare names no longer pick an arbitrary entry in a rebuilt registry index.
 
 - An incomplete Notion event sync skips dependent Notion operations. The audit retains local reports and exits unsuccessfully. Watch mode reports the failed cycle and continues.
 
