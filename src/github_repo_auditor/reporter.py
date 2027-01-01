@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import secrets
+import stat
 from datetime import datetime
 from pathlib import Path
 
@@ -101,16 +104,46 @@ def _has_preflight_issues(preflight_summary: dict) -> bool:
 # ── JSON Report ──────────────────────────────────────────────────────
 
 
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Replace ``path`` with ``text``, or leave it untouched and leave nothing behind.
+
+    The text is written to a sibling file and renamed over the destination, so a
+    failure at any point keeps the previous file. An existing file keeps its mode;
+    a new file gets the ordinary umask mode. A symlinked destination is written
+    through, as a plain ``open(path, "w")`` would.
+    """
+    target = Path(os.path.realpath(path))
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except FileNotFoundError:
+        mode = None
+    temporary = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(descriptor, "w") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(temporary, mode)
+        os.replace(temporary, target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def write_json_report(report: AuditReport, output_dir: Path) -> Path:
-    """Write the full audit report as JSON."""
+    """Write the full audit report as JSON.
+
+    The whole report is serialized first, and a non-finite number is rejected
+    before the destination is touched.
+    """
+    text = json.dumps(_sanitize_for_json(report.to_dict()), indent=2, allow_nan=False)
     output_dir.mkdir(parents=True, exist_ok=True)
     path = _file_path(
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
-
-    with open(path, "w") as f:
-        json.dump(_sanitize_for_json(report.to_dict()), f, indent=2)
-
+    _write_text_atomic(path, text)
     return path
 
 
