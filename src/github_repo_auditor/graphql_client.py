@@ -50,6 +50,10 @@ STRICT_REPOS_QUERY = (
     .replace(
         "        releases(last: 5) { totalCount nodes { tagName publishedAt } }", ""
     )
+    .replace(
+        "issues(states: OPEN) { totalCount }",
+        "issues(states: OPEN) { totalCount } pullRequests(states: OPEN) { totalCount }",
+    )
     .replace("      pageInfo", "      totalCount\n      pageInfo")
     .replace("languages(first: 10,", "languages(first: 100,")
     .replace(
@@ -233,6 +237,8 @@ def bulk_fetch_repos(
             row = _map_to_rest_format(node)
             if require_complete:
                 validate_audit_row(row)
+                # REST counts both issues and pull requests in this field.
+                row["open_issues_count"] += node["pullRequests"]["totalCount"]
             all_repos.append(row)
 
         if not page_info["hasNextPage"]:

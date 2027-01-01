@@ -19,6 +19,7 @@ def _page(name, more, cursor):
         },
         "isPrivate": True,
         "issues": {"totalCount": 0},
+        "pullRequests": {"totalCount": 0},
         "defaultBranchRef": {"name": "trunk"},
         "diskUsage": 0,
         "description": None,
@@ -151,7 +152,7 @@ def test_complete_graphql(monkeypatch, fault):
 @pytest.mark.parametrize("login", [None, "foreign", "sample"])
 def test_no_fallback(monkeypatch, login):
     client = GitHubClient()
-    monkeypatch.setattr(client, "get_authenticated_user", lambda: login)
+    monkeypatch.setattr(client, "_fresh_owner", lambda: login)
     monkeypatch.setattr(client, "list_repos", Mock(side_effect=AssertionError))
     fetch = Mock(return_value=[{**_owner_row(), "owner": {"login": "other"}}])
     monkeypatch.setattr(client, "_private_inventory", fetch)
@@ -237,7 +238,7 @@ def test_strict_flags(monkeypatch, flag, value):
     row = _owner_row()
     row[flag] = value
     client = GitHubClient()
-    monkeypatch.setattr(client, "get_authenticated_user", lambda: "sample")
+    monkeypatch.setattr(client, "_fresh_owner", lambda: "sample")
     monkeypatch.setattr(client, "_private_inventory", lambda: [row])
     monkeypatch.setattr(client, "_request", Mock(side_effect=AssertionError))
     with pytest.raises(ValueError, match="inventory row"):
@@ -263,7 +264,7 @@ def test_strict_languages(monkeypatch, kind):
     import requests
 
     client = GitHubClient()
-    monkeypatch.setattr(client, "get_authenticated_user", lambda: "sample")
+    monkeypatch.setattr(client, "_fresh_owner", lambda: "sample")
     monkeypatch.setattr(client, "_private_inventory", lambda: [_owner_row()])
     payload = {
         "empty": {},
@@ -377,7 +378,7 @@ def test_language_inventory(monkeypatch, fault):
 def test_rest_schema(monkeypatch, key, value):
     client = GitHubClient()
     row = {**_owner_row(), key: value}
-    monkeypatch.setattr(client, "get_authenticated_user", lambda: "sample")
+    monkeypatch.setattr(client, "_fresh_owner", lambda: "sample")
     monkeypatch.setattr(client, "_private_inventory", lambda: [row])
     request = Mock(side_effect=AssertionError)
     monkeypatch.setattr(client, "_request", request)
@@ -443,3 +444,90 @@ def test_missing_rest_fields():
     ):
         with pytest.raises(ValueError):
             validate_audit_row({k: v for k, v in row.items() if k != key})
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_token",
+        "partial",
+        "redirect",
+        "followed",
+        "list",
+        "missing",
+        "bad",
+        "foreign",
+        None,
+    ],
+)
+def test_fresh_auth(monkeypatch, fault):
+    from github_repo_auditor.github_client import API_BASE
+
+    client = GitHubClient(token=None if fault == "missing_token" else "fixture")
+    client._authenticated_user_loaded = True
+    client._authenticated_user = "foreign" if fault is None else "sample"
+    payload = {
+        "list": [],
+        "missing": {},
+        "bad": {"login": 1},
+        "foreign": {"login": "other"},
+    }.get(fault, {"login": "sample"})
+    response = Mock(
+        status_code={"partial": 206, "redirect": 302}.get(fault, 200),
+        history=[Mock()] if fault == "followed" else [],
+        json=lambda: payload,
+    )
+    request = Mock(
+        side_effect=[response, Mock(status_code=200, history=[], json=lambda: {})]
+    )
+    fetch = Mock(return_value=[_owner_row()])
+    monkeypatch.setattr(client, "_private_inventory", fetch)
+    monkeypatch.setattr(client, "_request", request)
+    if fault:
+        with pytest.raises(ValueError, match="owner inventory"):
+            client.get_repo_metadata("sample", fresh_owner_inventory=True)
+        fetch.assert_not_called()
+    else:
+        metadata, errors = client.get_repo_metadata(
+            "sample", fresh_owner_inventory=True
+        )
+        assert len(metadata) == 1 and not errors
+    if fault == "missing_token":
+        request.assert_not_called()
+    else:
+        first = request.call_args_list[0]
+        assert first.args == (f"{API_BASE}/user",)
+        assert first.kwargs == {"allow_redirects": False}
+
+
+@pytest.mark.parametrize(
+    "pulls", [None, {}, {"totalCount": False}, {"totalCount": -1}, {"totalCount": 3}]
+)
+def test_issue_count_parity(monkeypatch, pulls):
+    page = _page("widget", False, None)
+    repos = page["data"]["user"]["repositories"]
+    repos["totalCount"] = 1
+    node = repos["nodes"][0]
+    node["issues"] = {"totalCount": 2}
+    if pulls is None:
+        del node["pullRequests"]
+    else:
+        node["pullRequests"] = pulls
+    post = Mock(return_value=Mock(status_code=200, json=lambda: page))
+    monkeypatch.setattr(graphql_client.requests.Session, "post", post)
+    if pulls == {"totalCount": 3}:
+        assert (
+            graphql_client.bulk_fetch_repos("sample", "fixture", require_complete=True)[
+                0
+            ]["open_issues_count"]
+            == 5
+        )
+        assert "pullRequests(states: OPEN)" in post.call_args.kwargs["json"]["query"]
+        assert (
+            graphql_client.bulk_fetch_repos("sample", "fixture")[0]["open_issues_count"]
+            == 2
+        )
+        assert "pullRequests" not in post.call_args.kwargs["json"]["query"]
+    else:
+        with pytest.raises(ValueError):
+            graphql_client.bulk_fetch_repos("sample", "fixture", require_complete=True)

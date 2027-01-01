@@ -71,6 +71,9 @@ def validate_graphql_fields(node: dict) -> None:
         or not isinstance(node["url"], str)
         or not isinstance(node.get("issues"), dict)
         or "totalCount" not in node["issues"]
+        or not isinstance(node.get("pullRequests"), dict)
+        or type(node["pullRequests"].get("totalCount")) is not int
+        or node["pullRequests"]["totalCount"] < 0
         or not isinstance(node.get("defaultBranchRef"), dict)
         or not _text(node["defaultBranchRef"].get("name"))
     ):

@@ -122,6 +122,18 @@ class GitHubClient:
         response.raise_for_status()
         return response
 
+    def _fresh_owner(self) -> str:
+        """Bind this inventory to a fresh, unredirected authenticated response."""
+        from github_repo_auditor.private_identity import _owner
+
+        if self.token:
+            response = self._request(f"{API_BASE}/user", allow_redirects=False)
+            if response.status_code == 200 and not response.history:
+                payload = response.json()
+                if isinstance(payload, dict) and _owner(payload.get("login")):
+                    return payload["login"]
+        raise ValueError("Private owner inventory requires fresh authentication.")
+
     def _private_inventory(self) -> list[dict]:
         """Only accept complete, consecutive pages of the authenticated owner list."""
         import re
@@ -1502,7 +1514,7 @@ class GitHubClient:
         """
         if fresh_owner_inventory:
             # Do not reuse a visibility cache or fall back to the public list.
-            owner = self.get_authenticated_user()
+            owner = self._fresh_owner()
             if (
                 not owner
                 or not owner.isascii()
