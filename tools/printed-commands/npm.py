@@ -1,6 +1,7 @@
 """One package as the npm registry describes it."""
 from __future__ import annotations
 
+import posixpath
 import re
 
 from answers import Fetch, Odd, check_versions, command_names, date, need, read_json, text
@@ -23,6 +24,13 @@ def npm_license(version: dict) -> str | None:
     return stated[0] if stated else None
 
 
+def check_target(path) -> None:
+    """The file that a command starts, which is inside the package."""
+    place = posixpath.normpath(text(path, "a path in the npm `bin`").lstrip("/"))
+    if "\\" in path or place == ".." or place.startswith("../") or path.rsplit("/", 1)[-1] in ("", ".", ".."):
+        raise Odd(f"the npm `bin` names {path!r}, which is no file of the package")
+
+
 def npm_commands(version: dict, name: str) -> list[str]:
     """Commands of the published npm version, from the `bin` field the registry keeps for it."""
     bins = version.get("bin")
@@ -31,12 +39,12 @@ def npm_commands(version: dict, name: str) -> list[str]:
             raise Odd("the npm package names a folder of commands, which is not read")
         return []
     if isinstance(bins, str):
-        text(bins, "the npm `bin`")
+        check_target(bins)
         return command_names([name.split("/")[-1]], "the npm `bin`")
     if not isinstance(bins, dict):
         raise Odd("npm sent a `bin` that is neither a path nor a list of commands")
     for target in bins.values():
-        text(target, "a path in the npm `bin`")
+        check_target(target)
     return command_names(bins, "the npm `bin`")
 
 
