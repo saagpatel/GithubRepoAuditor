@@ -177,10 +177,17 @@ def _render_html(
         or {},
     }
     if diff_data:
-        # Aggregate counts describe the supplied report comparison. Filtering
-        # owner-specific rows must not turn recorded events into zero counts.
-        html_report["run_change_counts"] = build_run_change_counts(diff_data)
-        html_report["run_change_summary"] = build_run_change_summary(diff_data)
+        # Aggregates describe the supplied report, not the owner-filtered rows. A
+        # recorded count stays, and a comparison that omits a section never turns
+        # that category into zero.
+        counts = {
+            **build_run_change_counts(diff_data),
+            **(report_data.get("run_change_counts") or {}),
+        }
+        html_report["run_change_counts"] = counts
+        html_report["run_change_summary"] = report_data.get(
+            "run_change_summary"
+        ) or _run_change_summary(counts, diff_data)
 
     # Prepare minimal data payload for JS
     js_data = {
@@ -235,7 +242,7 @@ def _render_html(
         _risk_posture_section(_html_risk_posture(risk_posture or {}, unsafe_anchors)),
         _preflight_section(report_data),
         _operator_section(report_data),
-        _weekly_review_pack_section(html_report, html_diff, unsafe_anchors, diff_data),
+        _weekly_review_pack_section(html_report, html_diff, unsafe_anchors),
         _top_attention_section(report_data),
         _analyst_summary_section(analyst_context),
         _lens_summary_section(report_data),
@@ -406,8 +413,13 @@ def _html_diff(diff: dict | None, names: dict[str, str]) -> dict | None:
         for item in diff[section]:
             qualified = {
                 value.casefold()
-                for value in (item.get("full_name"), item.get("repo_full_name"))
-                if isinstance(value, str) and value
+                for value in (
+                    item.get("full_name"),
+                    item.get("repo_full_name"),
+                    item.get("name"),
+                    item.get("repo"),
+                )
+                if isinstance(value, str) and "/" in value
             }
             if len(qualified) > 1:
                 # Contradictory owner fields cannot attribute the change to any row.
@@ -452,6 +464,16 @@ def _html_diff(diff: dict | None, names: dict[str, str]) -> dict | None:
         if len(rows) != len(diff[section]):
             result["html_history_unavailable"] = True
     return result
+
+
+def _run_change_summary(counts: dict, diff: dict) -> str:
+    return (
+        f"Average score moved {diff.get('average_score_delta', 0.0):+.3f}; "
+        f"{counts['score_improvements']} meaningful improvements, "
+        f"{counts['score_regressions']} regressions, "
+        f"{counts['tier_promotions']} promotions, "
+        f"and {counts['tier_demotions']} demotions were recorded."
+    )
 
 
 def _verified_change_names(diff: dict | None) -> set[str]:
@@ -902,11 +924,11 @@ def _weekly_review_pack_section(
     report_data: dict,
     diff_data: dict | None,
     unsafe_anchors: set[str] | None = None,
-    aggregate_diff: dict | None = None,
 ) -> str:
     weekly_pack = build_weekly_review_pack(report_data, diff_data)
-    if aggregate_diff:
-        weekly_pack["run_change_summary"] = build_run_change_summary(aggregate_diff)
+    if diff_data and report_data.get("run_change_summary"):
+        # Use the same resolved summary as the Run Changes section.
+        weekly_pack["run_change_summary"] = report_data["run_change_summary"]
     story_blocks = _weekly_story_blocks(weekly_pack)
     operator_focus_blocks = _operator_focus_blocks(weekly_pack)
     attention_rows = []
@@ -943,7 +965,7 @@ def _weekly_review_pack_section(
     repo_cards = []
     verified_changes = _verified_change_names(diff_data)
     for briefing in weekly_pack.get("repo_briefings", [])[:3]:
-        if briefing.get("repo") not in verified_changes:
+        if diff_data and briefing.get("repo") not in verified_changes:
             briefing = {
                 **briefing,
                 "what_changed_line": "Owner-bound history unavailable.",
@@ -1157,8 +1179,8 @@ def _repo_table(
 
         unsafe = ambiguous_html_name(name, unsafe_anchors)
         spark = ""
-        if score_history and not unsafe:
-            scores = score_history.get(name, [])
+        if score_history:
+            scores = score_history.get(_html_display_name(entry, unsafe_anchors), [])
             spark = render_sparkline(scores)
 
         safe_name = escape(_html_display_name(entry, unsafe_anchors))
@@ -1309,7 +1331,7 @@ def _repo_drilldown_section(
         current_state = briefing.get("current_state", {})
         why = briefing.get("why_this_repo_looks_this_way", {})
         changed = briefing.get("what_changed", {})
-        if name not in _verified_change_names(diff_data):
+        if diff_data and name not in _verified_change_names(diff_data):
             changed = {
                 **changed,
                 "last_movement": "Owner-bound history unavailable.",

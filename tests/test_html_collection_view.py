@@ -423,3 +423,58 @@ def test_empty_comparison_preserves_recorded_aggregates():
         html = _render_html(report, diff_data=diff)
         run = html.split("<h2>Run Changes</h2>", 1)[1].split("<h2>", 1)[0]
         assert "<strong>Promotions:</strong> 3 | <strong>Demotions:</strong> 0" in run
+
+
+def test_partial_comparison_keeps_recorded_counts_in_both_sections():
+    report = fixture_report().to_dict()
+    report["audits"] = [report["audits"][0]]
+    report["run_change_counts"] = {"tier_promotions": 3, "tier_demotions": 0}
+    diff = {"repo_changes": [_change(name="service", full_name="alpha/service")]}
+    html = _render_html(report, diff_data=diff)
+    weekly = html.split("<h2>Weekly Review Pack</h2>", 1)[1].split("<h2>", 1)[0]
+    run = html.split("<h2>Run Changes</h2>", 1)[1].split("<h2>", 1)[0]
+    assert "3 promotions" in weekly
+    assert "<strong>Promotions:</strong> 3 | <strong>Demotions:</strong> 0" in run
+    with_empty_section = {**diff, "tier_changes": []}
+    assert "3 promotions" in _render_html(report, diff_data=with_empty_section)
+
+
+def test_shared_short_name_shows_only_the_matching_owners_sparkline():
+    report = _shared_service_report()
+    html = _render_html(report, score_history={"alpha/service": [0.3, 0.7]})
+    cells = {
+        name: cell
+        for name, cell in re.findall(
+            r'data-name="([^"]+)".*?<td class="sparkline">(.*?)</td>', html, re.S
+        )
+    }
+    assert cells["alpha/service"].strip()
+    assert not cells["beta/service"].strip()
+
+
+@pytest.mark.parametrize(
+    ("fields", "attributed"),
+    [
+        ({"name": "service", "repo": "alpha/service"}, True),
+        ({"name": "alpha/service", "repo": "service"}, True),
+        ({"name": "alpha/service", "repo": "beta/service"}, False),
+        (
+            {"name": "service", "repo": "alpha/service", "full_name": "beta/service"},
+            False,
+        ),
+    ],
+)
+def test_qualified_identity_does_not_depend_on_field_order(fields, attributed):
+    from github_repo_auditor.web_export import _html_diff, _html_history_names
+
+    names = _html_history_names(_shared_service_report(), set())
+    result = _html_diff({"repo_changes": [_change(**fields)]}, names)
+    assert bool(result["repo_changes"]) is attributed
+
+
+def test_qualified_history_without_a_comparison_is_not_called_unavailable():
+    report = fixture_report().to_dict()
+    report["audits"] = [report["audits"][0]]
+    report["score_history"] = {"alpha/service": [0.4, 0.7]}
+    html = _render_html(report, diff_data=None)
+    assert "Owner-bound history unavailable" not in html
