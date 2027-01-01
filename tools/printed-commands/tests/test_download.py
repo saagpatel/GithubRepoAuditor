@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import socket
 import threading
 import time
@@ -126,6 +127,25 @@ class DownloadTests(ToolTestCase):
                 start = time.monotonic()
                 self.assertRaises(Odd, download.download, server.url)
                 self.assertLess(time.monotonic() - start, 8)
+
+    def test_a_curl_that_does_not_mind_the_size(self):
+        """Before 8.4 it did not when the size was not announced, so the rest is not waited for."""
+        for size, good in ((20, True), (21, False)):
+            curl = unittest.mock.MagicMock()
+            curl.__enter__.return_value = curl
+            curl.stdout.read.side_effect = io.BytesIO(b"x" * size).read
+            curl.wait.return_value = 0
+
+            def start(command, stderr, **_):
+                stderr.write(f'\n200 1.1{{"content-length":["{size}"]}}\n'.encode())
+                return curl
+
+            with self.subTest(size), unittest.mock.patch.object(download.subprocess, "Popen", side_effect=start), unittest.mock.patch.object(download, "MAX_BYTES", 20), unittest.mock.patch.object(download, "HOSTS", ("a.test",)):
+                if good:
+                    self.assertEqual(download.download("http://a.test/a"), b"x" * size)
+                else:
+                    self.assertRaisesRegex(Odd, "larger than", download.download, "http://a.test/a")
+                self.assertEqual(curl.kill.called, not good)
 
     def test_addresses(self):
         with unittest.mock.patch.object(download.subprocess, "Popen", side_effect=AssertionError("starts curl")), unittest.mock.patch.object(download, "PROTOCOL", "https"), unittest.mock.patch.object(download, "HOSTS", ("a.test", "b.test")):
