@@ -147,10 +147,10 @@ class GoodAnswerTests(ToolTestCase):
         self.assertEqual((row["commands"], row["license"], row["owner"], row["release_tag"]), ([], None, None, None))
         self.assertEqual((row["owner_basis"], row["tag_status"]), ("unknown: npm lists no maintainers", "none: no git tag names the live version"))
         world, path = World("pypi"), table(PYPI)
-        world.pypi["info"].update(license=None, provides_extra=None, requires_dist=["a; extra == 'Old_x'", "b; " + " or ".join(f"platform_machine == 'm{i}'" for i in range(60))])
+        world.pypi["info"].update(license=None, provides_extra=None, requires_dist=["a; extra == 'x'", "b; " + " or ".join(f"platform_machine == 'm{i}'" for i in range(60))])
         world.pypi["urls"] = world.pypi["releases"]["1.0"] = [SDIST]
         self.assertEqual(world.run(path)[0], 0)
-        self.assertEqual([rows(path)[0][k] for k in ("commands", "extras", "license")], [None, ["Old_x"], None])
+        self.assertEqual([rows(path)[0][k] for k in ("commands", "extras", "license")], [None, None, None])
         world, path = World("pypi"), table({**PYPI, "repo": None, "manifest": None, "owner": "me"})
         self.assertEqual(world.run(path)[0], 0)
         self.assertEqual([rows(path)[0][k] for k in ("owner", "owner_basis")], ["me", "as the table has it: there is no source repo"])
@@ -317,7 +317,8 @@ class OddAnswerTests(ToolTestCase):
             "pypi", ("a newer one is listed", lambda w: w.pypi["releases"].update({"2.0": new})), ("the live one is yanked", lambda w: [f.update(yanked=True) for part in (w.pypi["urls"], w.pypi["releases"]["1.0"]) for f in part]),
             ("live is not listed", lambda w: w.pypi["releases"].update({"1.0": []})), ("another date in urls", lambda w: w.pypi["urls"][0].update(upload_time_iso_8601="2020-01-01T00:00:00Z")),
             ("yanked, as text", lambda w: w.pypi["releases"].update({"2.0": [{**new[0], "yanked": "false"}]})), ("yanked in info only", lambda w: w.pypi["info"].update(yanked=True)), ("yanked in one list", lambda w: w.pypi["urls"][0].update(yanked=True)), ("a wheel called an egg", lambda w: [part[0].update(packagetype="bdist_egg") for part in (w.pypi["urls"], w.pypi["releases"]["1.0"])]),
-            ("a requirement of no extra", lambda w: w.pypi["info"].update(requires_dist=["a; extra == 'zzz'"])),
+            *((f"requires {r}", lambda w, r=r: w.pypi["info"].update(requires_dist=r)) for r in (["a; extra == 'zzz'"], ["a; 'zzz' == extra"], "a", {"a": 1}, [5], False)),
+            ("extras not known any more", lambda w: w.pypi["info"].update(provides_extra=None, requires_dist=["a; extra == 'x'"])),
         )
         for spelling in ("v1.0.0", " 1.0.0", "1.0.0+x"):
             self.assert_kept("npm", (spelling, lambda w, v=spelling: (w.npm["versions"].update({v: {"name": "demo", "version": v}}), w.npm["dist-tags"].update(latest=v), w.npm["time"].update({v: "2026-01-01"}))))
@@ -584,6 +585,29 @@ class CommandLineTests(ToolTestCase):
         code, said = World("pypi").run(path, "--check", "--only", "demo", "--only", "typo")
         self.assertEqual((code, said), (2, "error: no such package in packages.json: typo\n"))
 
+    def test_extras_that_become_known(self):
+        world, path = World("pypi"), table(PYPI)
+        world.pypi["urls"] = world.pypi["releases"]["1.0"] = [SDIST]
+        for listed_extras, requires, want in ((None, ["a; 'docs' == extra"], None), (["docs"], ["a; 'docs' == extra"], ["docs"])):
+            world.pypi["info"].update(provides_extra=listed_extras, requires_dist=requires)
+            self.assertEqual((world.run(path)[0], rows(path)[0]["extras"]), (0, want))
+        world, path = World("pypi"), table(PYPI)
+        world.pypi["info"].update(provides_extra=None, requires_dist=["extra-tools"])
+        world.file = wheel(about=ABOUT.replace("Provides-Extra: b\nProvides-Extra: x\n\n", "\n"))
+        for part in (world.pypi["urls"], world.pypi["releases"]["1.0"]):
+            part[0]["digests"] = {"sha256": hashlib.sha256(world.file).hexdigest()}
+        self.assertEqual((world.run(path)[0], rows(path)[0]["extras"]), (0, []))
+
+    def test_check_sees_a_missing_field(self):
+        world, path = World("pypi"), table(PYPI)
+        world.tags = ""
+        self.assertEqual(world.run(path)[0], 0)
+        self.assertEqual(world.run(path, "--check")[0], 0)
+        doc = json.loads(path.read_text())
+        del doc["packages"][0]["release_tag"]
+        path.write_text(json.dumps(doc))
+        self.assertEqual(world.run(path, "--check"), (1, "changed demo: release_tag\n"))
+
     def test_check_writes_nothing(self):
         world, path = World("pypi"), table(PYPI)
         for prepare, want in ((lambda: None, 1), (lambda: world.run(path), 0), (lambda: world.pypi["info"].update(name="other"), 1)):
@@ -597,9 +621,12 @@ class CommandLineTests(ToolTestCase):
         edited = path.read_text().replace('"first"', '"edited"')
         plain = world.git
         world.git = lambda *args: (path.write_text(edited), plain(*args))[1]
-        code, said = world.run(path, "--only", "demo")
-        self.assertEqual((code, path.read_text()), (2, edited))
-        self.assertIn("nothing was written", said)
+        before = path.read_text()
+        for flag in ("--only=demo", "--check"):
+            path.write_text(before)
+            code, said = world.run(path, flag)
+            self.assertEqual((code, path.read_text()), (2, edited))
+            self.assertIn("nothing was written", said)
 
     def test_links_and_lost_files(self):
         world, path = World("pypi"), table(PYPI)

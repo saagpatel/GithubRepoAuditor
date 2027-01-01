@@ -254,7 +254,7 @@ def check_file(f: dict, name: str, version: str) -> None:
         raise Odd(f"PyPI lists {filename!r} under {name} {version}")
 
 
-def release_commands(files: list[dict], name: str, version: str, extras: list[str], license_name: str | None) -> list[str] | None:
+def release_commands(files: list[dict], name: str, version: str, extras: list[str] | None, license_name: str | None) -> list[str] | None:
     """Console commands of a release, or None when it has no wheel to read. The table has one list for every system."""
     found = [wheel_commands(f, name, version, extras, license_name) for f in files if f["packagetype"] == "bdist_wheel"]
     if any(commands != found[0] for commands in found):
@@ -266,7 +266,7 @@ def release_commands(files: list[dict], name: str, version: str, extras: list[st
 _ENTRY_POINT = re.compile(r"[^\W\d]\w*(?:\.\w+)*[ \t]*:[ \t]*[^\W\d]\w*(?:\.\w+)*[ \t]*(?:\[[\w., \t-]*\])?")
 
 
-def wheel_commands(wheel: dict, name: str, version: str, extras: list[str], license_name: str | None) -> list[str]:
+def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | None, license_name: str | None) -> list[str]:
     if not need(wheel, "url", str, "PyPI").startswith(FILES):
         raise Odd(f"{wheel['filename']} is not kept where PyPI keeps its files")
     data = http_bytes(wheel["url"])
@@ -283,9 +283,10 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str], lice
         if len(infos) != 1:
             raise Odd(f"{wheel['filename']} does not say which package it holds")
         about = email.parser.Parser().parsestr(archive.read(f"{infos[0]}/METADATA").decode("utf-8"))
-        own = (normalize_name("pypi", about.get("Name", "")), {normalize_name("pypi", e) for e in about.get_all("Provides-Extra", [])})
+        own_extras = {normalize_name("pypi", e) for e in about.get_all("Provides-Extra", [])}
         own_license = pypi_license({"license_expression": about.get("License-Expression"), "license": about.get("License"), "classifiers": about.get_all("Classifier")})
-        agrees = own == (normalize_name("pypi", name), {normalize_name("pypi", e) for e in extras}) and same("pypi", about.get("Version", ""), version)
+        agrees = normalize_name("pypi", about.get("Name", "")) == normalize_name("pypi", name) and same("pypi", about.get("Version", ""), version)
+        agrees = agrees and (extras is None or own_extras == {normalize_name("pypi", e) for e in extras})
         if not agrees or (own_license and license_name and own_license != license_name):
             raise Odd(f"the METADATA in {wheel['filename']} does not agree with what PyPI says")
         # a compiled command has .exe at its end in a wheel for Windows, and is called without it
@@ -300,6 +301,22 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str], lice
                         raise Odd(f"{wheel['filename']} names no function for the command {command!r}")
                     scripts.add(command)
     return command_names(scripts, "the wheel")
+
+
+def pypi_extras(info: dict) -> list[str] | None:
+    """The extras PyPI lists. It sends null when there are none, and also for a release older than that field: when a
+    requirement speaks of an extra all the same, the extras are not known."""
+    requirements = [] if info.get("requires_dist") is None else info["requires_dist"]
+    if not isinstance(requirements, list) or not all(isinstance(r, str) for r in requirements):
+        raise Odd("PyPI sent requirements that are not a list of texts")
+    markers = [r.partition(";")[2] for r in requirements]
+    if info["provides_extra"] is None:
+        return None if any(re.search(r"\bextra\b", m) for m in markers) else []
+    extras = extra_names(info["provides_extra"])
+    named = {a or b for m in markers for a, b in re.findall(r"""\bextra\s*==\s*["']([^"']+)["']|["']([^"']+)["']\s*==\s*extra\b""", m)}
+    if {normalize_name("pypi", e) for e in named} - {normalize_name("pypi", e) for e in extras}:
+        raise Odd("PyPI lists requirements of an extra that it does not list")
+    return extras
 
 
 def refresh_pypi(row: dict) -> dict:
@@ -336,10 +353,7 @@ def refresh_pypi(row: dict) -> dict:
         raise Odd(f"PyPI calls {live} live but also lists {best}")
     if all(f["yanked"] for f in files) != need(info, "yanked", bool, "PyPI"):
         raise Odd(f"PyPI does not agree with itself on whether {live} is yanked")
-    wanted = {e for r in info.get("requires_dist") or [] for e in re.findall(r"""extra\s*==\s*["']([^"']+)["']""", r)}
-    extras = extra_names(sorted(wanted) if info["provides_extra"] is None else info["provides_extra"])  # null for a release older than the field
-    if {normalize_name("pypi", e) for e in wanted} - {normalize_name("pypi", e) for e in extras}:
-        raise Odd("PyPI lists requirements of an extra that it does not list")
+    extras = pypi_extras(info)
     license_name = pypi_license(info)
     return {
         "live_version": live,
@@ -483,8 +497,8 @@ def check_change(old: dict, new: dict) -> None:
     if before is not None and not unchanged and readable(store, before) and order(now) < order(before):
         raise Odd(f"the live version went back from {before} to {now}; {again}")
     for key in FIXED if unchanged else ():
-        # `commands` is null while a release has no wheel to read; one can be added later
-        if key in old and new.get(key) != old[key] and not (key == "commands" and old[key] is None):
+        # null in these two means not known: a release without a wheel to read, or older than the field
+        if key in old and new.get(key) != old[key] and not (key in ("commands", "extras") and old[key] is None):
             raise Odd(f"{key} of {before} changed from {old[key]!r} to {new.get(key)!r}, and a release cannot change; {again}")
 
 
@@ -550,17 +564,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL {row['name']}: {exc or type(exc).__name__}; the row was left as it was", file=sys.stderr)
             failures += 1
             continue
-        differs = {k for k in {*fresh, *row} if fresh.get(k) != row.get(k)} - {"last_checked"}
+        differs = {k for k in {*fresh, *row} if fresh.get(k, ...) != row.get(k, ...)} - {"last_checked"}
         changed += bool(differs)
         print(f"changed {row['name']}: {', '.join(sorted(differs))}" if differs else f"ok      {row['name']} {fresh['live_version']}")
         doc["packages"][i] = fresh
+    if not path.is_file() or path.read_bytes() != before:
+        print(f"error: {args.file} was changed while this ran, so this result is not for what it holds now and nothing was written; run it again", file=sys.stderr)
+        return 2
     if args.check:
         return 1 if changed or failures else 0
     if not failures and not args.only:
         doc["checked_at"] = now_pacific()  # the last time every package was checked
-    if not path.is_file() or path.read_bytes() != before:
-        print(f"error: {args.file} was changed while this ran, so nothing was written; run it again", file=sys.stderr)
-        return 2
     try:
         dump_file(path, doc)
     except OSError as exc:
