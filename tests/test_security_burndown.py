@@ -521,9 +521,28 @@ class TestBurndownGrouping:
         ]
         assert report.distinct_advisories == 1
         assert report.repos_touched == 1
+        assert report.total_repo_instances == 3
         markdown = render_burndown_markdown(report)
         assert "| GHSA-shared (npm/lodash-es) | HIGH | 4.17.22 |" in markdown
         assert "| GHSA-shared (npm/lodash) | HIGH | 3.10.2 |" in markdown
+
+    def test_padded_fixed_version_is_reported_the_same_in_any_order(self) -> None:
+        base = {
+            "package": "lodash",
+            "ecosystem": "npm",
+            "scope": "runtime",
+            "severity": "high",
+            "ghsa_id": "GHSA-padded",
+        }
+        rows = [
+            {**base, "first_patched_version": "2.0"},
+            {**base, "first_patched_version": " 2.0 "},
+        ]
+
+        for ordered in (rows, rows[::-1]):
+            data = {"repo": {"dependabot": {}, "dependabot_details": ordered}}
+            (entry,) = build_security_burndown(data).entries
+            assert entry.first_patched_version == "2.0"
 
     def test_critical_and_high_same_advisory_reports_critical(self) -> None:
         """If the same advisory appears as both critical and high, report critical."""

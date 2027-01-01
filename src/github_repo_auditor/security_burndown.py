@@ -194,7 +194,7 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
 
     # Build BurndownEntry list
     entries: list[BurndownEntry] = []
-    for group in groups.values():
+    for key, group in groups.items():
         det = group["detail"]
         # Highest severity in the group (critical > high)
         best_severity = min(group["severities"], key=lambda s: _SEVERITY_RANK[s])
@@ -205,7 +205,7 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
                 ecosystem=det.get("ecosystem") or "",
                 severity=best_severity,
                 ghsa_id=det.get("ghsa_id"),
-                first_patched_version=det.get("first_patched_version") or "",
+                first_patched_version=key[3],
                 affected_repos=sorted_repos,
                 affected_repo_count=len(sorted_repos),
             )
