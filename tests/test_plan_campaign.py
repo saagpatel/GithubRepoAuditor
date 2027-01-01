@@ -1184,20 +1184,6 @@ class TestPromptDoesNotInventFacts:
         assert "Portfolio purpose: Internal" in prompt
         assert "Description: (unknown)" in prompt
 
-
-def test_flat_rows_that_name_another_owner_are_dropped():
-    from github_repo_auditor.plan_campaign import candidates_from_truth
-
-    rows = [
-        {"repo_name": "shared", "full_name": "beta/shared"},
-        {"repo_name": "shared", "full_name": "alpha/shared"},
-        {"repo_name": "plain"},
-    ]
-    for key in ("repos", "results"):
-        kept = candidates_from_truth({key: rows}, owner="alpha")
-        assert [r["full_name"] for r in kept if "full_name" in r] == ["alpha/shared"]
-        assert {r["repo_name"] for r in kept} == {"shared", "plain"}
-
     def test_an_absent_description_is_unknown_and_an_observed_empty_one_is_none(
         self,
     ) -> None:
@@ -1221,6 +1207,20 @@ def test_flat_rows_that_name_another_owner_are_dropped():
         )
         assert "Stars: 3" in prompt
         assert "Archived: False" in prompt
+
+
+def test_flat_rows_that_name_another_owner_are_dropped():
+    from github_repo_auditor.plan_campaign import candidates_from_truth
+
+    rows = [
+        {"repo_name": "shared", "full_name": "beta/shared"},
+        {"repo_name": "shared", "full_name": "alpha/shared"},
+        {"repo_name": "plain"},
+    ]
+    for key in ("repos", "results"):
+        kept = candidates_from_truth({key: rows}, owner="alpha")
+        assert [r["full_name"] for r in kept if "full_name" in r] == ["alpha/shared"]
+        assert {r["repo_name"] for r in kept} == {"shared", "plain"}
 
 
 def test_an_empty_username_stops_planning_before_any_provider_or_ledger_use(
