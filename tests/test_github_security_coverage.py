@@ -257,6 +257,28 @@ def test_normalized_provider_state_fixture_matches_production_constructor(
             "malformed",
             {
                 "observed_at": NOW.isoformat(),
+                "http_status": 304,
+                "reason": "unexpected_not_modified",
+                "conditional_request": False,
+                "conditional_result": "malformed",
+            },
+        ),
+        (
+            "dependabot",
+            "malformed",
+            {
+                "observed_at": NOW.isoformat(),
+                "http_status": 304,
+                "reason": "unexpected_not_modified",
+                "conditional_request": True,
+                "conditional_result": "malformed",
+            },
+        ),
+        (
+            "dependabot",
+            "malformed",
+            {
+                "observed_at": NOW.isoformat(),
                 "http_status": 418,
                 "reason": "unexpected_http_418",
                 "conditional_result": "failed",
@@ -410,6 +432,28 @@ def test_provider_rejects_coherently_fabricated_failure_reason() -> None:
                 "reason": "conditional_response_without_observed_prior",
                 "conditional_request": True,
                 "conditional_result": "invalid_prior",
+            },
+        ),
+        (
+            "dependabot",
+            "malformed",
+            {
+                "observed_at": NOW.isoformat(),
+                "http_status": 304,
+                "reason": "unexpected_not_modified",
+                "conditional_request": False,
+                "conditional_result": "malformed",
+            },
+        ),
+        (
+            "dependabot",
+            "malformed",
+            {
+                "observed_at": NOW.isoformat(),
+                "http_status": 304,
+                "reason": "unexpected_not_modified",
+                "conditional_request": True,
+                "conditional_result": "malformed",
             },
         ),
         (
@@ -1658,6 +1702,33 @@ def test_not_modified_on_a_later_page_does_not_repeat_the_prior_counts(
     assert checked["zero_findings"] is None
     assert checked["etag"] is None
     assert "open_alerts" not in checked
+
+
+def test_an_unexpected_not_modified_has_its_own_reason_and_records_what_was_sent() -> (
+    None
+):
+    # A first request with no prior tag asked for no conditional answer.
+    untagged = _providers(_one_repository(_Response(304), _Response(), _Response()))[
+        "dependabot"
+    ]
+    assert untagged["state"] == "malformed"
+    assert untagged["reason"] == "unexpected_not_modified"
+    assert untagged["conditional"] == {"requested": False, "result": "malformed"}
+
+    # A later page never carries the tag, but the first request did.
+    tagged = {"ETag": '"stable"'}
+    prior = _one_repository(_Response(headers=tagged), _Response(), _Response())
+    full = _Response(
+        200,
+        _numbered_alerts("dependabot", range(1, 101)),
+        headers=tagged,
+        next_url="https://x.test/2",
+    )
+    later = _providers(
+        _one_repository(full, _Response(304), _Response(), _Response(), prior=prior)
+    )["dependabot"]
+    assert later["reason"] == "unexpected_not_modified"
+    assert later["conditional"] == {"requested": True, "result": "malformed"}
 
 
 @pytest.mark.parametrize(
