@@ -1,0 +1,635 @@
+"""Read a file by its shape (Markdown, HTML, JSON, YAML, shell, source) into lines that may hold a command."""
+from __future__ import annotations
+
+import bisect
+import html
+import json
+import re
+from dataclasses import dataclass
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Iterator, List, NamedTuple, Optional, Sequence, Tuple
+
+JSON_SUFFIXES = {".json", ".jsonl", ".ndjson", ".webmanifest"}
+HTML_SUFFIXES = {".html", ".htm", ".xhtml", ".vue", ".svelte", ".astro"}
+MARKDOWN_SUFFIXES = {".md", ".markdown", ".mdx"}
+YAML_SUFFIXES = {".yml", ".yaml"}
+SOURCE_SUFFIXES = {
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".java", ".kt", ".swift",
+    ".go", ".rs", ".rb", ".php", ".c", ".cc", ".cpp", ".cs", ".mts", ".cts",
+}
+SHELL_SUFFIXES = YAML_SUFFIXES | {".sh", ".bash", ".zsh", ".tape", ".toml", ".mk", ".ps1", ".bat", ".cmd", ".cfg", ".ini", ".env"}
+SHELL_NAMES = {"makefile", "dockerfile", "justfile", "procfile", "taskfile"}
+
+# A cheap first sieve. Flags may stand between a tool and its verb, so the tool name alone is enough here.
+TRIGGER_RE = re.compile(r"(?:\b|\\[nrt])uvx?\b|pip|npx|npm\s|pnpm|pnpx|yarn|bunx|\bbun\s|mcp-audit", re.I)
+LONG_LINE = 4000  # generated or minified: read as it is, never joined with its neighbours
+
+
+@dataclass
+class Unit:
+    line: int
+    text: str
+    floor: int = 1  # level of a command that starts the line: 2 inside code blocks and shell files
+
+
+class Line(NamedTuple):
+    no: int
+    text: str
+    floor: int = 1
+
+
+def line_starts(text: str) -> List[int]:
+    return [0, *(m.end() for m in re.finditer("\n", text))]
+
+
+def line_of(starts: List[int], pos: int) -> int:
+    return bisect.bisect_right(starts, pos)
+
+
+# ---------------------------------------------------------------- command + args pairs
+
+_STRING_RE = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+_STR = r"""(?:"(?:[^"\\\n]|\\.)*+"|'(?:[^'\\\n]|\\.)*+')"""  # a string on one line
+_COMMENT = r"(?<=[\s,\[])(?:\#|//)[^\n]*+"
+# The inside of [ ... ]: a bracket in a string or comment does not count. No nesting, and never endless.
+_LIST_BODY = rf"(?:{_STR}|{_COMMENT}|[^\[\]\"']){{0,4000}}+"
+_KEY = re.compile(
+    rf"""(?<![\w.-])["']?(?:command["']?\s*[:=]\s*(?:\[(?P<cmds>{_LIST_BODY})\]|(?P<cmd>{_STR}|[\w./@-]+))|args["']?\s*[:=]\s*\[(?P<args>{_LIST_BODY})\])"""
+)
+# What the walk from one key to its partner steps over: strings, comments, brackets, and where an entry ends.
+_STEP = re.compile(
+    rf"""^[ \t]*\[\[?[\w."' -]+\]\]?[ \t]*(?:\#.*)?$|^[ \t]*(?:```|~~~)|^(?:---|\.\.\.)[ \t]*$|{_STR}|{_COMMENT}|[\[{{(]|[\]}})]""", re.MULTILINE
+)
+_ARGS_BARE = re.compile(
+    rf"""\[\s*["'](?P<cmd>uvx|npx|bunx|pipx|uv|pip3?|npm|pnpm|yarn|mcp-audits?)["']\s*,(?P<args>{_LIST_BODY})\]""",
+)
+_ITEM = re.compile(rf"""\s*(?:(?P<quoted>{_STR})|(?P<plain>[^\s"',\[\]{{}}][^,\[\]{{}}\n]*+))\s*(?:,|$)""")
+
+
+def _unquote(raw: str) -> str:
+    if raw[0] == '"':
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw[1:-1]  # an escape JSON does not know: keep the text as written
+    return raw[1:-1].replace("''", "'")
+
+
+def read_list(body: str, plain: bool) -> Optional[List[str]]:
+    """The items between [ and ], or None when one is not a string (bare words count only where `plain`)."""
+    body = re.sub(rf"({_STR})|{_COMMENT}", lambda m: m.group(1) or "", body)
+    out: List[str] = []
+    pos = 0
+    while body[pos:].strip():
+        m = _ITEM.match(body, pos)
+        if m is None or (m.group("plain") and not plain):
+            return None
+        out.append(_unquote(m.group("quoted")) if m.group("quoted") else m.group("plain").strip())
+        pos = m.end()
+    return out
+
+
+def shellish(parts: Sequence[str]) -> str:
+    """One command line; a word with a space or a shell character is quoted, so it stays one word."""
+    return " ".join('"' + re.sub(r'(["\\])', r"\\\1", p) + '"' if re.search(r"""[\s<>|&;()"'`]""", p) else p for p in parts)
+
+
+def _partner(text: str, pos: int, want_args: bool) -> Optional[re.Match]:
+    """The sibling `args` (or `command`) after pos in the same object, with any other keys in between."""
+    depth = 0
+    end = min(len(text), pos + 4000)
+    while pos < end:
+        key = _KEY.search(text, pos, end)
+        step = _STEP.search(text, pos, end)
+        if key and (step is None or key.start() <= step.start()):
+            if depth == 0:
+                return key if (key.group("args") is not None) == want_args else None
+            pos = key.end()
+            continue
+        if step is None:
+            return None
+        mark = step.group(0).strip()
+        if mark in ("[", "{", "("):
+            depth += 1
+        elif mark in ("]", "}", ")"):
+            depth -= 1
+            if depth < 0:
+                return None
+        elif not depth and mark[0] not in "\"'#/":
+            return None  # a TOML table header or the end of a fenced block or YAML document
+        pos = step.end()
+    return None
+
+
+def _leaves_mapping(text: str, first: re.Match, second: re.Match) -> bool:
+    """Bare keys at the start of a line may be YAML: a line indented less in between ends the mapping, and a
+    key in another column belongs to another one."""
+    if text[first.start()] in "\"'" or text.find("\n", first.end(), second.start()) < 0:
+        return False
+    lead = text[text.rfind("\n", 0, first.start()) + 1 : first.start()]
+    if lead.strip(" \t-"):
+        return False
+    other = text[text.rfind("\n", 0, second.start()) + 1 : second.start()]
+    if not other.strip(" \t-") and len(other) != len(lead):
+        return True
+    between = text[first.end() : second.start()] + "x"
+    return any(len(ln) - len(ln.lstrip()) < len(lead) for ln in between.split("\n")[1:] if ln.strip())
+
+
+def _object_pairs(text: str, plain: bool) -> Iterator[Tuple[int, List[str], int]]:
+    """(position, words, floor) of each object that holds `command` and `args`, and of bare launcher arrays."""
+    for first in _KEY.finditer(text):
+        is_args = first.group("args") is not None
+        second = _partner(text, first.end(), not is_args)
+        if second is None or _leaves_mapping(text, first, second):
+            continue
+        cmd, args = (second, first) if is_args else (first, second)
+        if cmd.group("cmds") is not None:
+            words = read_list(cmd.group("cmds"), plain)
+        else:
+            raw = cmd.group("cmd")
+            words = [_unquote(raw) if raw[0] in "\"'" else raw]
+        rest = read_list(args.group("args"), plain)
+        if words and rest is not None:
+            yield first.start(), words + rest, 2
+    for m in _ARGS_BARE.finditer(text):
+        rest = read_list(m.group("args"), False)
+        if rest is not None:
+            yield m.start(), [m.group("cmd"), *rest], 1  # may be a plain list of names
+
+
+_YAML_ARGS = {"command": "args", "entrypoint": "command"}  # Kubernetes and MCP settings, and docker-compose
+_YAML_KEY = re.compile(r"""^(?P<lead>[ \t]*(?:-[ \t]+)*)(?P<q>["']?)(?P<key>[\w.-]+)(?P=q):(?:[ \t]+(?P<value>.*))?$""")
+_YAML_MARK = re.compile(r"^(?:[&!][^\s\[\]{}]*(?:\s+|$))+")  # an anchor or a tag before the value
+_YAML_END = re.compile(r"^(?:---|\.\.\.)(?:\s|$)|^\s*(?:```|~~~)")
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
+def _scalar(value: str) -> Optional[str]:
+    """One YAML value on one line, without quotes or a comment; None when it is anything else."""
+    value = value.strip()
+    if value[:1] in ("\"", "'"):
+        m = re.match(_STR, value)
+        return _unquote(m.group(0)) if m and re.fullmatch(r"\s*|\s+#.*", value[m.end() :]) else None
+    comment = re.search(r"\s#", value)
+    value = value[: comment.start()].rstrip() if comment else value
+    return value if value and value[0] not in "#[]{},&*|>!%@`" and value[-1] != "," else None
+
+
+def _yaml_value(lines: List[str], at: int, col: int) -> Optional[List[str]]:
+    """The words of the key on line `at`: a scalar, [a, b] (also over several lines), or one item per line."""
+    value = _YAML_MARK.sub("", (_YAML_KEY.match(lines[at]).group("value") or "").strip())
+    if value.startswith("["):
+        m = re.match(rf"\[({_LIST_BODY})\]", "\n".join([value, *lines[at + 1 : at + 60]]))
+        return read_list(m.group(1), True) if m else None
+    if value and not value.startswith("#"):
+        one = _scalar(value)
+        return None if one is None else [one]
+    out: List[str] = []
+    for k in range(at + 1, len(lines)):
+        line = lines[k]
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        if not re.match(r"-(?:\s|$)", text) or _indent(line) < col:
+            break
+        item = _scalar(text[1:])
+        if item is None:
+            return None
+        out.append(item)
+    return out or None
+
+
+def _yaml_sibling(lines: List[str], at: int, lead: str, step: int, name: str) -> Optional[int]:
+    """The line of the arguments key in the mapping that holds the command key on line `at`."""
+    if step < 0 and "-" in lead:
+        return None  # a list item starts its own mapping
+    col = len(lead)
+    for k in range(at + step, max(-1, at - 400) if step < 0 else min(len(lines), at + 400), step):
+        line = lines[k]
+        if _YAML_END.match(line):
+            return None
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key = _YAML_KEY.match(line)
+        if key and len(key.group("lead")) == col and (step < 0 or _indent(line) == col):
+            if key.group("key") == _YAML_ARGS[name]:
+                return k
+            if key.group("key") == name:
+                return None
+        if _indent(line) < col:
+            return None  # the mapping ends, or a new list item starts
+    return None
+
+
+def _yaml_pairs(text: str) -> Iterator[Tuple[int, List[str]]]:
+    """(position, words) of each YAML mapping that holds `command` and `args`, found by indentation."""
+    lines = text.split("\n")
+    starts = line_starts(text)
+    for at, line in enumerate(lines):
+        if ("command" not in line and "entrypoint" not in line) or len(line) > LONG_LINE:
+            continue
+        m = _YAML_KEY.match(line)
+        if m is None or m.group("key") not in _YAML_ARGS:
+            continue
+        col = len(m.group("lead"))
+        words = _yaml_value(lines, at, col)
+        if words is None:
+            continue
+        found = _yaml_sibling(lines, at, m.group("lead"), 1, m.group("key"))
+        if found is None:
+            found = _yaml_sibling(lines, at, m.group("lead"), -1, m.group("key"))
+        args = _yaml_value(lines, found, col) if found is not None else None
+        if args is None and (len(words) < 2 or found is not None):
+            continue  # one word without arguments, or arguments that cannot be read
+        if args and len(words) == 1 and re.search(r"\s", words[0]):
+            continue  # the whole line is a command and is read as such
+        first = at if found is None else min(at, found)
+        yield starts[first] + len(_YAML_KEY.match(lines[first]).group("lead")), words + (args or [])
+
+
+def args_array_units(text: str, starts: List[int], plain: bool = False) -> Iterator[Unit]:
+    """`command` + `args` pairs and bare launcher arrays, as one command line each."""
+    seen = set()
+    yaml = ((pos, words, 2) for pos, words in _yaml_pairs(text))
+    for pairs in (_object_pairs(text, plain), yaml):
+        for start, words, floor in pairs:
+            key = (line_of(starts, start), tuple(words))
+            if key not in seen:
+                seen.add(key)
+                yield Unit(key[0], shellish(words), floor)
+
+
+# ---------------------------------------------------------------- joining lines
+
+def join_continuations(lines: Sequence[Line], source: bool = False, docker: bool = False) -> List[Line]:
+    """Join lines that end in a backslash. In source code an escaped one (two backslashes) prints as one. Docker
+    leaves out comment lines inside a continued one."""
+    end = re.compile(r"\\{1,2}[ \t]*$" if source else r"(?<!\\)\\[ \t]*$")
+    out: List[Line] = []
+    i = 0
+    while i < len(lines):
+        first = lines[i]
+        parts = [first.text]
+        while len(parts[-1]) <= LONG_LINE and end.search(parts[-1]) and i + 1 < len(lines):
+            i += 1
+            if docker and lines[i].text.lstrip().startswith("#"):
+                continue
+            parts[-1] = end.sub("", parts[-1])
+            parts.append(lines[i].text.lstrip())
+        out.append(first._replace(text=" ".join(parts)))
+        i += 1
+    return out
+
+
+_LIT_LINE = re.compile(
+    r"""^(?P<pre>[^"'`]*?)(?:[rRbBfFuU]{0,2})(?P<q>["'`])(?P<body>(?:\\.|(?!(?P=q))[^\\])*+)(?P=q)\s*(?P<term>\+|\\|[,)\];]*)\s*$"""
+)
+
+
+def join_literals(lines: Sequence[Line]) -> List[Line]:
+    """Join runs of adjacent string-literal lines ("a " / "b", or with a + on either side) in source code."""
+    out: List[Line] = []
+    i = 0
+    while i < len(lines):
+        m = _LIT_LINE.match(lines[i].text) if len(lines[i].text) <= LONG_LINE else None
+        bodies = [m.group("body")] if m else []
+        j = i + 1
+        while m and m.group("term") in ("", "+", "\\") and j < len(lines) and len(lines[j].text) <= LONG_LINE:
+            m = _LIT_LINE.match(lines[j].text)
+            if m is None or m.group("pre").strip() not in ("", "+"):
+                break
+            bodies.append(m.group("body"))
+            j += 1
+        if len(bodies) > 1:
+            out.append(lines[i]._replace(text="".join(bodies)))
+            i = j
+        else:
+            out.append(lines[i])
+            i += 1
+    return out
+
+
+_ESCAPED_BREAK = re.compile(r"(?<!\\)\\n|\\\\\\n")  # \n in a string, also after an escaped backslash
+_ESCAPED = re.compile(r"\\([t\"'`])")
+
+
+def source_lines(lines: Sequence[Line]) -> List[Line]:
+    """What string literals print: joined, with \\n as a new line and \\t, \\" and \\' as the plain character."""
+    out = []
+    for ln in join_literals(join_continuations(lines, source=True)):
+        text = ln.text.replace("\\\\\\n", " ")  # a printed shell continuation inside one string
+        for part in _ESCAPED_BREAK.split(text):
+            out.append(ln._replace(text=_ESCAPED.sub(lambda m: " " if m.group(1) == "t" else m.group(1), part)))
+    return out
+
+
+_FOLDED = re.compile(r"^(?P<lead>[ \t]*(?:-[ \t]+)*)[\w.\"'-]+:[ \t]+(?:[&!]\S+[ \t]+)*>[-+\d]*[ \t]*(?:#.*)?$")
+
+
+def fold_yaml(lines: Sequence[Line]) -> List[Line]:
+    """Join the lines of a `key: >` block; an empty line ends one printed line."""
+    out: List[Line] = []
+    i = 0
+    while i < len(lines):
+        m = _FOLDED.match(lines[i].text)
+        out.append(lines[i])
+        i += 1
+        if m is None:
+            continue
+        col, part = len(m.group("lead")), []
+        while i < len(lines) and (not lines[i].text.strip() or _indent(lines[i].text) > col):
+            if lines[i].text.strip():
+                part.append(lines[i])
+            elif part:
+                out.append(part[0]._replace(text=" ".join(p.text.strip() for p in part)))
+                part = []
+            i += 1
+        if part:
+            out.append(part[0]._replace(text=" ".join(p.text.strip() for p in part)))
+    return out
+
+
+# ---------------------------------------------------------------- Markdown and HTML
+
+_LIST_MARKS = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)*")
+_FENCE = re.compile(r"(?P<mark>`{3,}|~{3,})(?P<info>.*)$")
+_QUOTE = re.compile(r"^ {0,3}(?:>[ \t]?)+")
+
+
+def fenced(lines: Sequence[str], floor: int = 1, markdown: bool = False) -> Iterator[Tuple[str, int]]:
+    """(text, floor) of each line: 2 inside a fenced block. In Markdown the > marks of a quote are removed."""
+    mark = ""
+    in_quote = False
+    for ln in lines:
+        quote = _QUOTE.match(ln) if markdown else None
+        if quote:
+            ln = ln[quote.end() :]
+        if mark and in_quote and not quote:
+            mark = ""  # the quote ended, and its fence with it
+        if mark:
+            closing = ln.strip()
+            if len(closing) >= len(mark) and set(closing) == {mark[0]}:
+                mark = ""
+                yield ln, floor
+            else:
+                yield ln, 2
+            continue
+        m = _FENCE.match(ln, _LIST_MARKS.match(ln).end())
+        if m and not (m.group("mark")[0] == "`" and "`" in m.group("info")):
+            mark, in_quote = m.group("mark"), quote is not None
+        yield ln, floor
+
+
+_BLOCK_TAGS = {
+    "p", "div", "li", "ul", "ol", "dt", "dd", "dl", "td", "th", "tr", "br", "section", "article", "header", "body",
+    "footer", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote", "table", "details", "summary", "label", "title",
+    "button", "nav", "main", "aside", "figure", "figcaption", "hr", "form", "option", "template", "textarea",
+}
+
+
+class _Page(HTMLParser):
+    """The text a page shows, line by line. Outside <pre>, <code> becomes a pair of backticks, because it
+    marks where a command starts and ends. Comments and styles are dropped; scripts are kept as written."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.lines: List[Line] = []
+        self.buf: List[str] = []
+        self.no = 1
+        self.pre = 0
+        self.code = 0
+        self.empty = True  # nothing but marks and blanks in buf yet
+        self.scripts: List[Line] = []
+
+    def add(self, text: str, no: int) -> None:
+        if self.empty:
+            self.no = no
+            self.empty = not text.strip("` \t")
+        self.buf.append(text)
+
+    def flush(self) -> None:
+        mark = "`" if self.code and not self.pre else ""
+        text = "".join(self.buf) + mark
+        if text.strip("` \t"):
+            self.lines.append(Line(self.no, text, 2 if self.pre else 1))
+        self.buf = [mark] if mark else []
+        self.empty = True
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag in _BLOCK_TAGS:
+            if tag != "br":
+                self.end_code()
+            self.flush()
+            self.pre += tag == "pre"
+        elif tag in ("code", "kbd", "samp"):
+            if not self.pre and not self.code:
+                self.buf.append("`")
+            self.code += 1
+
+    def handle_startendtag(self, tag: str, attrs: list) -> None:
+        if tag in _BLOCK_TAGS:
+            self.flush()
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _BLOCK_TAGS:
+            self.end_code()
+            self.flush()
+            if tag == "pre" and self.pre:
+                self.pre -= 1
+        elif tag in ("code", "kbd", "samp") and self.code:
+            self.code -= 1
+            if not self.pre and not self.code:
+                self.buf.append("`")
+
+    def end_code(self) -> None:
+        if self.code and not self.pre:
+            self.buf.append("`")  # a <code> left open does not run past its paragraph
+        self.code = 0
+
+    def handle_data(self, data: str) -> None:
+        no = self.getpos()[0]
+        raw = self.cdata_elem
+        if raw == "style":
+            return
+        if raw == "script":
+            self.scripts.extend(Line(no + i, ln) for i, ln in enumerate(data.split("\n")))
+            return
+        if self.code and not self.pre and raw is None:
+            lead = data[: len(data) - len(data.lstrip())]
+            self.add(re.sub(r"\s*\n\s*", " ", data), no + lead.count("\n"))
+            return
+        for i, piece in enumerate(data.split("\n")):
+            if i:
+                self.flush()
+            self.add(piece, no + i)
+
+
+def html_lines(text: str) -> Tuple[List[Line], List[Line]]:
+    """(what the page shows, its script lines)."""
+    front: List[Line] = []
+    m = re.match(r"---\n.*?\n---(?=\n|$)", text, re.S)  # the script at the top of an Astro file
+    if m:
+        front = [Line(i, ln) for i, ln in enumerate(m.group(0).split("\n"), start=1)]
+        text = "\n" * m.group(0).count("\n") + text[m.end() :]
+    page = _Page()
+    page.feed(text)
+    page.close()
+    page.end_code()
+    page.flush()
+    return page.lines, front + page.scripts
+
+
+_CODE_TAG = re.compile(r"</?(?:code|kbd|samp)(?:\s[^<>]*)?>", re.I)
+_PRE_TAG = re.compile(r"<(?P<end>/?)pre(?:\s[^<>]*)?>", re.I)
+
+
+def markdown_lines(text: str) -> List[Line]:
+    """Markdown outside fences may hold HTML: comments go, <pre> is a code block, <code> is a backtick."""
+    out: List[Line] = []
+    comment = pre = False
+    for no, (ln, floor) in enumerate(fenced(text.split("\n"), markdown=True), start=1):
+        if floor == 2 and not comment:
+            out.append(Line(no, ln, floor))
+            continue
+        if comment or "<!--" in ln:
+            kept = ""
+            while ln:
+                mark = "-->" if comment else "<!--"
+                head, found, ln = ln.partition(mark)
+                kept += "" if comment else head
+                comment = comment != bool(found)
+            ln = kept
+        if "<" in ln or pre:
+            here = pre
+            for tag in _PRE_TAG.finditer(ln):
+                pre = not tag.group("end")
+                here = True
+            if here:
+                ln, floor = html.unescape(re.sub(r"</?[A-Za-z][^<>]*>", "", ln)), 2
+            else:
+                ln = _CODE_TAG.sub("`", ln)
+        out.append(Line(no, html.unescape(ln) if floor < 2 and "&" in ln else ln, floor))
+    return out
+
+
+def join_spans(lines: Sequence[Line]) -> List[Line]:
+    """Join the lines of a code span that wraps inside its paragraph."""
+    out: List[Line] = []
+    i = 0
+    while i < len(lines):
+        text, j = lines[i].text, i
+        if lines[i].floor == 1 and text.count("`") % 2 and len(text) <= LONG_LINE:
+            while j + 1 < min(len(lines), i + 12) and lines[j + 1].floor == 1 and lines[j + 1].text.strip():
+                j += 1
+                text += " " + lines[j].text.strip()
+                if text.count("`") % 2 == 0:
+                    break
+            if text.count("`") % 2:
+                text, j = lines[i].text, i  # never closed: a lone backtick
+        out.append(lines[i]._replace(text=text))
+        i = j + 1
+    return out
+
+
+# ---------------------------------------------------------------- the whole file
+
+def _json_units(text: str) -> Iterator[Unit]:
+    starts = line_starts(text)
+    for m in _STRING_RE.finditer(text):
+        if TRIGGER_RE.search(m.group(1)):
+            yield Unit(line_of(starts, m.start()), html.unescape(_unquote(m.group(0))))
+    yield from args_array_units(text, starts)
+
+
+_CELL_SOURCE = re.compile(rf'"source"\s*:\s*(?:\[(?P<list>{_LIST_BODY})\]|(?P<one>"(?:[^"\\\n]|\\.)*+"))')
+
+
+def _notebook_units(text: str) -> Optional[List[Unit]]:
+    """Each cell read as what it is: Markdown, or Python with ! and % lines for the shell. None: not a notebook."""
+    try:
+        kinds = [cell.get("cell_type") for cell in json.loads(text)["cells"] if "source" in cell]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    sources = list(_CELL_SOURCE.finditer(text))
+    if len(sources) != len(kinds):
+        return None
+    starts = line_starts(text)
+    units: List[Unit] = []
+    for kind, source in zip(kinds, sources):
+        lines: List[Line] = []
+        for m in _STRING_RE.finditer(text, source.start("list") if source.group("list") is not None else source.start("one"), source.end()):
+            no = line_of(starts, m.start())
+            lines.extend(Line(no, part) for part in _unquote(m.group(0)).removesuffix("\n").split("\n"))
+        if kind == "markdown":
+            cell = markdown_lines("\n".join(ln.text for ln in lines))
+            joined = join_continuations(join_spans([c._replace(no=lines[c.no - 1].no) for c in cell]))
+        else:
+            shell = [re.sub(r"^\s*[!%]+", "", ln.text) if re.match(r"\s*[!%]", ln.text) else None for ln in lines]
+            joined, i = [], 0
+            while i < len(lines):  # a shell line runs on while it ends in a backslash
+                j = i + 1
+                if shell[i] is None:
+                    while j < len(lines) and shell[j] is None:
+                        j += 1
+                    joined.extend(source_lines(lines[i:j]))
+                else:
+                    while j < len(lines) and lines[j - 1].text.rstrip().endswith("\\"):
+                        j += 1
+                    joined.extend(join_continuations([Line(lines[i].no, shell[i], 2), *lines[i + 1 : j]]))
+                i = j
+        units.extend(Unit(ln.no, ln.text, ln.floor) for ln in joined if TRIGGER_RE.search(ln.text))
+    return units
+
+
+_RECIPE_NAMES = {"makefile", "gnumakefile", "justfile"}
+_RECIPE_SUFFIXES = {".mk", ".just", ".bat", ".cmd"}
+
+
+def _shell_lines(path: str, text: str) -> List[Line]:
+    """Lines of a shell, settings or recipe file; text that a quoted \n prints on a new line is a line of text."""
+    name = Path(path)
+    recipe = name.name.lower() in _RECIPE_NAMES or name.suffix.lower() in _RECIPE_SUFFIXES
+    out: List[Line] = []
+    for no, ln in enumerate(text.split("\n"), start=1):
+        if recipe:
+            ln = re.sub(r"^(\s*)[@+-]+", r"\1", ln)  # make: do not echo, ignore errors
+        first, *more = _ESCAPED_BREAK.split(ln) if "\\n" in ln and re.search("[\"']", ln) else [ln]
+        out.append(Line(no, first, 2))
+        out.extend(Line(no, part) for part in more)
+    return out
+
+
+def extract_units(path: str, text: str) -> List[Unit]:
+    name, suffix = Path(path).name.lower(), Path(path).suffix.lower()
+    text = text.replace("\r\n", "\n")
+    notebook = _notebook_units(text) if suffix == ".ipynb" else None
+    if notebook is not None:
+        return notebook
+    if suffix in JSON_SUFFIXES or suffix == ".ipynb":
+        return list(_json_units(text))
+    scripts: List[Line] = []
+    if suffix in HTML_SUFFIXES:
+        lines, scripts = html_lines(text)
+        joined = join_continuations(lines)
+    elif suffix in SHELL_SUFFIXES | _RECIPE_SUFFIXES or name in SHELL_NAMES | _RECIPE_NAMES or "dockerfile" in name:
+        lines = _shell_lines(path, text)
+        joined = join_continuations(lines, docker="dockerfile" in name)
+        if suffix in YAML_SUFFIXES:
+            joined = fold_yaml(joined)
+    elif suffix in MARKDOWN_SUFFIXES:
+        lines = markdown_lines(text)
+        joined = join_continuations(join_spans(lines))
+    else:
+        lines = [Line(i, ln, floor) for i, (ln, floor) in enumerate(fenced(text.split("\n")), start=1)]
+        joined = source_lines(lines) if suffix in SOURCE_SUFFIXES else join_continuations(lines)
+    lines, joined = lines + scripts, joined + source_lines(scripts)
+    units = [Unit(ln.no, ln.text, ln.floor) for ln in joined if TRIGGER_RE.search(ln.text)]
+    shown = "\n".join(ln.text for ln in lines)
+    for unit in args_array_units(shown, line_starts(shown), plain=suffix in YAML_SUFFIXES):
+        units.append(Unit(lines[unit.line - 1].no, unit.text, unit.floor))
+    return units

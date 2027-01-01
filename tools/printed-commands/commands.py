@@ -1,0 +1,339 @@
+"""Turn the words after a launcher (uvx, pip, npx, mcp-audit ...) into a command with package specs."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Dict, Iterator, List, Optional, Set, Tuple
+
+from words import is_placeholder, strip_trailing_punct, tokenize
+
+# Flags between a tool and its verb: pip -q install, npm --prefix web install. Only these take a value there.
+_VERB_VALUE = r"(?:--prefix|--workspace|-w|--filter|-F|--dir|-C|--cwd|--python|--directory|--project)"
+_FLAG = rf"(?:\s+(?:{_VERB_VALUE}\s+[^\s-]\S*|(?!{_VERB_VALUE}\s+[^\s-])--?[A-Za-z][\w-]*(?:=\S+)?))"
+_FLAGS = rf"{_FLAG}{{0,8}}"
+LAUNCHER_RE = re.compile(
+    rf"""(?<![\w./~@:-])(?:(?<![${{}}])[\w.~$/{{}}-]*/)?(?<![\w.~@:-])
+    (?P<l>
+        uvx
+      | uv{_FLAGS}\s+tool\s+(?:install|run|upgrade)
+      | uv{_FLAGS}\s+pip\s+install
+      | uv{_FLAGS}\s+add
+      | (?:python[\d.]*\s+-m\s+)?pip[\d.]*{_FLAGS}\s+install
+      | (?:python[\d.]*\s+-m\s+)?pipx{_FLAGS}\s+(?:install|run|upgrade|inject)
+      | npx
+      | npm{_FLAGS}\s+(?:install|in|i|add|exec|x)
+      | pnpm{_FLAGS}\s+(?:add|dlx|install|i)
+      | pnpx
+      | yarn{_FLAGS}\s+(?:global\s+)?(?:add|dlx)
+      | bunx
+      | bun{_FLAGS}\s+(?:add|x|install|i)
+      | mcp-audits?
+    )(?![\w./@:=<>\[{{(~!+\\-])
+    | (?<=[A-Za-z]\.)(?P<glued>mcp-audits?)(?=\s+(?:scan|check|monitor)\b)   # "report.mcp-audit scan": text flattened from HTML
+    """,
+    re.VERBOSE,
+)
+
+
+_BULLET = re.compile(r"^(?:[-*+]|\d+[.)])(?:\s+|$)")
+
+NPM_RUNNERS = {"npx", "bunx", "pnpm dlx", "yarn dlx", "npm exec"}
+NPM_LAUNCHERS = NPM_RUNNERS | {"npm install", "pnpm add", "pnpm install", "yarn add", "bun add"}
+PYPI_RUNNERS = {"uvx", "uv tool run", "pipx run"}
+
+
+def _words(text: str) -> Set[str]:
+    return set(text.split())
+
+
+# Options that take a separate value, so the value is not mistaken for a package name. The same letter
+# differs between tools (`-w` is --with for uvx, a flag for pnpm), so each tool has its own set.
+_UV = _words("""
+    --with -w --with-editable --with-requirements --with-executables-from -p --python --python-platform --python-version
+    -i --index --index-url --default-index --extra-index-url -f --find-links --index-strategy --keyring-provider
+    --resolution --prerelease --fork-strategy -C --config-setting --config-settings-package --link-mode --exclude-newer
+    --exclude-newer-package --refresh-package --upgrade-package -P --reinstall-package --no-build-package
+    --no-binary-package --no-build-isolation-package --no-sources-package --env-file --cache-dir --color --directory
+    --project --config-file --allow-insecure-host -c --constraint --constraints -b --build-constraint
+    --build-constraints --override --overrides --excludes --torch-backend --from --prerelease-package --upgrade-group
+""")
+_NPM = _words("""
+    --registry --prefix --cache --userconfig --loglevel --tag --otp --scope --access -w --workspace --before --min-release-age
+    --min-release-age-exclude --cpu --os --libc --allow-scripts --allow-directory --allow-file --allow-git --allow-remote
+""")
+VALUE_OPTS: Dict[str, Set[str]] = {
+    "uv": _UV,
+    "uv pip": _UV | _words("-r --requirement --requirements -e --editable --extra --group -t --target --prefix --only-binary --no-binary --cert --output-format --no-editable-package"),
+    "uv add": (_UV - {"-w"}) | _words("-r --requirements -m --marker --extra --group --optional --rev --tag --branch --package --script --bounds --no-install-package"),
+    "pip": _words("""
+        -r --requirement -c --constraint --build-constraint -e --editable -i --index-url --extra-index-url -f --find-links
+        -t --target --prefix --root --src --platform --python-version --implementation --abi --only-binary --no-binary
+        --progress-bar --upgrade-strategy -C --config-settings --global-option --cache-dir --proxy --retries --timeout
+        --trusted-host --cert --client-cert --python --log --report --use-feature --use-deprecated --exists-action --group
+        --keyring-provider --root-user-action --requirements-from-script --all-releases --only-final --uploaded-prior-to
+        --resume-retries --refresh-package
+    """),
+    "pipx": _words("--spec --python --pip-args -i --index-url --suffix --preinstall --with -r --requirement --backend --fetch-python --python-args --cooldown --app --lock --output --upgrade-strategy --include-resources-from"),
+    "npm": _NPM | _words("--omit --include --install-strategy"),
+    "npx": _NPM | _words("-p --package -c --call"),
+    "pnpm": _words("-C --dir -F --filter --registry --store-dir --reporter --loglevel --package --allow-build --cpu --os --libc --env-file"),
+    "yarn": _words("-p --package --cwd --registry --modules-folder --cache-folder"),
+    "bun": _words("--registry --cwd --env-file --ca --cafile --minimum-release-age --backend --cache-dir --omit"),
+    "bunx": _words("-p --package --registry --cwd --env-file --ca --cafile --minimum-release-age"),
+}
+
+
+def _value_opts(launcher: str) -> Set[str]:
+    for key in ("uv pip", "uv add"):
+        if launcher.startswith(key):
+            return VALUE_OPTS[key]
+    if launcher == "npm exec":
+        return VALUE_OPTS["npx"]
+    return VALUE_OPTS["uv" if launcher == "uvx" else launcher.split()[0]]
+
+
+# Words that start a sentence after a command: "pip install foo to get bar".
+_PROSE = _words("""
+    a an and are as at because before but by can do for from gives has have here if in into is it its of on once or so that the
+    then there this to until was when where which while will with works you your
+""")
+
+
+@dataclass
+class Spec:
+    """One package argument of an install or run line."""
+
+    name: str
+    extras: List[str]
+    version_spec: str  # "" when unpinned; PEP 440 text or npm range text
+
+
+@dataclass
+class Command:
+    launcher: str
+    line: int
+    text: str  # original text of the command, for reporting
+    specs: List[Spec] = field(default_factory=list)
+    run_command: Optional[str] = None  # command run by uvx/npx, if known
+    run_args: List[str] = field(default_factory=list)
+    from_given: bool = False
+    level: int = 2  # 2 certainly a command, 1 starts a line, 0 inside a sentence
+    store: str = "pypi"
+    cli_tokens: Optional[List[str]] = None  # tokens after a bare `mcp-audit`
+    unread_source: bool = False  # --from names a folder, a Git URL or a variable: nothing published to check against
+
+
+def _pypi_spec(raw: str) -> Optional[Spec]:
+    raw = raw.strip().strip("'\"")
+    if not raw or raw[0] in ".~/-" or "://" in raw or raw.startswith(("git+", "file:")):
+        return None
+    if re.search(r"\.(whl|zip|tar\.gz|tgz|txt|toml|cfg)$", raw):
+        return None
+    if is_placeholder(re.split(r"[=<>!~\[@\s]", raw.lstrip("<"), maxsplit=1)[0]) or raw[0] == "<":
+        return None
+    raw = raw.split(";")[0].strip()
+    m = re.match(r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[(?P<extras>[^\]]*)\])?\s*(?P<spec>.*)$", raw)
+    if not m:
+        return None
+    name, extras, spec = m.group("name"), m.group("extras") or "", m.group("spec").strip()
+    if spec.startswith("@"):
+        rest = spec[1:].strip()
+        if re.search(r"[:/]", rest):
+            return None
+        spec = "" if rest in ("latest", "") else f"=={rest}"
+    if re.search(r"[${]|<[A-Za-z]", spec):
+        spec = ""  # the version is filled in later; the name can still be checked
+    if spec and not re.match(r"^(?:===|==|!=|<=|>=|~=|<|>)", spec):
+        return None
+    return Spec(name, [e.strip() for e in extras.split(",") if e.strip()], spec.replace(" ", ""))
+
+
+def _npm_spec(raw: str) -> Optional[Spec]:
+    raw = raw.strip().strip("'\"")
+    if not raw or raw[0] in ".~/-" or "://" in raw or raw.startswith(("git+", "file:", "github:")):
+        return None
+    name, at, version = raw.rpartition("@") if "@" in raw[1:] else (raw, "", "")
+    if "@npm:" in raw:
+        return _npm_spec(raw.split("@npm:", 1)[1])  # an alias: npm install NEW@npm:REAL@1
+    if is_placeholder(name):
+        return None
+    if at and is_placeholder(version):
+        raw = name  # the version is filled in later; the name can still be checked
+    m = re.match(r"^(?P<name>(?:@[A-Za-z0-9._~-]+/)?[A-Za-z0-9][A-Za-z0-9._~-]*)(?:@(?P<spec>.+))?$", raw)
+    if not m:
+        return None
+    return Spec(m.group("name"), [], (m.group("spec") or "").strip())
+
+
+def _split_options(tokens: List[str], value_opts: Set[str], runner: bool) -> Tuple[Dict[str, List[str]], List[str]]:
+    """Return ({option: [values]}, positionals). After the first positional, a runner's words belong to
+    the command it runs; an install line may still hold options."""
+    opts: Dict[str, List[str]] = {}
+    pos: List[str] = []
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--":
+            pos.extend(tokens[i + 1 :])
+            break
+        if t.startswith("-") and len(t) > 1 and not (runner and pos):
+            if "=" in t and t.startswith("--"):
+                k, v = t.split("=", 1)
+                opts.setdefault(k, []).append(v)
+            elif t in value_opts and i + 1 < len(tokens):
+                opts.setdefault(t, []).append(tokens[i + 1])
+                i += 1
+            else:
+                opts.setdefault(t, [])
+            i += 1
+            continue
+        pos.append(t)
+        i += 1
+    return opts, pos
+
+
+def canonical_launcher(text: str) -> str:
+    """`python3 -m pip -q install` and `pip3.12 install` are both "pip install"."""
+    words = re.sub(_FLAG, "", re.sub(r"^python[\d.]*\s+-m\s+", "", text.strip())).split()
+    words[0] = re.sub(r"^pip[\d.]+$", "pip", words[0])
+    words = [w for w in words if w != "global"]
+    if words[0] == "pnpx" or words == ["bun", "x"]:
+        return "pnpm dlx" if words[0] == "pnpx" else "bunx"
+    if words in (["npm", "x"], ["npm", "in"]):
+        words[1] = "exec" if words[1] == "x" else "install"
+    if words[0] == "bun":
+        words[1] = "add"
+    if words[0] in ("npm", "pnpm") and words[1] in ("i", "add") and words != ["pnpm", "add"]:
+        words[1] = "install"
+    return " ".join(words)
+
+
+def _listed(values: List[str]) -> List[str]:
+    """`--with a,b` names two packages. A comma inside [extras] or a version range does not split."""
+    return [part for v in values for part in re.split(r",(?=\s*[A-Za-z])(?![^\[]*\])", v)]
+
+
+def build_command(launcher_text: str, tokens: List[str], line: int, text: str, level: int) -> Optional[Command]:
+    launcher = canonical_launcher(launcher_text)
+    # flags before the verb count too: pnpm --package=NAME dlx COMMAND
+    tokens = [w for flag in re.findall(_FLAG, launcher_text) for w in flag.split()] + tokens
+    tokens = [strip_trailing_punct(t) for t in tokens]
+    tokens = [t for t in tokens if t]
+    cmd = Command(launcher=launcher, line=line, text=text, level=level)
+    if launcher.startswith("mcp-audit"):
+        if not tokens:
+            return None  # a bare mention, nothing to check
+        cmd.cli_tokens = tokens
+        return cmd
+    runner = launcher in NPM_RUNNERS or launcher in PYPI_RUNNERS
+    opts, pos = _split_options(tokens, _value_opts(launcher), runner)
+    if not runner and level < 2:
+        end = next((i for i, word in enumerate(pos) if i and word.lower() in _PROSE), len(pos))
+        pos = pos[:end]  # the sentence goes on after the packages
+    if launcher in NPM_LAUNCHERS:
+        cmd.store = "npm"
+        read = _npm_spec
+        given = opts.get("-p", []) + opts.get("--package", []) if runner else []
+    else:
+        read = _pypi_spec
+        given = opts.get("--spec" if launcher == "pipx run" else "--from", [])
+    if runner:
+        cmd.from_given = bool(given)
+        main = [read(v) for v in (given or pos[:1])]
+        cmd.specs.extend(sp for sp in main if sp)
+        cmd.unread_source = None in main
+        if given:
+            cmd.run_command = pos[0] if pos else None
+        elif main and main[0]:
+            cmd.run_command = main[0].name
+        cmd.run_args = pos[1:]
+    else:
+        cmd.specs.extend(sp for sp in map(read, given) if sp)  # uv tool install --from PACKAGE NAME
+        names = {sp.name.lower() for sp in cmd.specs}
+        cmd.specs.extend(sp for sp in map(read, pos) if sp and sp.name.lower() not in names)
+    if cmd.store == "pypi":
+        extra = opts.get("--with", []) + (opts.get("-w", []) if launcher.startswith("uv") else [])
+        cmd.specs.extend(sp for sp in map(_pypi_spec, _listed(extra)) if sp)
+    return cmd if (cmd.specs or cmd.run_command) else None
+
+
+_ENV_PREFIX = re.compile(r"^\s*(?:\$\s+)?(?:env\s+)?(?:[A-Za-z_]\w*=(?:\"[^\"]*\"|'[^']*'|[^\s\"']*)\s+)+$")
+_SHELL_PREFIX = re.compile(r"^\s*(?:(?:if|elif|while|until|then|else|do|!|time|env|nohup|command|[A-Za-z_]\w*=[^\s\"']*)\s+)+$")
+
+
+# YAML and similar keys whose value is a command; other keys (description, name) hold text.
+_COMMAND_KEY = re.compile(r"""(?:^|[\s{,-])["']?(?:run|cmd|command|script|scripts|entrypoint|exec|shell|test|install|before_\w+|after_\w+|\w*[-_](?:command|cmd|script))["']?\s*:\s*$""", re.I)
+
+
+# `uv run mcp-audit ...`: the wrapper changes nothing about how sure the command is.
+_RUN_VALUE = r"(?:--extra|--group|--with|--with-editable|--with-requirements|--python|-p|--directory|--project|--env-file|--package|--index|-m)"
+_WRAPPER = re.compile(
+    rf"\b(?:uv|poetry|pdm|hatch)\s+run(?:\s+(?:{_RUN_VALUE}\s+[^\s-]\S*|(?!{_RUN_VALUE}\s+[^\s-])--?[A-Za-z][\w-]*(?:=\S+)?)){{0,12}}\s+$"
+)
+
+
+def context_level(prefix: str, floor: int = 1, ticks: Optional[int] = None) -> int:
+    """How sure it is that a command starts after this prefix. 2: certain (in backticks, after a prompt, an
+    operator or a key such as `run:`, or at the start of a shell line). 1: it starts a line, a table cell or
+    what follows a colon, so the words after it may be prose. 0: the middle of a sentence. `ticks` is the
+    number of backticks before the command, when the prefix holds only the end of a long line."""
+    prefix = _WRAPPER.sub("", prefix)
+    if floor == 2 and re.match(r"\s*(?:#|//)", prefix):  # a comment in a shell file reads like text
+        prefix, floor = re.sub(r"^\s*(?:#|//)+[!\s]*", "", prefix), 1
+    if _ENV_PREFIX.match(prefix) or (floor == 2 and _SHELL_PREFIX.match(prefix)):
+        return 2
+    p = prefix.strip()
+    table = floor < 2 and p.startswith("|")
+    p = re.sub(r"^\|\s*", "", p)
+    p = _BULLET.sub("", p).strip()
+    if p == "":
+        return floor
+    if p[-1] == "`":
+        return 2 if (p.count("`") if ticks is None else ticks) % 2 else 0  # an opening backtick, or the end of an earlier span
+    if p[-1] in "\"'":
+        if _COMMAND_KEY.search(p[:-1]):
+            return 2  # run: "mcp-audit ..."
+        return 2 if re.search(r"(?:Type|run|exec|sh|bash|system|call|-c|command|cmd)\s*\(?\s*[\"']$", p) else 1
+    if prefix.endswith("=") or p.endswith(("$(", "&&", "||", ";", "sudo", "RUN", "CMD")):
+        return 2
+    if p[-1] == "|":
+        return 1 if table else 2
+    if p[-1] == ":":
+        return 2 if _COMMAND_KEY.search(p) else 1
+    if re.search(r"(?:^|\s)[$>%❯]$", p):
+        return 2
+    return 2 if floor == 2 and re.search(r"(?:^|[\s;])(?:then|do|run|exec)$", p) else 0
+
+
+_TAIL = 400
+
+
+def find_commands(line_no: int, text: str, floor: int = 1, nested: bool = False) -> Iterator[Command]:
+    pos = counted = ticks = 0
+    comment = floor == 2 and re.match(r"\s*(?:#|//)", text) is not None
+    while True:
+        m = LAUNCHER_RE.search(text, pos)
+        if not m:
+            return
+        launcher = m.group("l") or m.group("glued")
+        tokens, end = tokenize(text, m.end())
+        ticks += text.count("`", counted, m.start())
+        counted = m.start()
+        if m.start() <= _TAIL:
+            prefix = text[: m.start()]
+            level = context_level(prefix, floor, ticks)
+        else:  # a long line: its end is enough, and reading it whole for each command would take for ever
+            prefix = "x " + text[m.start() - _TAIL : m.start()]
+            level = context_level(prefix, 1 if comment else floor, ticks)
+        if level == 0 and floor == 2 and not comment and not launcher.startswith("mcp-audit") and not re.search("[\"'`#]", prefix):
+            level = 2  # a shell line such as `timeout 30 uvx ...`
+        cmd = build_command(launcher, tokens, line_no, text[m.start() : end].strip(), level)
+        pos = max(end, m.end())
+        if cmd is not None:
+            yield cmd
+            if cmd.run_command and not nested:  # npx SOME-TOOL uvx OUR-PACKAGE: a runner can start another one
+                inner = next((n for n in LAUNCHER_RE.finditer(text, m.end(), end) if not (n.group("l") or "mcp-audit").startswith("mcp-audit")), None)
+                if inner:
+                    for second in find_commands(line_no, text[inner.start() : end], 2, nested=True):
+                        second.level = level
+                        yield second

@@ -1,0 +1,232 @@
+"""Reading files by their shape: which lines may hold a command, and how broken lines are joined."""
+from __future__ import annotations
+
+import json
+import re
+import stat
+import tempfile
+import time
+import unittest
+import unittest.mock
+from pathlib import Path
+
+from support import ToolTestCase, new_folder
+from units import Line, extract_units, join_continuations, join_literals
+from walk import SKIP_DIRS, iter_files, read_text
+
+
+def units(path: str, text: str):
+    return [(u.line, " ".join(u.text.split()), u.floor) for u in extract_units(path, text)]
+
+
+class UnitTests(ToolTestCase):
+    def test_markdown_lines_and_fences(self):
+        got = units("a.md", "Use uvx foo here.\n```sh\nuvx --from mcp-audits mcp-audit check\n```\nnothing\n")
+        self.assertEqual(got, [(1, "Use uvx foo here.", 1), (3, "uvx --from mcp-audits mcp-audit check", 2)])
+
+    def test_html_loses_tags_and_entities(self):
+        got = units("a.html", "<p>Run <code>uvx foo&amp;bar</code></p>\n<pre>\npip install x\n</pre>\n")
+        self.assertEqual(got[0][:2], (1, "Run `uvx foo&bar`"))
+        self.assertEqual(got[1], (3, "pip install x", 2))  # inside <pre> a line that starts with a command is a command
+
+    def test_shell_files_are_all_commands(self):
+        self.assertEqual(units("run.sh", "uvx foo\n")[0][2], 2)
+
+    def test_json_strings_and_args_arrays(self):
+        text = '{\n "run": "uvx foo --x",\n "mcpServers": {"s": {"command": "uvx", "args": ["--from", "pkg==1.0", "tool"]}}\n}\n'
+        got = {(u.line, u.text) for u in extract_units("c.json", text)}
+        self.assertIn((2, "uvx foo --x"), got)
+        self.assertIn((3, "uvx --from pkg==1.0 tool"), got)
+
+    def test_arrays_with_extras_other_keys_and_either_order(self):
+        def texts(path, text):
+            return [u.text for u in extract_units(path, text)]
+
+        self.assertIn("pip install checkseal[dev]==9.0", texts("a.py", 'run(["pip", "install", "checkseal[dev]==9.0"])\n'))
+        servers = {"servers": {
+            "env between": {"command": "uvx", "env": {"A": "]}", "command": "other"}, "args": ["--from", "pkg[x]==1.0", "tool"]},
+            "args first": {"args": ["-y", "pkg@1"], "type": "stdio", "command": "npx"},
+            "no args": {"command": "npx"},
+            "no command": {"args": ["stray"]},
+        }}
+        for indent in (None, 2):
+            got = texts("a.json", json.dumps(servers, indent=indent))
+            self.assertEqual([t for t in got if " " in t], ["uvx --from pkg[x]==1.0 tool", "npx -y pkg@1"])
+        toml = '[mcp.a]\ncommand = "uvx"\nenv = { A = "1" }\nargs = ["pkg==1"]\n[mcp.b]\ncommand = "npx"\n[mcp.c]\nargs = ["stray"]\n'
+        got = texts("a.toml", toml)
+        self.assertIn("uvx pkg==1", got)
+        self.assertFalse([t for t in got if "stray" in t])
+        self.assertIn("npx -y pkg@1", texts("a.yml", "s:\n  command: npx\n  env:\n    A: 1\n  args:\n    - -y\n    - pkg@1\n"))
+
+    def yaml(self, text: str):
+        return [u.text for u in extract_units("c.yml", text) if u.floor == 2 and not u.text.lstrip("- ").startswith(("command", "args", '"command'))]
+
+    def test_yaml_servers_side_by_side_are_not_mixed(self):
+        for lead in ("", "servers:\n"):
+            pad = "  " if lead else ""
+            text = lead + "".join(
+                f"{pad}{name}:\n{pad}  command: {cmd}\n{pad}  args: {args}\n"
+                for name, cmd, args in (("a", "uvx", '["checkseal"]'), ("b", "npx", '["saagar-operant-mcp"]'))
+            )
+            self.assertEqual(self.yaml(text), ["uvx checkseal", "npx saagar-operant-mcp"])
+        self.assertEqual(self.yaml("- args: [a]\n  command: uvx\n- command: npx\n  args: [b]\n"), ["uvx a", "npx b"])
+        self.assertEqual(self.yaml("command: uvx\n---\nargs: [b]\n"), [])
+        self.assertEqual(self.yaml("a:\n  command: uvx\nb:\n  args: [b]\n"), [])
+        self.assertEqual(self.yaml("command: uvx\nenv:\n  args: [b]\n"), [])
+
+    def test_yaml_scalars_and_lists_in_every_style(self):
+        want = ["npx -y saagar-operant-mcp@1.0"]
+        for command in ("npx", '"npx"', "'npx'", "npx  # runner"):
+            for args in (
+                "args: [-y, saagar-operant-mcp@1.0]\n", 'args: ["-y", \'saagar-operant-mcp@1.0\']\n', "args: [\n    -y,\n    saagar-operant-mcp@1.0,\n  ]\n",
+                "args:\n    - -y\n    - saagar-operant-mcp@1.0  # pin\n", "args:\n  - -y\n\n  - 'saagar-operant-mcp@1.0'\n  env: {}\n",
+            ):
+                with self.subTest(command=command, args=args):
+                    self.assertEqual(self.yaml(f"s:\n  command: {command}\n  {args}"), want)
+
+    def test_flags_before_the_verb_do_not_hide_a_line(self):
+        for line in ("python -m pip --quiet install checkseal==9.0", "uv --offline tool install checkseal==9.0"):
+            self.assertEqual(units("a.sh", line + "\n"), [(1, line, 2)])
+
+    def test_yaml_command_and_args(self):
+        got = [u.text for u in extract_units("c.yml", "command: npx\nargs:\n  - -y\n  - pkg@1.2.3\n")]
+        self.assertIn("npx -y pkg@1.2.3", got)
+
+    def test_backslash_continuation_and_adjacent_literals(self):
+        joined = join_continuations([Line(1, "uvx \\"), Line(2, "  --from x"), Line(3, "done")])
+        self.assertEqual([(n, " ".join(t.split())) for n, t, _ in joined], [(1, "uvx --from x"), (3, "done")])
+        lits = join_literals([Line(5, '    "Run uvx "'), Line(6, '    "foo --bar")')])
+        self.assertEqual(lits, [Line(5, "Run uvx foo --bar")])
+
+    def test_a_line_break_written_in_a_source_string_ends_the_printed_line(self):
+        text = 'NOTE = (\n    "Run: uv tool install mcp-audits\\n"\n    "The mcp-audit that came before is old.\\n"\n    "mcp-audit check --redact\\n"\n    "More soon"\n)\n'
+        got = [u.text.strip() for u in extract_units("notice.py", text)]
+        self.assertEqual(got, ["Run: uv tool install mcp-audits", "The mcp-audit that came before is old.", "mcp-audit check --redact"])
+
+
+class ProbeTests(ToolTestCase):
+    """Shapes that once hid a command, invented one, or took text for code."""
+
+    def found(self, path: str, text: str):
+        """Our example packages on lines that start one, each as (line, [words])."""
+        return [(u.line, got) for u in extract_units(path, text)
+                if re.search(r"\b(?:uvx|npx)\b", u.text) and (got := re.findall(r"\b(?:checkseal|ccq)\b[^\s`\"'\]}]*", u.text))]
+
+    def assert_found(self, path: str, text: str, *names: str):
+        with self.subTest(path=path, text=text):
+            self.assertEqual({n for _, words in self.found(path, text) for n in words}, set(names))
+
+    def test_shell_characters_in_an_argument_stay_in_it(self):
+        for spec in ("checkseal<4", "checkseal>=9.0", "ccq@<0.2.0"):
+            self.assert_found("a.json", json.dumps({"command": "uvx", "args": ["--from", spec, "x"]}), spec)
+        units = extract_units("a.json", json.dumps({"command": "uvx", "args": ["--from", 'a "b" < c', "x"]}))
+        self.assertEqual(units[-1].text, 'uvx --from "a \\"b\\" < c" x')  # the quotes keep < from ending the command
+
+    def test_windows_line_ends(self):
+        self.assert_found("a.yml", "s:\r\n  command: uvx\r\n  args:\r\n    - checkseal==9.0\r\n", "checkseal==9.0")
+        self.assert_found("a.toml", '[a]\r\ncommand="uvx"\r\nargs=["ccq"]\r\n[b]\r\ncommand="npx"\r\n[c]\r\nargs=["checkseal==9.0"]\r\n', "ccq")
+
+    def test_table_headers_and_documents_end_an_entry(self):
+        self.assert_found("a.toml", '[a]\ncommand = "uvx"\n[c] # other\nargs = ["checkseal==9.0"]')
+        self.assert_found("a.yml", "command: uvx\n---\nargs: [checkseal==9.0]\n")
+
+    def test_comments_inside_lists(self):
+        for path, text in (
+            ("a.toml", 'command = "uvx"\nargs = [\n "--from", # don\'t\n "checkseal==9.0",\n "x"]'),
+            ("a.json", '{"command": "uvx", "args": [\n // pin ]\n "checkseal==9.0"]}'),
+            ("a.yml", 'command: uvx\nargs: [\n  "-q", # quiet\n  "checkseal==9.0"]\n'),
+        ):
+            self.assert_found(path, text, "checkseal==9.0")
+        self.assert_found("a.json", '{"command": "uvx", "args": ["--index", "https://example.invalid/x", "checkseal==9.0"]}', "checkseal==9.0")
+
+    def test_every_yaml_way_to_write_a_command(self):
+        for text in (
+            "command:\n  - uvx\n  - checkseal==9.0\n", "command: [uvx, checkseal==9.0]\n", "s: {command: uvx, args: [checkseal==9.0]}\n",
+            'command: ["uvx"]\nargs: ["checkseal==9.0"]\n', "command: &c uvx\nargs: [checkseal==9.0]\n", "command: uvx\nargs: &a\n  - checkseal==9.0\n",
+            "run: >-\n  uvx\n  checkseal==9.0\n", "run: |\n  uvx checkseal==9.0\n", "- run: uvx checkseal==9.0\n",
+        ):
+            self.assert_found("a.yml", text, "checkseal==9.0")
+
+    def floors(self, path: str, text: str):
+        return {u.text.strip(" `"): u.floor for u in extract_units(path, text)}
+
+    def test_fences_close_only_with_their_own_mark(self):
+        prose = "mcp-audit is a tool"
+        for text in (
+            f"````md\n```sh\nuvx a\n```\nuvx b\n````\n{prose}\n", f"```sh\nuvx a\n~~~\nuvx b\n```\n{prose}\n",
+            f"```uvx a``` and `uvx b`\n{prose}\n", f"> ```sh\n> uvx a\n{prose}\n",
+        ):
+            with self.subTest(text):
+                self.assertEqual(self.floors("a.md", text)[prose], 1)
+        self.assertEqual(self.floors("a.md", "- ```sh\n  mcp-audit bogus\n  ```\n")["mcp-audit bogus"], 2)
+        self.assertEqual(self.floors("a.md", "````sh\n```\nuvx b\n````\n")["uvx b"], 2)
+
+    def test_quoted_blocks_read_like_any_other(self):
+        self.assert_found("a.md", "> ```sh\n> uvx \\\n>   checkseal==9.0\n> ```\n", "checkseal==9.0")
+        self.assert_found("a.md", '> ```json\n> {"command": "uvx",\n>  "args": ["checkseal==9.0"]}\n> ```\n', "checkseal==9.0")
+
+    def test_html_is_read_as_a_page_shows_it(self):
+        for text, want in (
+            ("<p><code>uvx\n  checkseal==9.0</code></p>", ["checkseal==9.0"]), ('<code>uvx <a href="x>y">checkseal</a>==9.0</code>', ["checkseal==9.0"]),
+            ("<pre>uvx checkseal==9.0<br>uvx ccq==9.0</pre>", ["checkseal==9.0", "ccq==9.0"]),
+            ("<pre><code>uvx \\\n  checkseal==9.0</code></pre>", ["checkseal==9.0"]),
+            ("<pre>{\n &quot;command&quot;: &quot;uvx&quot;,\n &quot;args&quot;: [&quot;checkseal==9.0&quot;]\n}</pre>", ["checkseal==9.0"]),
+            ('<pre>{<span>"command"</span>: <span>"uvx"</span>,\n<span>"args"</span>: [<span>"checkseal==9.0"</span>]}</pre>', ["checkseal==9.0"]),
+            ("<!-- uvx a -->\n<style>uvx b</style>", []), ('<script>const x = "uvx checkseal==9.0";</script>', ["checkseal==9.0"]),
+        ):
+            self.assert_found("a.html", text, *want)
+        prose = "mcp-audit is a tool"
+        for text in (f"<pre>x\n</pre><p>{prose}</p>", f"<preview-box>\n<p>{prose}</p>", f"<!-- <pre> -->\n<p>{prose}</p>", f"<code>x\n<p>{prose}</p>"):
+            with self.subTest(text):
+                self.assertEqual(self.floors("a.html", text)[prose], 1)
+        self.assertEqual(self.floors("a.html", "<PRE>\nmcp-audit bogus</PRE>")["mcp-audit bogus"], 2)
+        self.assertEqual(self.found("a.html", "<p>\n\n<code>\n uvx checkseal==9.0</code></p>"), [(4, ["checkseal==9.0"])])
+        self.assert_found("a.astro", '---\nconst x = a<b ? "uvx ccq" : 1;\n---\n<p><code>uvx checkseal==9.0</code></p>', "ccq", "checkseal==9.0")
+
+    def test_source_strings_read_as_they_print(self):
+        for text in (
+            'print("Run `uvx "\n      "checkseal==9.0` now.")', "x = (\"If it's missing: uvx \"\n     \"checkseal==9.0\")", 'x = "uvx "\n  + "checkseal==9.0"',
+            '"""\nuvx \\\\\n  checkseal==9.0\n"""', "'uvx \\'checkseal==9.0\\''", '"\\tuvx checkseal==9.0"', '"a\\nuvx checkseal==9.0\\nb"',
+        ):
+            self.assert_found("a.py", text, "checkseal==9.0")
+
+    def test_large_files_are_read_in_seconds(self):
+        servers = "".join(f"s{i}:\n  command: uvx\n  args: [a]\n" for i in range(12_000))
+        for path, text in (
+            ("a.js", 'x=[' + '{command:"uvx",args:["a"]},' * 20_000 + "]"), ("a.json", json.dumps([{"command": "uvx", "args": ["a"]}] * 15_000)),
+            ("a.yml", servers), ("a.json", '"args":[ 1,' * 20_000), ("a.yml", "command: uvx" + " " * 200_000 + "b\n"),
+            ("a.js", '"' * 100_000), ("a.html", "<pre>" * 20_000), ("a.md", "> " * 50_000 + "pip"), ("a.py", "'a' \\\n" * 20_000),
+        ):
+            start = time.perf_counter()
+            extract_units(path, text)
+            self.assertLess(time.perf_counter() - start, 8, (path, text[:30]))
+
+
+class WalkTests(ToolTestCase):
+    def test_a_byte_order_mark_is_not_text(self):
+        path = new_folder() / "a.md"
+        path.write_bytes(b"\xef\xbb\xbf```sh\nuvx a\n```\n")
+        self.assertEqual(read_text(path), "```sh\nuvx a\n```\n")
+
+    def test_a_named_pipe_is_never_opened(self):
+        pipe = unittest.mock.Mock()
+        pipe.stat.return_value = unittest.mock.Mock(st_mode=stat.S_IFIFO | 0o644, st_size=0)
+        self.assertIsNone(read_text(pipe))
+        pipe.read_bytes.assert_not_called()
+
+    def test_skips_dependencies_locks_and_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "node_modules").mkdir()
+            (root / "node_modules" / "x.md").write_text("uvx x")
+            (root / "uv.lock").write_text("uvx x")
+            (root / "keep.md").write_text("uvx x")
+            (root / "blob.dat").write_bytes(b"\0\1\2")
+            names = {p.name for p in iter_files(root, SKIP_DIRS)}
+            self.assertEqual(names, {"keep.md", "blob.dat"})
+            self.assertIsNone(read_text(root / "blob.dat"))
+            self.assertEqual(read_text(root / "keep.md"), "uvx x")
+
+
+if __name__ == "__main__":
+    unittest.main()

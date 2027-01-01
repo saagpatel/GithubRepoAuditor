@@ -1,0 +1,125 @@
+"""Split a shell-like line into words, and tell placeholders from real values."""
+from __future__ import annotations
+
+import re
+from typing import List, Optional, Tuple
+
+_OPEN_PLACEHOLDER = re.compile(r"^<[^<>\s]+>$")
+_PLACEHOLDER_AT = re.compile(r"<[^<>\s/][^<>\s]*>")  # <PATH>, not a closing tag
+
+
+def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
+    """Split shell-like words from s[i:], stopping at an operator, an unmatched
+    closing quote or parenthesis, a comment, or the end of the line."""
+    toks: List[str] = []
+    n = len(s)
+    first = True
+    while i < n:
+        start = i
+        while i < n and s[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        c = s[i]
+        if first and i == start and not (c.isalnum() or c in "-/.~$%{"):
+            break  # the launcher is glued to a quote or punctuation: the mention ends here
+        first = False
+        if (
+            c in "\r\n#[(&>;|`)"  # an operator, comment, redirect or bracket ends the command
+            or (c == "=" and not s.startswith("==", i))
+            or s.startswith(("...", "…", "\\u"), i)  # an ellipsis, or an escaped non-ASCII mark in source
+            or (not c.isascii() and not c.isalnum())
+            or (c.isdigit() and s[i + 1 : i + 2] == ">")
+            or (c == "<" and not re.match(r"<[^<>\s]+>", s[i:]))
+        ):
+            break
+        buf: List[str] = []
+        j = i
+        q: Optional[str] = None
+        depth = 0
+        stop_after = False
+        while j < n:
+            ch = s[j]
+            if q:
+                if ch == q:
+                    q = None
+                elif ch == "\\" and q == '"' and j + 1 < n:
+                    buf.append(s[j + 1])
+                    j += 1
+                else:
+                    buf.append(ch)
+                j += 1
+                continue
+            if ch in " \t\r\n":
+                break
+            if ch in "\"'`":
+                nxt = s[j + 1 : j + 2]
+                opener = (j == i or s[j - 1] == "=") and nxt not in ("", " ", "\t", ",", ")", "]", ";", "\r", "\n")
+                if opener and s.find(ch, j + 1, j + 4000) != -1:
+                    q = ch
+                    j += 1
+                    continue
+                if j == i and ch == nxt and s[j + 2 : j + 3] in ("", " ", "\t"):
+                    j += 2  # empty quoted string
+                    break
+                stop_after = True
+                break
+            whole = _PLACEHOLDER_AT.match(s, j) if ch == "<" and (j == i or s[j - 1] in "=/:@,") else None
+            if whole:
+                buf.append(whole.group(0))
+                j = whole.end()
+                continue
+            if ch in ";|&>" or (ch == "<" and j > i):
+                stop_after = True
+                break
+            if ch == "]" and s.startswith("](", j):
+                stop_after = True  # the end of a Markdown link text
+                break
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    stop_after = True
+                    break
+                depth -= 1
+            elif ch == "\\" and j + 1 < n and s[j + 1] == " ":
+                buf.append(" ")
+                j += 2
+                continue
+            buf.append(ch)
+            j += 1
+        tok = "".join(buf)
+        i = j
+        if len(tok) > 1 and tok[-1] in ",." and not q and not set(tok) <= {"."} and not tok.endswith(("/.", "/..")):
+            # the word ends a phrase or sentence: keep it without the mark and stop
+            if tok[-1] == "," or tok[-2:-1].isalpha():
+                tok = tok.rstrip(",.")
+                if tok:
+                    toks.append(tok)
+                break
+        if tok:
+            toks.append(tok)
+        if stop_after:
+            break
+    return toks, i
+
+
+def strip_trailing_punct(tok: str) -> str:
+    if len(tok) > 2 and tok.endswith("**"):
+        tok = tok[:-2]  # bold text in Markdown
+    if len(tok) > 1 and not set(tok) <= {"."}:
+        return tok.rstrip(".,;:!?")
+    return tok
+
+
+def is_placeholder(tok: str) -> bool:
+    return bool(
+        tok.startswith(("$", "%", "{"))
+        or re.match(r"<[A-Za-z]", tok)
+        or "${" in tok
+        or "$(" in tok
+        or "{{" in tok
+        or tok in ("...", "…")
+        or _OPEN_PLACEHOLDER.match(tok)
+        or re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", tok)
+    )
