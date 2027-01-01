@@ -10,8 +10,8 @@ is published or tagged, and only the given packages.json is written.
 A person edits the fields name, store, repo, manifest, found_by, note,
 tag_prefixes, deprecated and successor, and `source` where there is no manifest.
 This script fills in the rest. Two rules keep a bad answer out of the table: each
-value must have the right form and belong to this package, and a known fact does
-not become empty while the live version stays the same. When either fails, the row
+value must have the right form and belong to this package, and nothing known is
+lost while the live version stays the same. When either fails, the row
 stays as it was, its date included, and the run ends with status 1.
 
 Usage:
@@ -144,6 +144,13 @@ def command_names(value, what: str) -> list[str]:
     return found
 
 
+def extra_names(value) -> list[str]:
+    found = names(value, "the PyPI extras")
+    if not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", n) for n in found):
+        raise Odd("the PyPI extras hold something that cannot be the name of one")
+    return found
+
+
 def date(value: str) -> str:
     _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))  # raises when it is no date
     return value
@@ -231,8 +238,9 @@ def refresh_pypi(row: dict) -> dict:
             raise Odd(f"PyPI sent no {key!r}")
     live = need(info, "version", str, "PyPI")
     releases, urls = need(data, "releases", dict, "PyPI"), need(data, "urls", list, "PyPI")
-    for version in releases:
-        need(releases, text(version, "a PyPI version"), list, "PyPI")
+    for version in releases:  # older ones too: a version once added to the history stays there
+        for f in need(releases, text(version, "a PyPI version"), list, "PyPI"):
+            check_file(f, row["name"], version)
     files = releases.get(live) or urls
     for f in [*files, *urls]:
         check_file(f, row["name"], live)
@@ -247,7 +255,7 @@ def refresh_pypi(row: dict) -> dict:
         "last_published": min(date(need(f, "upload_time_iso_8601", str, "PyPI")) for f in files),
         "published_versions": sorted(versions, key=lambda v: (parse_version(v) is not None, parse_version(v) or v)),
         "commands": wheel_commands(files, row["name"], live),
-        "extras": names([] if info["provides_extra"] is None else info["provides_extra"], "the PyPI extras"),
+        "extras": extra_names([] if info["provides_extra"] is None else info["provides_extra"]),
         "owner_basis": "source repo owner (the PyPI JSON API does not list maintainers)" if row.get("repo") else "given by hand",
         "owner": row["repo"].split("/")[0] if row.get("repo") else row.get("owner"),
     }
@@ -263,6 +271,8 @@ def npm_commands(version: dict, name: str) -> list[str]:
         return [name.split("/")[-1]]
     if not isinstance(bins, dict):
         raise Odd("npm sent a `bin` that is neither a path nor a list of commands")
+    for target in bins.values():
+        text(target, "a path in the npm `bin`")
     return command_names(bins, "the npm `bin`")
 
 
@@ -270,11 +280,11 @@ def refresh_npm(row: dict) -> dict:
     data = http_json("https://registry.npmjs.org/" + row["name"].replace("/", "%2f"))
     live = need(need(data, "dist-tags", dict, "npm"), "latest", str, "npm")
     published = need(data, "versions", dict, "npm")
-    for v in published:
-        need(published, text(v, "an npm version"), dict, "npm")
+    for v in published:  # older ones too: a version once added to the history stays there
+        record = need(published, text(v, "an npm version"), dict, "npm")
+        if (record.get("name"), record.get("version")) != (row["name"], v):
+            raise Odd(f"npm's record of {v} does not name {row['name']} {v}")
     version = need(published, live, dict, "npm")
-    if (version.get("name"), version.get("version")) != (row["name"], live):
-        raise Odd(f"npm's record of {live} does not name {row['name']} {live}")
     maintainers = sorted({need(m, "name", str, "npm") for m in need(data, "maintainers", list, "npm")})
     return {
         "live_version": live,
@@ -354,7 +364,7 @@ def check_row(row) -> None:
 
 
 def check_change(old: dict, new: dict) -> None:
-    """A known fact does not become empty by itself, and history only grows."""
+    """A known fact does not become empty by itself, a list does not lose a part, and history only grows."""
     gone = [v for v in old.get("published_versions") or [] if v not in new["published_versions"]]
     if gone:
         raise Odd(f"{', '.join(gone[:3])} is no longer listed; if that is right, remove it from the row by hand")
@@ -362,6 +372,10 @@ def check_change(old: dict, new: dict) -> None:
         for key in LASTING:
             if old.get(key) and not new.get(key) and not (key in ("code_version", "release_tag", "default_branch") and not new.get("manifest")):
                 raise Odd(f"the known {key} is missing from the answer; if that is right, clear it in the row by hand")
+        for key in ("commands", "extras"):
+            lost = [v for v in old.get(key) or [] if v not in new[key]]
+            if lost:
+                raise Odd(f"{key} no longer hold {', '.join(lost[:3])}; if that is right, remove it from the row by hand")
 
 
 def refresh_row(row: dict) -> dict:

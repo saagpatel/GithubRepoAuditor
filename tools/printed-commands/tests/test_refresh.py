@@ -23,7 +23,7 @@ PYPI = {"name": "demo", "store": "pypi", "repo": "someone/demo", "manifest": "py
 NPM = {**PYPI, "store": "npm", "manifest": "package.json"}
 
 
-def wheel(scripts: str | None = "[console_scripts]\ntool = demo:main\n", info: str = "demo-1.0.dist-info", **more: str) -> bytes:
+def wheel(scripts: str | None = "[console_scripts]\ntool = demo:main\nother = demo:main\n", info: str = "demo-1.0.dist-info", **more: str) -> bytes:
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as archive:
         archive.writestr("demo/__init__.py", "")
@@ -59,7 +59,7 @@ class World:
         }
         self.npm = {
             "dist-tags": {"latest": "1.0.0"}, "maintainers": [{"name": "me"}], "time": {"1.0.0": "2026-01-01T00:00:00.000Z"},
-            "versions": {"0.10.0": {}, "0.9.0": {}, "1.0.0": {"name": "demo", "version": "1.0.0", "bin": {"tool": "x.js"}, "license": "MIT"}},
+            "versions": {**{v: {"name": "demo", "version": v} for v in ("0.10.0", "0.9.0")}, "1.0.0": {"name": "demo", "version": "1.0.0", "bin": {"tool": "x.js", "other": "y.js"}, "license": "MIT"}},
         }
         self.manifest = {"pyproject.toml": 'project = {name = "demo", version = "1.1"}', "package.json": '{"name": "demo", "version": "1.1.0"}'}
         self.head = f"ref: refs/heads/main\tHEAD\n{SHA}\tHEAD\n"
@@ -119,7 +119,7 @@ class GoodAnswerTests(ToolTestCase):
             **PYPI, "owner": "someone", "owner_basis": "source repo owner (the PyPI JSON API does not list maintainers)", "source": "https://github.com/someone/demo",
             "license": "MIT", "live_version": "1.0", "code_version": "1.1", "release_tag": "v1.0", "tag_status": "found", "last_checked": "now",
             "store_url": "https://pypi.org/project/demo/", "last_published": "2026-01-01T00:00:00Z", "published_versions": ["0.9", "0.10", "1.0"],
-            "commands": ["tool"], "extras": ["b", "x"], "default_branch": "main",
+            "commands": ["other", "tool"], "extras": ["b", "x"], "default_branch": "main",
         })
         self.assertIn("https://raw.githubusercontent.com/someone/demo/main/pyproject.toml", world.asked)
         self.assertEqual(json.loads(path.read_text())["checked_at"], "now")
@@ -130,7 +130,7 @@ class GoodAnswerTests(ToolTestCase):
         (row,) = rows(path)
         for key, want in {
             "owner": "me", "owner_basis": "npm maintainers (account names only)", "license": "MIT", "live_version": "1.0.0", "code_version": "1.1.0", "release_tag": "v1.0.0",
-            "published_versions": ["0.9.0", "0.10.0", "1.0.0"], "commands": ["tool"], "extras": [], "last_published": "2026-01-01T00:00:00.000Z",
+            "published_versions": ["0.9.0", "0.10.0", "1.0.0"], "commands": ["other", "tool"], "extras": [], "last_published": "2026-01-01T00:00:00.000Z",
         }.items():
             self.assertEqual(row[key], want, key)
 
@@ -203,8 +203,8 @@ class OddAnswerTests(ToolTestCase):
             (("info",), (MISSING, None, [], 5)), (("urls",), (MISSING, None, {}, [], [5])), (("releases",), (MISSING, None, [], {}, {"1.0": 5})),
             (("info", "name"), (*NOT_TEXT, "other")), (("info", "version"), (*NOT_TEXT, "../../etc", "latest", "0.9")),
             (("info", "license"), (MISSING, None, 5, True, False, [], ["MIT"], {"a": 1}, "", "x" * 400, "a\nb")), (("info", "license_expression"), (5, ["a"], False)),
-            (("info", "provides_extra"), (MISSING, None, [], [1], ["a", None], "dev", 5, False, {"a": 1}, ["\x1b[1m"], [""])),
-            (("releases", "0.9"), (MISSING, None, [], 5)), (("releases", "junk\0"), ([SDIST],)), (LIVE, ([SDIST], [listed(wheel())])),
+            (("info", "provides_extra"), (MISSING, None, [], [1], ["a", None], "dev", 5, False, {"a": 1}, ["\x1b[1m"], [""], ["x"], ["b", "x", "not an extra"], ["b", "x", "-a"])),
+            (("releases", "0.9"), (MISSING, None, [], 5)), (("releases", "0.8"), ([{**SDIST, "filename": "other-0.8.tar.gz"}], [SDIST], [5])), (("releases", "junk\0"), ([SDIST],)), (LIVE, ([SDIST], [listed(wheel())])),
             ((*LIVE, 0, "url"), NOT_TEXT), ((*LIVE, 0, "digests"), (MISSING, None, {}, {"sha256": "0" * 64}, {"sha256": None})),
         ))
         self.assert_kept("pypi", ("classifiers", lambda w: w.pypi["info"].update(license=None, classifiers=5)), ("not an object", lambda w: setattr(w, "pypi", [])), ("null", lambda w: setattr(w, "pypi", None)))
@@ -223,7 +223,7 @@ class OddAnswerTests(ToolTestCase):
             archive.writestr("aaa-1.dist-info/entry_points.txt", "[console_scripts]\nwrong = a:b\n")
         self.assert_kept(
             "pypi", ("another package", holding(wheel(info="other-9.dist-info"))), ("another version", holding(wheel(info="demo-0.9.dist-info"))), ("two packages", holding(two.getvalue())),
-            ("no commands any more", holding(wheel(None))), ("a path as a command", holding(wheel("[console_scripts]\n../../x = a:b\n"))), ("a colour code", holding(wheel("[console_scripts]\n\x1b[31mx = a:b\n"))),
+            ("no commands any more", holding(wheel(None))), ("one command less", holding(wheel("[console_scripts]\ntool = demo:main\n"))), ("a path as a command", holding(wheel("[console_scripts]\n../../x = a:b\n"))), ("a colour code", holding(wheel("[console_scripts]\n\x1b[31mx = a:b\n"))),
             ("torn", holding(torn)), ("not a zip", holding(b"hello")), ("other bytes", lambda w: setattr(w, "file", wheel(None))),
         )
 
@@ -233,8 +233,8 @@ class OddAnswerTests(ToolTestCase):
             "npm",
             (("dist-tags",), (MISSING, None, {}, [], {"latest": 1}, {"latest": "9.9.9"})), (("dist-tags", "latest"), (*NOT_TEXT, "junk")),
             (("versions",), (MISSING, None, [], {})), (live, (MISSING, None, {}, [])), ((*live, "name"), (*NOT_TEXT, "other")), ((*live, "version"), (*NOT_TEXT, "0.9.0")),
-            ((*live, "bin"), (MISSING, None, [], False, "", 5, {}, {"../x": "a"}, {"\x1b": "a"})), ((*live, "license"), (MISSING, None, 5, True, [], {}, {"type": 5}, "", [5])),
-            (("versions", "0.9.0"), (MISSING, None, 5)), (("versions", "junk\0"), ({},)), (("time",), (MISSING, None, {}, [])), (("time", "1.0.0"), (*NOT_TEXT, "../../etc")),
+            ((*live, "bin"), (MISSING, None, [], False, "", 5, {}, {"../x": "a"}, {"\x1b": "a"}, {"tool": "x.js"}, *({"tool": "x.js", "other": v} for v in (None, 5, "", {})))), ((*live, "license"), (MISSING, None, 5, True, [], {}, {"type": 5}, "", [5])),
+            (("versions", "0.9.0"), (MISSING, None, 5)), (("versions", "0.8.0"), ({}, {"name": "other", "version": "0.8.0"}, {"name": "demo", "version": "0.7.0"})), (("versions", "junk\0"), ({},)), (("time",), (MISSING, None, {}, [])), (("time", "1.0.0"), (*NOT_TEXT, "../../etc")),
             (("maintainers",), (MISSING, None, [], {}, ["me"], [None], [{}], [{"name": ""}], [{"name": None}], [{"name": "\ud800"}])),
         ), ("null", lambda w: setattr(w, "npm", None)))
 
