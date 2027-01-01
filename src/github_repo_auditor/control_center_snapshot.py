@@ -16,7 +16,17 @@ from github_repo_auditor.report_enrichment import build_operator_focus
 from github_repo_auditor.report_operating_paths import apply_operating_paths
 from github_repo_auditor.report_portfolio_catalog import apply_portfolio_catalog
 from github_repo_auditor.report_scorecards import apply_scorecards
-from github_repo_auditor.report_state import report_from_dict
+from github_repo_auditor.report_state import parse_iso_datetime, report_from_dict
+
+
+def _usable_report_clock(value: object) -> str:
+    fallback = "1970-01-01T00:00:00+00:00"
+    if not isinstance(value, str):
+        return fallback
+    try:
+        return value if parse_iso_datetime(value) else fallback
+    except ValueError:
+        return fallback
 
 
 def enrich_control_center_snapshot_from_report(
@@ -27,6 +37,9 @@ def enrich_control_center_snapshot_from_report(
     report = report_from_dict(
         {
             **report_data,
+            # Reconstruction needs some clock. The original value stays in
+            # report_data for the freshness decision, which treats it as unknown.
+            "generated_at": _usable_report_clock(report_data.get("generated_at")),
             "operator_summary": snapshot.get("operator_summary", {}),
             "operator_queue": snapshot.get("operator_queue", []),
         }

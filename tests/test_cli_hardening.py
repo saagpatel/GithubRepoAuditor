@@ -2166,3 +2166,25 @@ def test_partial_run_basis_survives_report_readback(sample_metadata):
     assert restored.to_dict()["grade"] == "B"
     assert restored.scored_dimensions == ["readme", "testing"]
     assert restored.scored_weight_sum == 0.30
+
+
+def test_ambiguous_baseline_is_rejected_before_the_report_is_replaced(
+    monkeypatch, tmp_path, sample_metadata
+):
+    args = _make_args(username="testuser")
+    report = report_from_dict(_make_report_dict(sample_metadata))
+    monkeypatch.chdir(tmp_path)
+    history = tmp_path / "output" / "history"
+    history.mkdir(parents=True)
+    (history / "audit-report-testuser-2026-03-28.json").write_text(
+        '{"audits": [], "average_score": 1, "average_score": 2}'
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    existing = run_audit._report_file_path(
+        output_dir, "audit-report", report.username, report.generated_at, "json"
+    )
+    existing.write_text('{"existing": true}')
+    with pytest.raises(ValueError, match="duplicate"):
+        run_audit._write_report_outputs(report, args, output_dir)
+    assert existing.read_text() == '{"existing": true}'

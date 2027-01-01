@@ -56,6 +56,7 @@ from github_repo_auditor.report_scorecards import apply_scorecards as _apply_sco
 from github_repo_auditor.report_operator_state import (
     enrich_report_with_operator_state as _enrich_report_with_operator_state,
 )
+from github_repo_auditor.reporter import _file_path as _report_file_path
 from github_repo_auditor.reporter import (
     write_json_report,
     write_markdown_report,
@@ -63,6 +64,7 @@ from github_repo_auditor.reporter import (
     write_raw_metadata,
 )
 from github_repo_auditor.scorer import score_repo
+from github_repo_auditor.strict_json import load_unique_json
 from github_repo_auditor.terminology import ACTION_SYNC_CANONICAL_LABELS
 
 DEFAULT_ANALYSIS_WORKERS = 1
@@ -1129,12 +1131,18 @@ def _write_report_outputs(
     _apply_ops_writeback(report, args, client, output_dir)
     _apply_governance_view_filter(report, args.governance_view)
     if write_json:
+        # Decode the comparison baseline before the destination report is replaced,
+        # so an ambiguous baseline is rejected with the existing report intact.
+        if diff_source is None:
+            expected = _report_file_path(
+                output_dir, "audit-report", report.username, report.generated_at, "json"
+            )
+            diff_source = find_previous(expected.name)
+        if diff_source:
+            load_unique_json(diff_source.read_text())
         json_path = write_json_report(report, output_dir)
     elif json_path is None:
         raise ValueError("json_path is required when write_json is False")
-
-    if diff_source is None and write_json:
-        diff_source = find_previous(json_path.name)
 
     diff_dict = None
     if diff_source:

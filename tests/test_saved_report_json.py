@@ -48,3 +48,30 @@ def test_report_reconstruction_never_invents_a_generation_time(payload):
 
     with pytest.raises(ValueError, match="generation time"):
         report_from_dict(json.loads(payload))
+
+
+def test_control_center_survives_a_saved_report_without_a_clock(tmp_path, monkeypatch):
+    import sys
+
+    from github_repo_auditor import cli
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-offline-token")
+    (tmp_path / "audit-report-testuser-2026-08-04.json").write_text(
+        '{"username":"testuser","generated_at":null,"review_summary":{"status":"open"}}'
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit",
+            "triage",
+            "testuser",
+            "--control-center",
+            "--output-dir",
+            str(tmp_path),
+        ],
+    )
+    cli.main()
+    assert list(tmp_path.glob("operator-control-center-testuser-*.json"))
+    assert list(tmp_path.glob("weekly-command-center-testuser-*.json"))
