@@ -5,6 +5,8 @@ import os
 import re
 import secrets
 import stat
+import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -104,6 +106,25 @@ def _has_preflight_issues(preflight_summary: dict) -> bool:
 # ── JSON Report ──────────────────────────────────────────────────────
 
 
+def _keep_access_controls(source: Path, staged: Path | None) -> None:
+    """Carry a file-specific ACL to the staged file, or refuse when that is impossible.
+
+    Linux keeps a POSIX access ACL as an extended attribute, which is copied. macOS
+    has no copy in the standard library, so a report with an ACL is refused before
+    anything is staged (``staged`` is ``None`` for that check).
+    """
+    if hasattr(os, "listxattr"):
+        acl = "system.posix_acl_access"
+        if staged is not None and acl in os.listxattr(source):
+            os.setxattr(staged, acl, os.getxattr(source, acl))
+    elif staged is None and sys.platform == "darwin":
+        listing = subprocess.run(
+            ["/bin/ls", "-ld", str(source)], capture_output=True, text=True, check=True
+        ).stdout
+        if listing.split()[0].endswith("+"):
+            raise OSError(f"{source} has an ACL that a replacement cannot keep")
+
+
 def _write_json_atomic(path: Path, data: object) -> None:
     """Replace ``path`` with ``data`` as JSON, or leave it untouched and leave nothing behind.
 
@@ -111,10 +132,11 @@ def _write_json_atomic(path: Path, data: object) -> None:
     failure at any point keeps the previous file. A symlinked destination is
     resolved once and its target replaced, as a plain ``open(path, "w")`` would
     write through it; a link that cannot be resolved is refused. An existing file
-    keeps its mode and owner, and where possible its group; when only the group
-    cannot be kept, group and other access are dropped rather than granted to
-    another group. If the owner cannot be kept the write is refused. A new file
-    gets the ordinary umask mode. A read-only report or a special file is refused.
+    keeps its mode, owner and ACL, and where possible its group; when only the
+    group cannot be kept, group and other access are dropped rather than granted
+    to another group. If the owner or an ACL cannot be kept the write is refused.
+    A new file gets the ordinary umask mode. A read-only report or a special file
+    is refused.
     """
     target = Path(os.path.realpath(path, strict=True)) if os.path.islink(path) else path
     try:
@@ -125,17 +147,21 @@ def _write_json_atomic(path: Path, data: object) -> None:
         if not stat.S_ISREG(existing.st_mode):
             raise OSError(f"{target} is not a regular file")
         os.close(os.open(target, os.O_WRONLY))  # refuses a read-only report
+        _keep_access_controls(target, None)
     temporary = target.with_name(f".report-{secrets.token_hex(8)}.tmp")
+    # Created before the cleanup scope, so a name collision never removes a file
+    # that this call did not create.
+    if existing is None:
+        staged_file = open(temporary, "x")  # the ordinary umask mode, as before
+    else:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            staged_file = os.fdopen(descriptor, "w")
+        except BaseException:
+            os.close(descriptor)
+            temporary.unlink(missing_ok=True)
+            raise
     try:
-        if existing is None:
-            staged_file = open(temporary, "x")  # the ordinary umask mode, as before
-        else:
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                staged_file = os.fdopen(descriptor, "w")
-            except BaseException:
-                os.close(descriptor)
-                raise
         with staged_file as handle:
             json.dump(data, handle, indent=2, allow_nan=False)
             handle.flush()
@@ -144,10 +170,11 @@ def _write_json_atomic(path: Path, data: object) -> None:
                 mode = stat.S_IMODE(existing.st_mode)
                 try:
                     os.fchown(handle.fileno(), existing.st_uid, existing.st_gid)
-                except OSError:
+                except PermissionError:
                     if os.fstat(handle.fileno()).st_uid != existing.st_uid:
                         raise
                     mode &= 0o700
+                _keep_access_controls(target, temporary)
                 os.fchmod(handle.fileno(), mode)
         os.replace(temporary, target)
     except BaseException:

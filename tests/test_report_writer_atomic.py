@@ -1,6 +1,7 @@
 """A report write either replaces the previous report completely or leaves it alone."""
 
 import os
+import sys
 import stat
 
 import pytest
@@ -238,6 +239,54 @@ def test_a_replacement_that_cannot_keep_the_owner_is_refused(tmp_path, monkeypat
     monkeypatch.setattr(os, "fstat", other_owner)
     monkeypatch.setattr(os, "fchown", refuse)
     with pytest.raises(PermissionError):
+        write_json_report(report, tmp_path)
+    assert destination.read_text() == '{"previous": true}'
+    assert _leftovers(tmp_path, destination) == []
+
+
+def test_a_staging_name_collision_never_removes_the_other_file(tmp_path, monkeypatch):
+    report = _make_report()
+    destination = _destination(report, tmp_path)
+    destination.write_text('{"previous": true}')
+    monkeypatch.setattr(reporter.secrets, "token_hex", lambda _n: "fixed")
+    other = tmp_path / ".report-fixed.tmp"
+    other.write_text("another writer's staged report")
+    with pytest.raises(FileExistsError):
+        write_json_report(report, tmp_path)
+    assert other.read_text() == "another writer's staged report"
+    assert destination.read_text() == '{"previous": true}'
+
+
+def test_a_storage_error_while_keeping_the_group_is_not_reported_as_success(
+    tmp_path, monkeypatch
+):
+    report = _make_report()
+    destination = _destination(report, tmp_path)
+    destination.write_text('{"previous": true}')
+    destination.chmod(0o640)
+
+    def storage_error(*_args):
+        raise OSError(5, "input/output error")
+
+    monkeypatch.setattr(os, "fchown", storage_error)
+    with pytest.raises(OSError):
+        write_json_report(report, tmp_path)
+    assert destination.read_text() == '{"previous": true}'
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o640
+    assert _leftovers(tmp_path, destination) == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="file ACLs are checked on macOS")
+def test_a_report_with_an_acl_is_refused_rather_than_exposed(tmp_path):
+    import subprocess
+
+    report = _make_report()
+    destination = _destination(report, tmp_path)
+    destination.write_text('{"previous": true}')
+    subprocess.run(
+        ["chmod", "+a", "user:nobody deny read", str(destination)], check=True
+    )
+    with pytest.raises(OSError, match="ACL"):
         write_json_report(report, tmp_path)
     assert destination.read_text() == '{"previous": true}'
     assert _leftovers(tmp_path, destination) == []
