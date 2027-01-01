@@ -61,7 +61,7 @@ A count is complete only when every page was read. Code scanning and secret scan
 
 `security-burndown` reads the saved file. It names every repository that was not checked in full, and critical or high runtime alerts that have no fix yet. It says "clear" only when there is neither. Files saved before `dependabot_details_complete` existed never count as checked in full, so run the audit again first.
 
-Output lands in `output/ghas-alerts-<user>-<date>.json`. Excel and control-center surfacing is wired via S2.4.
+Output lands in `output/ghas-alerts-<user>-<date>.json`. Excel and control-center surfacing is wired via S2.4. The Excel Security sheet shows `unknown` for a category that was not read.
 
 ## Portfolio Security Gate
 

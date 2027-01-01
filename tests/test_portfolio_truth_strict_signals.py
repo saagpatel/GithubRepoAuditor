@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 
 import pytest
@@ -378,6 +379,21 @@ def test_security_alerts_no_ghas_json_returns_none(
     )
 
 
+def test_security_alerts_ignores_longer_login(tmp_path: Path) -> None:
+    """A newer file for `<login>-work` must not be read as `<login>`'s."""
+    from github_repo_auditor.portfolio_truth_status import load_security_alerts_by_name
+
+    own = _make_ghas_json(tmp_path, username="octocat", entries={"Own": {}})
+    other = _make_ghas_json(tmp_path, username="octocat-work", entries={"Other": {}})
+    os.utime(own, (1_690_000_000, 1_690_000_000))
+    os.utime(other, (1_700_000_000, 1_700_000_000))
+
+    result = load_security_alerts_by_name(output_dir=tmp_path, username="octocat")
+    assert result == {"Own": {}}
+    own.unlink()
+    assert load_security_alerts_by_name(output_dir=tmp_path, username="octocat") is None
+
+
 def test_security_alerts_picks_latest_by_mtime(tmp_path: Path) -> None:
     """When multiple GHAS files exist, the most recently modified one wins."""
     from github_repo_auditor.portfolio_truth_status import load_security_alerts_by_name
@@ -386,8 +402,6 @@ def test_security_alerts_picks_latest_by_mtime(tmp_path: Path) -> None:
     older.write_text(
         json.dumps({"MyRepo": {"dependabot": {"high": 9, "available": True}}})
     )
-    import os
-
     os.utime(older, (1_690_000_000, 1_690_000_000))
     newer = _make_ghas_json(
         tmp_path,
