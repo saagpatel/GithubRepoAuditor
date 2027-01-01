@@ -83,8 +83,8 @@ class CompactJsonTests(unittest.TestCase):
         compact_json.dump_file(path, {"é": 1})
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"é": 1})
         (path.parent / "x.json.part").write_text("someone else's")
-        for name in ("fdopen", "chmod", "replace"):
-            with unittest.mock.patch.object(compact_json.os, name, side_effect=OSError("full")), self.assertRaises(OSError):
+        for owner, name in ((compact_json.os, "fdopen"), (compact_json.shutil, "copymode"), (compact_json.os, "replace")):
+            with unittest.mock.patch.object(owner, name, side_effect=OSError("full")), self.assertRaises(OSError):
                 compact_json.dump_file(path, {"b": 2})
         with self.assertRaises(UnicodeEncodeError):
             compact_json.dump_file(path, {"b": "\ud800"})
