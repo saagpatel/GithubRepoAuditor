@@ -105,6 +105,27 @@ class WheelTests(ToolTestCase):
                 with self.subTest(text), self.assertRaisesRegex(answers.Odd, "cannot be read"):
                     world.read()
 
+    def test_files_that_only_start_an_entry(self):
+        for entries, files, want in (
+            ("[console_scripts]\ntool = demo:main\n", ("tool-script.py", "tool.exe", "tool.pya", "tool"), ["tool"]), ("[console_scripts]\ntool = demo:main\n", ("Tool-script.py", "other-script.py"), ["Tool-script.py", "other-script.py", "tool"]), ("[gui_scripts]\nwin = demo:main\n", ("win-script.py", "win.exe", "x"), ["x"]),
+            (None, ("tool-script.py",), ["tool-script.py"]),
+        ):
+            world = World("pypi")
+            world.hold(wheel(entries, **{f"demo-1.0.data/scripts/{name}": "" for name in files}))
+            with self.subTest(files):
+                self.assertEqual(sorted(world.read()["commands"]), sorted(want))
+        plain, wrapped = wheel("[console_scripts]\ntool = demo:main\n"), wheel("[console_scripts]\ntool = demo:main\n", **{"demo-1.0.data/scripts/tool-script.py": ""})
+        world = World("pypi")
+        world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in ((plain, "any"), (wrapped, "win32"))))
+        self.assertEqual(world.read()["commands"], ["tool"])
+
+    def test_lines_that_begin_with_a_semicolon(self):
+        for text in ("[console_scripts]\n; comment\ntool=demo:main\n", "[console_scripts]\n;tool=demo:main\n", "; x\n[console_scripts]\ntool=demo:main\n", "[a]\n;b=c\n"):
+            world = World("pypi")
+            world.hold(wheel(text))
+            with self.subTest(text), self.assertRaisesRegex(answers.Odd, "cannot be read"):
+                world.read()
+
     def test_what_two_wheels_say_in_two_ways(self):
         said = {"MIT": "License-Expression: MIT", "GPL": "License-Expression: GPL-3.0-only", "mit": "Classifier: License :: OSI Approved :: MIT License", "bsd": "Classifier: License :: OSI Approved :: BSD License"}
         for first, second, want in (("MIT", "mit", "MIT"), ("mit", "MIT", "MIT"), ("mit", "mit", "MIT (from the classifier; the license field has no short name)"), ("GPL", "mit", None), ("mit", "bsd", None)):
@@ -201,7 +222,7 @@ class WheelTests(ToolTestCase):
 
     def test_the_list_of_commands(self):
         for entries, want in (
-            ("[console_scripts]\rfoo = demo:main\r", ["foo"]), ("[console_scripts]\r\nfoo=demo:main\r\n\r\n[x]\r\na b = c\r\n", ["foo"]), ("# x\n; y\n\n[gui_scripts]\nno = a:b\n[console_scripts] \nfoo\t=\tdemo:main\n   \n", ["foo"]), ("", []),
+            ("[console_scripts]\rfoo = demo:main\r", ["foo"]), ("[console_scripts]\r\nfoo=demo:main\r\n\r\n[x]\r\na b = c\r\n", ["foo"]), ("# x\n# y\n\n[gui_scripts]\nno = a:b\n[console_scripts] \nfoo\t=\tdemo:main\n   \n", ["foo"]), ("", []),
             *((text, None) for text in ("[console_scripts]junk\nfoo = demo:main\n", "[console_scripts\nfoo = demo:main", "[ console_scripts ]\nfoo = demo:main", "[[console_scripts]]\nfoo = demo:main", "foo = demo:main\n[console_scripts]", "[console_scripts]\nfoo", "[console_scripts]\n = demo:main", "[console_scripts]\nfoo = demo:main\n  more", "[x]\n [console_scripts]\nfoo = demo:main", "[console_scripts]\nfoo = demo:main\x0cbar = a:b", "[]\nfoo = a:b")),
         ):
             world = World("pypi")

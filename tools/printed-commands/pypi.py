@@ -94,22 +94,24 @@ def names_function(target: str) -> bool:
     return m is not None and all(part.isidentifier() and not keyword.iskeyword(part) for path in m.groups() for part in path.split("."))
 
 
-def console_scripts(listed: str) -> list[tuple[str, str]]:
-    """The commands in entry_points.txt. Installers read a badly formed one in different ways, so it is refused."""
+def entry_points(listed: str) -> dict[str, list[tuple[str, str]]]:
+    """Name and target of each entry, by its section. Installers read a badly formed file in different ways, and a line that
+    begins with ; too, so those are refused."""
     if not re.sub(r"[\n\r\t]", " ", listed).isprintable():  # some readers end a line at a form feed or at U+2028
         raise ValueError("entry_points.txt holds an odd letter")
-    found, section = [], None
+    found: dict[str, list[tuple[str, str]]] = {}
+    section = None
     for line in listed.replace("\r\n", "\n").replace("\r", "\n").rstrip().split("\n"):
-        if not line.strip() or line[0] in "#;":
+        if not line.strip() or line[0] == "#":
             continue
         header = re.fullmatch(r"\[([^\s\[\]](?:[^\[\]]*[^\s\[\]])?)\][ \t]*", line)
         name, mark, target = line.partition("=")
         if header:
             section = header.group(1)
-        elif not mark or not name.strip() or section is None or line[0] in "[ \t":
+        elif not mark or not name.strip() or section is None or line[0] in "[; \t":
             raise ValueError(f"entry_points.txt has the line {line[:80]!a}")
-        elif section == "console_scripts":
-            found.append((name.strip(), target.strip()))
+        else:
+            found.setdefault(section, []).append((name.strip(), target.strip()))
     return found
 
 
@@ -152,14 +154,19 @@ def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
             raise Odd(f"the METADATA in {wheel['filename']} does not agree with what PyPI says")
         # a compiled command has .exe at its end in a wheel for Windows, and is called without it
         ending = ".exe" if re.search(r"-win(?:32|_\w+)(?:\.win(?:32|_\w+))*\.whl$", wheel["filename"]) else ""
-        scripts = {m.group(1).removesuffix(ending) for n in members if (m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", n))}
         if any(re.fullmatch(r"[^/]+\.data/data/(?:bin|Scripts)/[^/]+", n) for n in members):
             raise Odd(f"{wheel['filename']} brings commands as plain data, which are not read")
-        if f"{infos[0]}/entry_points.txt" in members:
-            for command, target in console_scripts(read_member(archive, f"{infos[0]}/entry_points.txt")):
-                if not names_function(target):
-                    raise Odd(f"{wheel['filename']} names no function for the command {command!r}")
-                scripts.add(command)
+        entries = entry_points(read_member(archive, f"{infos[0]}/entry_points.txt")) if f"{infos[0]}/entry_points.txt" in members else {}
+        for command, target in entries.get("console_scripts", []):
+            if not names_function(target):
+                raise Odd(f"{wheel['filename']} names no function for the command {command!r}")
+        scripts = {name for name, _ in entries.get("console_scripts", [])}
+        made = scripts | {name for name, _ in entries.get("gui_scripts", [])}
+        for member in members:
+            if m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", member):
+                script = re.sub(r"(?i)(?:\.exe|-script\.py|\.pya)$", "", m.group(1))
+                if script == m.group(1) or script not in made:  # tool-script.py and tool.exe only start the entry called tool
+                    scripts.add(m.group(1).removesuffix(ending))
     stated = read_license({"license_expression": about.get("License-Expression"), "license": about.get("License"), "classifiers": about.get_all("Classifier")})
     return Wheel(command_names(scripts, "the wheel"), extras, stated)
 
