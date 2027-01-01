@@ -190,6 +190,57 @@ def _normalize_profile_name(profile_name: str | None) -> str:
     return normalize_scoring_profile(profile_name)
 
 
+def _validate_private_targets(raw_names, expected):
+    from github_repo_auditor.private_identity import IdentityError, _owner, _repo
+
+    qualified = {name.lower() for name in expected}
+    bare = {name.split("/")[-1] for name in qualified}
+    for raw in raw_names:
+        key = raw.strip()
+        if not key.isascii():
+            raise IdentityError("Invalid private target.")
+        url = key.startswith("https://github.com/")
+        parts = key.removeprefix("https://github.com/").removesuffix("/").split("/")
+        if len(parts) == 1 and not url and _repo(parts[0]) and parts[0].lower() in bare:
+            continue
+        if (
+            len(parts) == 2
+            and _owner(parts[0])
+            and _repo(parts[1])
+            and "/".join(parts).lower() in qualified
+        ):
+            continue
+        raise IdentityError("Targeted private export has an unmatched repository.")
+
+
+def _notion_campaign(args) -> bool:
+    return bool(
+        getattr(args, "campaign", None)
+        and args.writeback_apply
+        and args.writeback_target in {"github", "notion", "all"}
+    )
+
+
+def _private_notion_run(args) -> bool:
+    from github_repo_auditor.notion_export import private_export_requested
+
+    return private_export_requested() and (
+        getattr(args, "notion", False) or _notion_campaign(args)
+    )
+
+
+def _export_scope(args, repos, errors) -> dict:
+    """Freeze fetched identities before analysis, resume filtering or report merging."""
+    if not _private_notion_run(args):
+        return {}
+    from github_repo_auditor.private_identity import IdentityError
+
+    names = frozenset(repo.full_name for repo in repos)
+    if errors or not names or len(names) != len(repos):
+        raise IdentityError("Incomplete repository metadata for private export.")
+    return {"expected_repositories": names}
+
+
 def _run_main_audit_cycle(args, config_inspection) -> None:
     from github_repo_auditor.diagnostics import (
         format_preflight_summary,
@@ -266,9 +317,15 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         )
         return
 
+    scope = _export_scope(args, repos, errors)
     resumed_names: set[str] = set()
     resumed_audits: list[RepoAudit] = []
-    if getattr(args, "resume", False):
+    # Progress records lack a binding to the current scoring context and pushes.
+    if scope and getattr(args, "resume", False):
+        print_info(
+            "Private export reanalyzes the complete inventory instead of using saved progress."
+        )
+    if not scope and getattr(args, "resume", False):
         from github_repo_auditor.progress import load_progress
 
         saved = load_progress(output_dir)
@@ -298,6 +355,8 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
     )
     all_audits = resumed_audits + audits
 
+    if scope and not all_audits:
+        raise ValueError("No audits for private export.")
     if all_audits:
         audits = all_audits
         baseline_context = build_baseline_context_from_args(
@@ -331,7 +390,7 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         report.runtime_breakdown = runtime_stats
         _apply_requested_reconciliation(report, args, audits)
         outputs = _write_report_outputs(
-            report, args, output_dir, client=client, cache=cache
+            report, args, output_dir, client=client, cache=cache, **scope
         )
         _print_output_summary(
             f"Audited {report.repos_audited} repos for {report.username}",
@@ -390,6 +449,9 @@ def _run_watch_mode(args, config_inspection) -> None:
     from github_repo_auditor.recurring_review import choose_watch_plan
     from github_repo_auditor.watch import run_watch_loop
 
+    if _private_notion_run(args) and getattr(args, "repos", None):
+        raise ValueError("Private watch cannot discard repository targets.")
+
     def _run_watch_once() -> None:
         watch_plan = choose_watch_plan(
             Path(args.output_dir),
@@ -417,11 +479,15 @@ def _run_watch_mode(args, config_inspection) -> None:
 def _fetch_repo_metadata(
     args, client: GitHubClient
 ) -> tuple[list[RepoMetadata], list[dict]]:
+    private = _private_notion_run(args)
+    # Each strict reader authenticates its own token and checks account counts.
     if args.graphql and args.token:
         from github_repo_auditor.graphql_client import bulk_fetch_repos
 
         print_info("Using GraphQL bulk fetch...")
-        raw_repos = bulk_fetch_repos(args.username, args.token)
+        raw_repos = bulk_fetch_repos(
+            args.username, args.token, require_complete=private
+        )
         all_repos: list[RepoMetadata] = []
         errors: list[dict] = []
         for repo_data in raw_repos:
@@ -437,6 +503,8 @@ def _fetch_repo_metadata(
         print_info(f"GraphQL: {len(all_repos)} repos fetched")
         return all_repos, errors
 
+    if private:
+        return client.get_repo_metadata(args.username, fresh_owner_inventory=True)
     return client.get_repo_metadata(args.username)
 
 
@@ -1112,6 +1180,8 @@ def _write_report_outputs(
     archive: bool = True,
     save_fingerprint_data: bool = True,
     diff_source: Path | None = None,
+    expected_repositories: frozenset[str] | None = None,
+    targeted_export: bool = False,
 ) -> dict[str, object]:
     from github_repo_auditor.diff import diff_reports, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
@@ -1126,6 +1196,36 @@ def _write_report_outputs(
     from github_repo_auditor.warehouse import write_warehouse_snapshot
 
     output_start = perf_counter()
+    selection = None
+    if expected_repositories is not None or _private_notion_run(args):
+        from github_repo_auditor.notion_export import select_export
+        from github_repo_auditor.private_identity import IdentityError
+
+        if expected_repositories is None or report.errors:
+            raise IdentityError("Missing or incomplete private export scope.")
+        event_rows = report.to_dict()["audits"]
+        if targeted_export:
+            selected = {n.lower() for n in expected_repositories}
+            event_rows = [
+                r for r in event_rows if r["metadata"]["full_name"].lower() in selected
+            ]
+        selection = select_export(
+            event_rows,
+            expected_repositories,
+            targeted=targeted_export,
+            campaign=_notion_campaign(args),
+        )
+        if (
+            not args.username.isascii()
+            or not report.username.isascii()
+            or args.username.casefold() != selection.owner
+            or report.username.casefold() != selection.owner
+        ):
+            raise IdentityError(
+                "Private export owner differs from inventory or report."
+            )
+        if _notion_campaign(args):
+            raise IdentityError("Private campaigns require destination preflight.")
     _apply_ops_writeback(report, args, client, output_dir)
     _apply_governance_view_filter(report, args.governance_view)
     if write_json:
@@ -1257,7 +1357,13 @@ def _write_report_outputs(
             sync_notion_events,
         )
 
-        notion_result = export_notion_events(report_data, output_dir)
+        notion_result = export_notion_events(
+            {**report_data, "audits": event_rows}
+            if selection and targeted_export
+            else report_data,
+            output_dir,
+            selection=selection,
+        )
         notion_info = (
             f"\n    {notion_result['events_path']} "
             f"({notion_result['event_count']} events, {len(notion_result['unmapped'])} unmapped)"
@@ -1266,25 +1372,47 @@ def _write_report_outputs(
             sync_token = None
             sync_config = None
             try:
+                connection = None
+                if selection:
+                    token = get_notion_token()
+                    config = load_notion_config(Path("config"))
+                    if not token or not config:
+                        raise ValueError(
+                            "Private sync requires a configured destination."
+                        )
+                    connection = (token, config)
                 result = sync_notion_events(
-                    notion_result["events_path"], Path("config")
+                    notion_result["events_path"],
+                    Path("config"),
+                    selection=notion_result["batch_selection"],
+                    event_payload=notion_result["event_payload"],
+                    **({"connection": connection} if connection else {}),
                 )
-                if _notion_events_complete(result, notion_result["event_count"]):
+                if _notion_events_complete(result, notion_result["event_count"]) and (
+                    not selection or result["updated_projects"] == result["created"]
+                ):
                     notion_events_synced = True
-                    sync_token = get_notion_token()
-                    sync_config = load_notion_config(Path("config"))
+                    if connection:
+                        sync_token, sync_config = connection
+                    else:
+                        sync_token = get_notion_token()
+                        sync_config = load_notion_config(Path("config"))
             except Exception:
                 # A provider exception may contain private request details.
                 # Keep unrelated local outputs and report failure below.
                 sync_config = None
             if not sync_token or not sync_config:
                 notion_incomplete = True
-            else:
+            elif not (selection and targeted_export):
                 from github_repo_auditor.notion_dashboard import create_notion_dashboard
                 from github_repo_auditor.quick_wins import find_quick_wins
 
                 quick_wins = find_quick_wins(report.audits)
-                project_map = _load_project_map(Path("config"))
+                project_map = (
+                    selection.project_map()
+                    if selection
+                    else _load_project_map(Path("config"))
+                )
                 create_recommendation_run(
                     report_data, quick_wins, sync_token, sync_config
                 )
@@ -1596,6 +1724,7 @@ def _run_targeted_audit(
     existing_report_path: Path | None = None,
     existing_report_data: dict | None = None,
     watch_plan=None,
+    incremental_refresh: bool = False,
     latest_trusted_baseline: dict | None = None,
 ) -> None:
     """Audit only specific repos and merge into the most recent full report."""
@@ -1621,6 +1750,10 @@ def _run_targeted_audit(
         )
         print_warning(f"Repo not found: {name}")
 
+    selected_scope = _export_scope(args, targeted_repos, run_errors)
+    merged_scope = _export_scope(args, filtered_repos, run_errors)
+    if selected_scope:
+        _validate_private_targets(args.repos, selected_scope["expected_repositories"])
     if not targeted_repos:
         print_warning("No repos to audit.")
         return
@@ -1633,6 +1766,8 @@ def _run_targeted_audit(
     if not _ensure_partial_run_baseline_compatible(
         existing_report_data, baseline_context
     ):
+        if selected_scope:
+            raise ValueError("Private export requires a compatible baseline.")
         return
 
     portfolio_lang_freq = _portfolio_lang_freq_for_filtered_baseline(filtered_repos)
@@ -1645,6 +1780,11 @@ def _run_targeted_audit(
         custom_weights=custom_weights,
         runtime_stats=runtime_stats,
     )
+    if selected_scope:
+        fresh = [a.metadata.full_name.casefold() for a in new_audits]
+        wanted = {n.casefold() for n in selected_scope["expected_repositories"]}
+        if len(fresh) != len(wanted) or set(fresh) != wanted:
+            raise ValueError("Targeted private export lacks fresh audits.")
     if not new_audits:
         return
 
@@ -1696,6 +1836,10 @@ def _run_targeted_audit(
     report.runtime_breakdown = runtime_stats
     _apply_requested_reconciliation(report, args, merged_audits)
 
+    # Explicit targets own only fresh rows, regardless of retained local history.
+    scope = merged_scope
+    if selected_scope and not incremental_refresh:
+        scope = dict(selected_scope, targeted_export=True)
     outputs = _write_report_outputs(
         report,
         args,
@@ -1703,6 +1847,7 @@ def _run_targeted_audit(
         client=client,
         cache=None,
         diff_source=args.diff or existing_report_path,
+        **scope,
     )
     _print_output_summary(
         f"Targeted audit: {len(new_audits)} new/updated + {len(kept_audits)} existing = {len(merged_audits)} total",
@@ -1720,6 +1865,7 @@ def _regenerate_outputs_from_latest_report(
     existing_report_path: Path,
     existing_report_data: dict,
     watch_state_override: dict | None = None,
+    expected_repositories: frozenset[str] | None = None,
 ) -> None:
     report = _report_from_dict(existing_report_data)
     if getattr(args, "_preflight_summary", {}):
@@ -1736,6 +1882,7 @@ def _regenerate_outputs_from_latest_report(
         write_json=needs_fresh_json,
         archive=needs_fresh_json,
         save_fingerprint_data=False,
+        expected_repositories=expected_repositories,
     )
     print(
         f"\n✓ Regenerated outputs from latest audit for {report.username}\n"
@@ -1773,11 +1920,15 @@ def _run_incremental_audit(
 
     existing_report_path, existing_report_data = _load_latest_report(output_dir)
     if not existing_report_path or not existing_report_data:
+        if _private_notion_run(args):
+            raise ValueError("Private incremental export needs a baseline.")
         print_warning("No previous audit report found. Run a full audit first.")
         return
 
     fingerprints = load_fingerprints(output_dir / ".audit-fingerprints.json")
     if not fingerprints:
+        if _private_notion_run(args):
+            raise ValueError("Private incremental export needs fingerprints.")
         print_warning("No fingerprints found. Run a full audit first.")
         print_info(f"Usage: python -m github_repo_auditor {args.username}")
         return
@@ -1785,6 +1936,17 @@ def _run_incremental_audit(
     repos = _filter_repos(
         all_repos, skip_forks=args.skip_forks, skip_archived=args.skip_archived
     )
+
+    # A report and its fingerprint file can come from different runs.
+    retained = None
+    if _private_notion_run(args):
+        retained = {}
+        for row in existing_report_data["audits"]:
+            meta = row["metadata"]
+            key = meta["name"]
+            if key in retained:
+                raise ValueError("Ambiguous private incremental baseline.")
+            retained[key] = (meta["full_name"], meta["pushed_at"])
 
     # Compare current pushed_at timestamps against stored fingerprints
     changed: list[str] = []
@@ -1795,6 +1957,11 @@ def _run_incremental_audit(
         if prev is None:
             # Repo not seen before — add to audit queue
             new.append(repo.name)
+        elif retained is not None and retained.get(repo.name) != (
+            repo.full_name,
+            curr_pushed,
+        ):
+            changed.append(repo.name)
         elif prev.get("pushed_at") != curr_pushed:
             # pushed_at changed — new commits since last run
             changed.append(repo.name)
@@ -1807,6 +1974,18 @@ def _run_incremental_audit(
     )
 
     if not needs_audit:
+        if _private_notion_run(args):
+            context = build_baseline_context_from_args(
+                args,
+                scoring_profile=scoring_profile_name,
+                portfolio_baseline_size=len(repos),
+            )
+            if not _ensure_partial_run_baseline_compatible(
+                existing_report_data, context
+            ):
+                raise ValueError(
+                    "Private incremental export requires a compatible baseline."
+                )
         effective_watch_plan = watch_plan or argparse.Namespace(
             mode="incremental",
             reason="manual-incremental-run",
@@ -1831,9 +2010,13 @@ def _run_incremental_audit(
             existing_report_path=existing_report_path,
             existing_report_data=existing_report_data,
             watch_state_override=watch_state,
+            **_export_scope(args, repos, errors),
         )
         return
 
+    from copy import copy
+
+    args = copy(args)
     args.repos = needs_audit
     effective_watch_plan = watch_plan or argparse.Namespace(
         mode="incremental",
@@ -1851,6 +2034,7 @@ def _run_incremental_audit(
         existing_report_path=existing_report_path,
         existing_report_data=existing_report_data,
         watch_plan=effective_watch_plan,
+        incremental_refresh=True,
         latest_trusted_baseline=latest_trusted_baseline,
     )
 

@@ -10,6 +10,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from uuid import UUID
 from urllib.parse import urlencode
 
 from github_repo_auditor.notion_client import (
@@ -70,11 +71,13 @@ def _query_existing_event_keys(
     events_db_id: str,
     token: str,
     version: str,
+    destinations: dict[str, str] | None = None,
 ) -> set[str]:
     """Query every existing audit event key or fail closed."""
     keys: set[str] = set()
     start_cursor = None
 
+    seen: set[str] = set()
     while True:
         body: dict = {
             "filter": {
@@ -101,22 +104,57 @@ def _query_existing_event_keys(
             raise RuntimeError(
                 "existing-event enumeration returned invalid JSON"
             ) from exc
-        if not isinstance(data, dict) or not isinstance(data.get("results", []), list):
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
             raise RuntimeError("existing-event enumeration returned an invalid page")
         for page in data.get("results", []):
             props = page.get("properties", {})
             ek = props.get("Event Key", {})
             rt = ek.get("rich_text", [])
+            if destinations is not None and (
+                not rt or page.get("archived") or page.get("in_trash")
+            ):
+                raise RuntimeError("Unverifiable existing event")
             if rt:
-                keys.add(rt[0].get("text", {}).get("content", ""))
+                key = "".join(
+                    part.get("plain_text", part.get("text", {}).get("content", ""))
+                    for part in rt
+                )
+                if destinations is not None and not key.strip():
+                    raise RuntimeError("Missing event key")
+                if destinations is not None and key in destinations:
+                    if key in keys:
+                        raise RuntimeError("Duplicate existing event")
+                    link = props.get("Local Project") or {}
+                    relation = link.get("relation")
+                    if (
+                        link.get("has_more", False) is not False
+                        or not isinstance(relation, list)
+                        or len(relation) != 1
+                    ):
+                        raise RuntimeError("Existing event destination is ambiguous")
+                    try:
+                        if UUID(relation[0]["id"]) != UUID(destinations[key]):
+                            raise RuntimeError("Existing event destination changed")
+                    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                        raise RuntimeError("Unverifiable event destination") from exc
+                keys.add(key)
 
-        if not data.get("has_more"):
+        if type(data.get("has_more")) is not bool:
+            raise RuntimeError("Invalid event continuation")
+        if not data["has_more"]:
+            if data.get("next_cursor") is not None:
+                raise RuntimeError("Contradictory event continuation")
             break
         start_cursor = data.get("next_cursor")
-        if not isinstance(start_cursor, str) or not start_cursor:
+        if (
+            not isinstance(start_cursor, str)
+            or not start_cursor.strip()
+            or start_cursor in seen
+        ):
             raise RuntimeError(
                 "existing-event enumeration was partial: has_more without next_cursor"
             )
+        seen.add(start_cursor)
         time.sleep(REQUEST_DELAY)
 
     return keys
@@ -165,14 +203,8 @@ def _create_event_page(
     return None
 
 
-def _update_project_fields(
-    project_id: str,
-    audit_data: dict,
-    token: str,
-    version: str,
-) -> bool:
-    """Update derived audit fields on a control tower project page."""
-    properties = {
+def _project_properties(audit_data: dict) -> dict:
+    return {
         "Audit Grade": _select_value(audit_data.get("grade", "F")),
         "Audit Score": {"number": round(audit_data.get("overall_score", 0), 3)},
         "Audit Interest": {"number": round(audit_data.get("interest_score", 0), 3)},
@@ -180,6 +212,44 @@ def _update_project_fields(
         "Audit Date": {"date": {"start": audit_data.get("date", "")}},
     }
 
+
+def _confirmed_project(event: dict, token: str, version: str) -> bool:
+    """A matching event alone cannot prove that its project PATCH succeeded."""
+    project = event["localProjectId"]
+    response = _notion_request("GET", f"/pages/{project}", token, version)
+    if response is None or response.status_code != 200:
+        return False
+    try:
+        page = response.json()
+        if (
+            UUID(page["id"]) != UUID(project)
+            or page.get("archived") is not False
+            or page.get("in_trash") is not False
+        ):
+            return False
+        actual = page["properties"]
+        expected = _project_properties(_extract_audit_data(event))
+        for key, prop in expected.items():
+            kind, value = next(iter(prop.items()))
+            observed = actual[key][kind]
+            if kind == "number":
+                if type(observed) not in (int, float) or observed != value:
+                    return False
+            elif any(observed[k] != v for k, v in value.items()):
+                return False
+        return True
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return False
+
+
+def _update_project_fields(
+    project_id: str,
+    audit_data: dict,
+    token: str,
+    version: str,
+) -> bool:
+    """Update derived audit fields on a control tower project page."""
+    properties = _project_properties(audit_data)
     resp = _notion_request(
         "PATCH", f"/pages/{project_id}", token, version, {"properties": properties}
     )
@@ -196,18 +266,31 @@ def _update_project_fields(
 def sync_notion_events(
     events_path: Path,
     config_dir: Path = Path("config"),
+    *,
+    event_payload: str | None = None,
+    selection=None,
+    connection: tuple[str, dict] | None = None,
 ) -> dict:
     """Push audit events. Errors count failed creates and failed project updates.
 
     A created event still counts as created when its project update fails.
     Callers must check errors even when created plus deduped covers the export.
     """
-    token = get_notion_token()
+    from github_repo_auditor.notion_export import private_export_requested
+    from github_repo_auditor.private_identity import IdentityError
+
+    events = None
+    if selection is not None or private_export_requested():
+        if selection is None or event_payload is None:
+            raise IdentityError("Private sync requires a checked event batch.")
+        events = selection.checked_events(event_payload)
+
+    token = get_notion_token() if connection is None else connection[0]
     if not token:
         print("  NOTION_TOKEN not set. Skipping Notion sync.", file=sys.stderr)
         return {"skipped": True, "reason": "no token"}
 
-    config = _load_notion_config(config_dir)
+    config = _load_notion_config(config_dir) if connection is None else connection[1]
     if not config:
         return {"skipped": True, "reason": "no config"}
 
@@ -218,14 +301,18 @@ def sync_notion_events(
         print("  events_database_id not set in notion-config.json", file=sys.stderr)
         return {"skipped": True, "reason": "no events_database_id"}
 
-    # Load events
-    try:
-        data = json.loads(events_path.read_text())
-    except (json.JSONDecodeError, OSError) as exc:
-        print(f"  Failed to read events file: {exc}", file=sys.stderr)
-        return {"skipped": True, "reason": str(exc)}
+    if events is None:
+        try:
+            batch = json.loads(
+                events_path.read_text() if event_payload is None else event_payload
+            )
+            if batch.get("private_selection"):
+                raise IdentityError("Private sync requires a checked event batch.")
+            events = batch["events"]
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"  Failed to read events file: {exc}", file=sys.stderr)
+            return {"skipped": True, "reason": str(exc)}
 
-    events = data.get("events", [])
     if not events:
         print("  No events to sync.", file=sys.stderr)
         return {"created": 0, "deduped": 0, "updated_projects": 0, "errors": 0}
@@ -233,7 +320,12 @@ def sync_notion_events(
     # Query existing event keys for dedup
     print("  Querying existing audit events...", file=sys.stderr)
     try:
-        existing_keys = _query_existing_event_keys(events_db_id, token, version)
+        destinations = (
+            {e["eventKey"]: e["localProjectId"] for e in events} if selection else None
+        )
+        existing_keys = _query_existing_event_keys(
+            events_db_id, token, version, destinations
+        )
     except RuntimeError as exc:
         print(f"  Refusing Notion creates: {exc}", file=sys.stderr)
         return {
@@ -250,6 +342,18 @@ def sync_notion_events(
     deduped = 0
     errors = 0
     updated_projects = 0
+
+    if selection is not None:
+        for event in events:
+            if event["eventKey"] in existing_keys:
+                if not _confirmed_project(event, token, version):
+                    return {
+                        "created": 0,
+                        "deduped": 0,
+                        "updated_projects": 0,
+                        "errors": 1,
+                    }
+                time.sleep(REQUEST_DELAY)
 
     # Only a confirmed create can supply a subsequent project update.
     created_events: list[dict] = []
@@ -340,6 +444,12 @@ def sync_campaign_actions(
     """Create or update managed Notion action and campaign records."""
     if not apply:
         return [], {}, []
+
+    from github_repo_auditor.notion_export import private_export_requested
+    from github_repo_auditor.private_identity import IdentityError
+
+    if private_export_requested():
+        raise IdentityError("Private campaigns require destination preflight.")
 
     token = get_notion_token()
     if not token:

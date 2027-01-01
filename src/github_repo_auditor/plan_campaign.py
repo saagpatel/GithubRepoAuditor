@@ -710,6 +710,12 @@ def dispatch_action(
         enable_dependabot                     → (False, "handler not yet implemented")
       pending_human_action                    → (False, "manual review required")
     """
+    from github_repo_auditor.notion_export import private_export_requested
+    from github_repo_auditor.private_identity import IdentityError
+
+    if not dry_run and private_export_requested():
+        raise IdentityError("Private ledger campaigns require destination preflight.")
+
     from github_repo_auditor.repo_improver import (
         apply_metadata_updates,
         apply_readme_updates,
