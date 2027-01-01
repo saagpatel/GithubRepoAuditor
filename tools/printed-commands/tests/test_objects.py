@@ -129,6 +129,32 @@ class ObjectTests(ToolTestCase):
             self.assertEqual(self.words("a.js", f'x = {{command: "uvx", args: ["old", "new"]\n    {more}}}'), [], more)
         self.assertEqual(self.words("a.py", 'command = "uvx"\nargs = ["foo"]\n(x)\n[y]\n-z'), [["uvx", "foo"]])
 
+    def test_tables_end_whatever_ends_the_line(self):
+        for header in ("[b]", "[[b]]", "[b] # x", '["b"]'):
+            self.assertEqual(self.words("a.toml", f'[a]\r\ncommand="uvx"\r\n{header}\r\nargs=["foo"]\r\n'), [], header)
+        self.assertEqual(self.words("a.toml", '[a]\r\ncommand="uvx"\r\nargs=["foo"]\r\n'), [["uvx", "foo"]])
+
+    def test_what_a_colon_means(self):
+        for head in ("if args:", "while args:", "for args in y:", "with x as args:", "case args:", "elif not args:"):
+            self.assertEqual(self.words("a.py", f'command = "uvx"\n{head} value = ["foo"]'), [], head)
+        for text in ('command = "uvx";\nswitch (x) { case args: value = ["foo"] }', 'command = "uvx"\nx = a ? b : args = ["foo"]', 'x = {command: "uvx", y: a ? args : ["foo"]}'):
+            self.assertEqual(self.words("a.js", text), [], text)
+        for text in ('private readonly command: string = "uvx";\nprivate readonly args: string[] = ["foo"];', 'export const command: string = "uvx"\nexport const args: string[] = ["foo"]'):
+            self.assertEqual(self.words("a.js", text), [["uvx", "foo"]], text)
+        self.assertEqual(self.words("a.js", 'x = {command:"uvx", enabled://, args:["old"],\ntrue, args:["foo"]}'), [["uvx", "foo"]])
+
+    def test_a_type_after_a_value(self):
+        for more in ("as const", "as string[]", "as readonly string[]", "satisfies string[] | undefined", "as Array<string>"):
+            self.assertEqual(self.words("a.js", f'x = {{command: "uvx" as string, args: ["foo"] {more}}}'), [["uvx", "foo"]], more)
+        for more in ("as string + more", "as string || more", "as string && more", "as string ? a : b", '"as"', "as", "as string - 1"):
+            self.assertEqual(self.words("a.js", f'x = {{command: "uvx" {more}, args: ["foo"]}}'), [], more)
+        self.assertEqual(self.words("a.py", 'x = {"command": "uvx" "as", "args": ["foo"]}'), [])
+
+    def test_quotes_at_the_end_of_a_long_text(self):
+        for value in ('"""foo""""', '"""foo"""""', "'''foo''''", "'''foo'''''", '""""foo"""', '""""""', '"""\n"""', '"""a\\""""', "'''\n\n'''"):
+            text = f'command = "uvx"\nargs = [{value}, "x"]'
+            self.assertEqual(self.words("a.toml", text), [["uvx", *tomllib.loads(text)["args"]]], value)
+
     def test_is_shell(self):
         for words, want in ((["bash", "-c", "x"], True), (["/bin/sh", "-lc"], True), (["sh", "-e", "-c", "x"], True), (["bash", "x.sh"], False), ([], False), (["uvx", "-c"], False)):
             self.assertEqual(is_shell(words), want, words)

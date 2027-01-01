@@ -16,7 +16,7 @@ _PYTHON = re.compile(r"[\w./~-]{0,200}python[\d.]*")
 WORTH = re.compile(rf"""command|entrypoint|["']{_LAUNCHER}["']""")  # without one of these there is nothing to find
 END = re.compile(r"^(?:---|\.\.\.)(?=\s|$)[^\n]*|^[ \t]*(?:`{3}|~{3})[^\n]*", re.M)  # of a YAML document or a fenced block
 _NAMES = r"""(?:[\w. \t-]|"(?:[^"\\\n]|\\.)*+"|'[^'\n]*+')++"""
-HEADER = re.compile(rf"(?:\[{_NAMES}\]|\[\[{_NAMES}\]\])[ \t]*(?:#.*)?$", re.M)  # [table] and [[table]] in TOML
+HEADER = re.compile(rf"(?:\[{_NAMES}\]|\[\[{_NAMES}\]\])[ \t\r]*(?:#.*)?$", re.M)  # [table] and [[table]] in TOML
 
 
 def is_shell(words: Sequence[str]) -> bool:
@@ -121,11 +121,11 @@ _TOKENS = {
         _MARK, _OTHER, _SEP, r"(?P<word>(?:[\w.@+-]|/(?![/*]))+)",
     ),
     "toml": (
-        r"(?P<skip>[ \t\r]+)", r"(?P<line>\n)", r"(?P<note>\#[^\n]*)", rf"(?P<text>{_LONG}|'{{3}}(?:[^']|'(?!''))*+'{{3}}|{_DOUBLE}|'[^'\n]*+')",
+        r"(?P<skip>[ \t\r]+)", r"(?P<line>\n)", r"(?P<note>\#[^\n]*)", rf"(?P<text>{_LONG}\"{{0,2}}|'{{3}}(?:[^']|'(?!''))*+'{{3,5}}|{_DOUBLE}|'[^'\n]*+')",
         _MARK, _OTHER, _SEP, r"(?P<word>[\w./@+-]+)",
     ),
     "code": (
-        r"(?P<skip>[ \t\r\f]+|\\\n)", r"(?P<line>\n)", rf"(?P<note>(?<!:)//[^\n]*|(?<![^\s,\[({{;])\#[^\n]*|{_SLASH_NOTE})",
+        r"(?P<skip>[ \t\r\f]+|\\\n)", r"(?P<line>\n)", rf"(?P<note>//[^\n]*|(?<![^\s,\[({{;])\#[^\n]*|{_SLASH_NOTE})",
         rf"(?P<text>(?:\b[rRbBfFuU]{{1,2}}|\$?@|@?\$)?(?:{_LONG}|{_LONG_SINGLE}|{_DOUBLE}|'(?:[^'\\\n]|\\.)*+')|(?<![/\\'\"])`(?:[^`\\]|\\[\s\S])*+`)",
         _MARK, _OTHER, _SEP, r"(?P<word>(?:[\w$.@~-]|/(?![/*]))+)",
     ),
@@ -260,6 +260,7 @@ class _Group:
 
 _SEPARATORS = (":", "=", ":=")
 _CODE = ("code", "python")
+_DECLARES = ("-", "const", "let", "var", "val", "export", "declare", "public", "private", "protected", "internal", "static", "readonly", "final", "override", "pub", "mut")
 _NULL = ("null", "Null", "NULL", "~", "None", "undefined")
 
 
@@ -282,9 +283,24 @@ def _path(parts: Sequence[Token]) -> Tuple[str, ...]:
     return tuple(names) if len(names) == dots + 1 else ()
 
 
+def _typed(parts: list) -> bool:
+    """`VALUE as TYPE` in TypeScript, and nothing after the type."""
+    if len(parts) < 3 or not isinstance(parts[1], Token) or parts[1].kind != "word" or parts[1].value not in ("as", "satisfies"):
+        return False
+    before = None
+    for part in parts[2:]:
+        if isinstance(part, Token):
+            if part.kind == "other" and (part.value not in ("|", "&", "<", ">") or (before and before.value == part.value and before.pos + 1 == part.pos)):
+                return False  # an operator: + or ||
+            if part.kind in _SEPARATORS or (part.kind == "word" and part.value[0] in "-/"):
+                return False
+        before = part if isinstance(part, Token) else None
+    return True
+
+
 def _value(parts: list, kind: str) -> Value:
-    if kind in _CODE and len(parts) > 1 and isinstance(parts[1], Token) and parts[1].value in ("as", "satisfies"):
-        parts = parts[:1]  # a type in TypeScript
+    if kind == "code" and _typed(parts):
+        parts = parts[:1]
     if not parts:
         return Value("null")
     one = parts[0]
@@ -344,8 +360,7 @@ class _Reader:
             group.items.append(parts[0] if kinds in (["text"], ["word"]) else None)
             return
         at = next((i for i, kind in enumerate(kinds) if kind in _SEPARATORS), -1)
-        typed = self.kind in _CODE and len(parts) > at + 2 and isinstance(parts[at + 2], Token) and parts[at + 2].value in ("as", "satisfies")
-        if not typed:  # more follows the list, such as [::-1]
+        if not (self.kind == "code" and _typed(parts[at + 1 :])):  # more follows the list, such as [::-1]
             self.finds.vague.update(part.pos for part in parts[:-1] if isinstance(part, _Group))
         if at < 1 or kinds[at - 1] not in ("text", "word"):
             return
@@ -361,7 +376,9 @@ class _Reader:
             return  # a."command", a field of something else
         if name not in KEYS:
             return
-        if mark == ":" and "=" in kinds[at:]:  # name: type = value
+        if mark == ":" and at > 1 and not all(kind == "word" and part.value in _DECLARES for kind, part in zip(kinds[: at - 1], parts)):
+            return  # `if args:` and the like
+        if mark == ":" and self.kind != "json" and "=" in kinds[at:]:  # name: type = value
             at, mark = kinds.index("=", at), "="
         if self.kind == "any" and not group.mark and mark == ":" and by != "," and not found:
             return  # a line of YAML, which lists.py reads
