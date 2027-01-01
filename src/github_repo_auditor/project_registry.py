@@ -40,6 +40,7 @@ from github_repo_auditor.private_identity import (
     has_supp_prefix,
     private_identity,
 )
+from github_repo_auditor.strict_json import load_unique_json
 
 logger = logging.getLogger(__name__)
 
@@ -86,8 +87,10 @@ class SourceRead:
     path: Path | None = None
     reason: str = ""
     error: Exception | None = None
-    # Settings only: the source locations that are written down but cannot be used.
+    # Settings only: the source locations that are written down but cannot be used,
+    # and whether no settings file was ever made.
     unusable: tuple[str, ...] = ()
+    absent: bool = False
     # Stores only: when what was read last changed.
     changed: float | None = None
 
@@ -270,15 +273,16 @@ def _read_settings(config_path: Path | None) -> SourceRead:
 
     def not_read(reason: str, error: Exception) -> SourceRead:
         # A file that is there and cannot be honoured names no usable place, so
-        # no built-in one is read instead. An absent file names nothing at all.
-        absent = isinstance(error, FileNotFoundError)
-        unusable = () if absent else tuple(_LOCATED)
-        return SourceRead(NOT_READ, {}, config_path, reason, error, unusable)
+        # no built-in one is read instead.
+        return SourceRead(
+            NOT_READ, {}, config_path, reason, error, unusable=tuple(_LOCATED)
+        )
 
+    # An absent file names nothing at all.
+    if _never_made(config_path):
+        return SourceRead(NOT_READ, {}, config_path, "not there", absent=True)
     try:
-        data = json.loads(config_path.read_text())
-    except FileNotFoundError as exc:
-        return not_read("not there", exc)
+        data = load_unique_json(config_path.read_text(encoding="utf-8"))
     except OSError as exc:
         return not_read("cannot be opened", exc)
     except (ValueError, RecursionError) as exc:
@@ -297,6 +301,23 @@ def _read_settings(config_path: Path | None) -> SourceRead:
         if name in sources and not _usable_location(sources[name])
     )
     return SourceRead(COMPLETE, data, config_path, unusable=unusable)
+
+
+def _never_made(path: Path) -> bool:
+    """True only when the file, or a folder on the way to it, was never made.
+
+    A link that leads nowhere, or a folder that cannot be looked into, is there.
+    """
+    for entry in (path, *path.parents):
+        try:
+            entry.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        # The first entry found: the file itself, or the folder it would be under.
+        return entry != path and entry.is_dir()
+    return False
 
 
 def _usable_location(value: object) -> bool:
@@ -340,7 +361,7 @@ def _registry_policy(settings, selected):
             )
         )
 
-    if settings.path is None or isinstance(settings.error, FileNotFoundError):
+    if settings.path is None or settings.absent:
         return (
             dict(DEFAULT_OVERRIDES),
             [dict(s) for s in DEFAULT_SUPPLEMENTARY],

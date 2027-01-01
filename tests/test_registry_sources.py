@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -665,4 +666,126 @@ def test_the_age_comes_from_the_listing_that_was_read(world: World) -> None:
 
     assert registry["warnings"]["old_sources"][0].endswith(
         "memory last changed 2026-10-13"
+    )
+
+
+# ---- only a file that was never made is absent
+
+
+def _holds(raw: bytes):
+    return lambda path: path.write_bytes(raw)
+
+
+def _link_to_nowhere(path: Path) -> None:
+    path.unlink()
+    path.symlink_to(path.with_name("gone.json"))
+
+
+def _folder_in_its_place(path: Path) -> None:
+    path.unlink()
+    path.mkdir()
+
+
+def _folder_is_a_file(path: Path) -> None:
+    shutil.rmtree(path.parent)
+    path.parent.write_text("made up\n")
+
+
+def _folder_link_to_nowhere(path: Path) -> None:
+    shutil.rmtree(path.parent)
+    path.parent.symlink_to(path.parent.with_name("gone"))
+
+
+DAMAGED = {
+    "a link that leads nowhere": _link_to_nowhere,
+    "a folder in its place": _folder_in_its_place,
+    "its folder is a file": _folder_is_a_file,
+    "its folder link leads nowhere": _folder_link_to_nowhere,
+    "empty": _holds(b""),
+    "a byte order mark": _holds(b'\xef\xbb\xbf{"sources": {}}'),
+    "another encoding": _holds('{"sources": {}}'.encode("utf-16")),
+    "a list": _holds(b"[]"),
+    "null": _holds(b"null"),
+    "two source blocks": _holds(
+        b'{"sources": {"scoring_data_source_id": ""}, "sources": {}}'
+    ),
+    "one source named twice": _holds(
+        b'{"sources": {"scoring_data_source_id": "", '
+        b'"scoring_data_source_id": "built-in"}}'
+    ),
+    "one alias named twice": _holds(b'{"notion_title_aliases": {"a": "b", "a": "c"}}'),
+}
+
+
+def _assert_nothing_built_in(world: World) -> None:
+    chosen = registry_module.load_source_paths(world.settings)
+    assert chosen["notion_snapshot"] is None
+    assert chosen["memory_dir"] is None
+    assert chosen["scoring_data_source_id"] is None
+
+
+@pytest.mark.parametrize("spoil", DAMAGED.values(), ids=DAMAGED)
+def test_damaged_settings_choose_no_built_in_place(world: World, spoil) -> None:
+    query = _built_in_pages(world)
+    world.private_policy()
+    spoil(world.settings)
+
+    registry = world.publish()
+
+    _assert_not_proven(registry, "settings", EVERY)
+    for name in ("memory_dir", "notion_snapshot", "notion_scoring"):
+        assert _states(registry)[name] == NOT_READ
+    assert "built-in-page" not in json.dumps(registry)
+    query.assert_not_called()
+    _assert_nothing_built_in(world)
+
+
+@pytest.mark.parametrize("spoil", DAMAGED.values(), ids=DAMAGED)
+def test_damaged_settings_never_fall_back_to_the_public_policy(
+    world: World, spoil
+) -> None:
+    query = _built_in_pages(world)
+    spoil(world.settings)
+
+    with pytest.raises((OSError, ValueError)):
+        world.publish()
+    with pytest.raises((OSError, ValueError)):
+        registry_module.load_overrides_config(world.settings)
+    query.assert_not_called()
+
+
+@needs_permissions
+def test_a_settings_folder_that_cannot_be_looked_into_is_not_an_absent_file(
+    world: World,
+) -> None:
+    query = _built_in_pages(world)
+    world.private_policy()
+    world.settings.unlink()
+    world.settings.parent.chmod(0)
+    try:
+        registry = world.publish()
+        _assert_nothing_built_in(world)
+    finally:
+        world.settings.parent.chmod(0o700)
+
+    _assert_not_proven(registry, "settings", EVERY)
+    query.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "remove",
+    [Path.unlink, lambda path: shutil.rmtree(path.parent)],
+    ids=["no file", "no folder"],
+)
+def test_a_settings_file_that_was_never_made_names_nothing(
+    world: World, remove
+) -> None:
+    remove(world.settings)
+
+    chosen = registry_module.load_source_paths(world.settings)
+
+    assert chosen["settings"].reason == "not there"
+    assert chosen["notion_snapshot"] is not None
+    assert registry_module.load_overrides_config(world.settings)[0] == (
+        registry_module.DEFAULT_OVERRIDES
     )
