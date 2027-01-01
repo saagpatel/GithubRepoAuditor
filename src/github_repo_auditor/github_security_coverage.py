@@ -604,6 +604,11 @@ def _validate_provider_reason_domain(
                 and conditional_result == "invalid_prior"
             )
             or (
+                http_status == 304
+                and reason == "unexpected_not_modified"
+                and conditional_result == "malformed"
+            )
+            or (
                 http_status is not None
                 and http_status < 500
                 and http_status not in {200, 304, 401, 403, 404, 410, 429}
@@ -651,6 +656,7 @@ def _validate_provider_conditional_domain(
         valid = (
             (http_status == 200 and result == "malformed")
             or (http_status == 304 and requested and result == "invalid_prior")
+            or (http_status == 304 and result == "malformed")
             or (
                 reason is not None
                 and reason.startswith("unexpected_http_")
@@ -1545,12 +1551,22 @@ def _fetch_provider(
             prior_counts = prior.get("counts")
             # Only the first request carries the prior tag, so only its "not
             # modified" speaks for the prior receipt.
-            if (
-                not first_response
-                or not prior_etag
-                or prior.get("state") != "observed"
-                or not isinstance(prior_counts, dict)
-            ):
+            if not first_response or not prior_etag:
+                # No request asked for a conditional answer here: a later page never
+                # carries the tag, and a first request without a prior tag sent none.
+                return (
+                    _provider_result(
+                        provider,
+                        state="malformed",
+                        http_status=304,
+                        reason="unexpected_not_modified",
+                        observed_at=now_iso,
+                        conditional_request=bool(prior_etag),
+                        conditional_result="malformed",
+                    ),
+                    False,
+                )
+            if prior.get("state") != "observed" or not isinstance(prior_counts, dict):
                 return (
                     _provider_result(
                         provider,
