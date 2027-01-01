@@ -103,13 +103,18 @@ def _has_preflight_issues(preflight_summary: dict) -> bool:
 
 def write_json_report(report: AuditReport, output_dir: Path) -> Path:
     """Write the full audit report as JSON."""
+    # Encode the report before anything on disk changes, and write that exact text:
+    # a bad number or a failed encoding then never reaches the previous report.
+    encoded = json.dumps(
+        _sanitize_for_json(report.to_dict()), indent=2, allow_nan=False
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     path = _file_path(
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
 
     with open(path, "w") as f:
-        json.dump(_sanitize_for_json(report.to_dict()), f, indent=2)
+        f.write(encoded)
 
     return path
 
