@@ -121,6 +121,25 @@ class ProbeTests(ToolTestCase):
         self.assert_found("a.yml", "s:\r\n  command: uvx\r\n  args:\r\n    - checkseal==9.0\r\n", "checkseal==9.0")
         self.assert_found("a.toml", '[a]\r\ncommand="uvx"\r\nargs=["ccq"]\r\n[b]\r\ncommand="npx"\r\n[c]\r\nargs=["checkseal==9.0"]\r\n', "ccq")
 
+    def test_empty_and_split_settings(self):
+        """The words of the commands found, each with its line."""
+        def found(path, text):
+            return [(u.line, u.words or u.text) for u in extract_units(path, text)]
+
+        real = "  c:\n    command: [uvx, foo]\n"
+        for key in ("command: []", "entrypoint: []", "entrypoint: []\n    command: []", 'entrypoint: ""\n    command: []', "command: []\n    args: []"):
+            self.assertEqual([w for _, w in found("a.yml", f"services:\n  a:\n    {key}\n{real}") if "foo" in w and isinstance(w, list)], [["uvx", "foo"]], key)
+        self.assertEqual(found("a.yml", "entrypoint: [/bin/sh, -c]\ncommand: '\"uvx foo==9.0\"'"), [(2, "command: '\"uvx foo==9.0\"'")])
+        self.assertEqual(found("a.yml", 'entrypoint: npx\ncommand: "@scope/pkg@1.0"'), [(1, ["npx", "@scope/pkg@1.0"])])
+        self.assertEqual(found("a.yml", "entrypoint: uvx\ncommand: '\"foo\" [a] #b c.'"), [(1, ["uvx", "foo", "[a]", "#b", "c."])])
+        for text, line in (('FROM a\nENTRYPOINT ["uvx"]\nCMD ["foo", \\\n  "x"]', 2), ('CMD [ \\\n "foo", "x"]\nENTRYPOINT ["uvx" \\\n ]', 3)):
+            self.assertIn((line, ["uvx", "foo", "x"]), found("Dockerfile", text))
+        for table in ('[servers."@scope/other"]', "[servers.'a/b']", '[[servers."a\\"]b"]]', "[servers.two]"):
+            self.assertEqual([w for _, w in found("a.toml", f'[servers.one]\ncommand = "uvx"\n{table}\nargs = ["foo"]') if "foo" in w], [], table)
+        cell = json.dumps({"cells": [{"cell_type": "code", "source": ["!uvx ", "foo", "==9.0\n", "\n", "!pip ", "install x"]}]}, indent=1)
+        at = {n: next(i for i, ln in enumerate(cell.split("\n"), 1) if n in ln) for n in ("uvx", "pip")}
+        self.assertEqual(found("a.ipynb", cell), [(at["uvx"], "uvx foo==9.0"), (at["pip"], "pip install x")])
+
     def test_table_headers_and_documents_end_an_entry(self):
         self.assert_found("a.toml", '[a]\ncommand = "uvx"\n[c] # other\nargs = ["checkseal==9.0"]')
         self.assert_found("a.yml", "command: uvx\n---\nargs: [checkseal==9.0]\n")

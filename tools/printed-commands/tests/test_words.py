@@ -4,7 +4,7 @@ from __future__ import annotations
 import unittest
 
 from support import ToolTestCase
-from words import is_placeholder, strip_trailing_punct, tokenize
+from words import is_placeholder, split_words, strip_trailing_punct, tokenize
 
 
 class WordTests(ToolTestCase):
@@ -29,6 +29,12 @@ class WordTests(ToolTestCase):
                 self.assertEqual(tokenize(text)[0], want)
         for word, want in (("foo.", "foo"), ("foo**", "foo"), ("foo*", "foo"), ("==1.*", "==1.*"), ("..", ".."), ("foo”", "foo")):
             self.assertEqual(strip_trailing_punct(word), want)
+
+    def test_split_words(self):
+        for text, want in (
+            ("@a/b@1.0 x", ["@a/b@1.0", "x"]), ('"a b" c.', ["a b", "c."]), ("a 'b c'd \\'e\\' ''", ["a", "b cd", "'e'", ""]), ('a="x \\"y\\"" [z] #1', ['a=x "y"', "[z]", "#1"]), ("", []), ("  ", []),
+        ):
+            self.assertEqual(split_words(text), want)
 
 
 if __name__ == "__main__":

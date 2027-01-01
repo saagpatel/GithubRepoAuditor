@@ -10,7 +10,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
-from words import tokenize
+from words import split_words
 
 JSON_SUFFIXES = {".json", ".jsonl", ".ndjson", ".webmanifest"}
 HTML_SUFFIXES = {".html", ".htm", ".xhtml", ".vue", ".svelte", ".astro"}
@@ -69,7 +69,7 @@ _KEY = re.compile(
 )
 # What the walk from one key to its partner steps over: strings, comments, brackets, and where an entry ends.
 _STEP = re.compile(
-    rf"""^[ \t]*\[\[?[\w."' -]+\]\]?[ \t]*(?:\#.*)?$|^[ \t]*(?:```|~~~)|^(?:---|\.\.\.)(?=\s|$)[^\n]*|{_STR}|{_COMMENT}|[\[{{(]|[\]}})]""", re.MULTILINE
+    rf"""^[ \t]*\[\[?(?:[\w. \t-]|{_STR})+\]\]?[ \t]*(?:\#.*)?$|^[ \t]*(?:```|~~~)|^(?:---|\.\.\.)(?=\s|$)[^\n]*|{_STR}|{_COMMENT}|[\[{{(]|[\]}})]""", re.MULTILINE
 )
 _ARGS_BARE = re.compile(
     rf"""\[\s*(?:(?:["'][\w./~-]{{0,200}}python[\d.]*["']|sys\.executable)\s*,\s*["']-m["']\s*,\s*|["'](?:CMD|sudo)["']\s*,\s*)?["'](?P<cmd>(?:[\w.~-]{{0,80}}/){{0,20}}(?:uvx?|npx|npm|pnpm|pnpx|bunx?|yarn|pipx|pip[\d.]*|mcp-audits?))["']\s*,(?P<args>{_LIST_BODY})\]""",
@@ -152,7 +152,7 @@ def _commented(text: str, m: re.Match) -> bool:
 
 
 def is_shell(words: Sequence[str]) -> bool:
-    return re.fullmatch(r"(?:\S*/)?(?:ba|z|da)?sh", words[0]) is not None and any(re.fullmatch(r"-[a-z]*c", w) for w in words[1:3])
+    return bool(words) and re.fullmatch(r"(?:\S*/)?(?:ba|z|da)?sh", words[0]) is not None and any(re.fullmatch(r"-[a-z]*c", w) for w in words[1:3])
 
 
 def _object_pairs(text: str, plain: bool, json_text: bool, used: set) -> Iterator[Tuple[int, List[str]]]:
@@ -274,16 +274,17 @@ def _yaml_pairs(text: str, used: set, spent: set) -> Iterator[Tuple[int, List[st
         if found is None:
             found = _yaml_sibling(lines, at, m.group("lead"), -1, m.group("key"))
         args = _yaml_value(lines, found, col) if found is not None else None
+        texts: list = []
         if m.group("key") == "entrypoint":  # here a plain text is split into words, as a shell does
             texts = [k for k in (at, found) if k is not None and re.match(r"[^\s\[#&!*|>]", _YAML_KEY.match(lines[k]).group("value") or "")]
             if found is None and texts:
                 continue
             if args is not None:
-                words = tokenize(words[0])[0] if at in texts else words
-                args = tokenize(args[0])[0] if found in texts else args
-                spent.update(k + 1 for k in texts)
-        if is_shell([*words, *(args or [])]):
-            continue
+                words = split_words(words[0]) if at in texts else words
+                args = split_words(args[0]) if found in texts else args
+        if is_shell([*words, *(args or [])]) or not (words or args):
+            continue  # the text after -c is read where it stands
+        spent.update(k + 1 for k in texts)
         if args is None and (len(words) < 2 or found is not None):
             continue  # one word without arguments, or arguments that cannot be read
         if args and len(words) == 1 and re.search(r"\s", words[0]):
@@ -776,7 +777,17 @@ def _notebook_units(text: str) -> Optional[List[Unit]]:
     starts = line_starts(text)
     units: List[Unit] = []
     for kind, source in zip(kinds, _cell_sources(text)):
-        lines = [Line(line_of(starts, pos), part) for pos, string in source for part in string.removesuffix("\n").split("\n")]
+        parts: List[Tuple[int, List[str]]] = []  # a line may be spread over several strings
+        for pos, string in source:
+            first, *more = string.split("\n")
+            if parts and parts[-1][1] != [""]:
+                parts[-1][1].append(first)
+            else:
+                parts[-1:] = [(line_of(starts, pos), [first])]
+            parts.extend((line_of(starts, pos), [part]) for part in more)
+        lines = [Line(no, "".join(part)) for no, part in parts]
+        if lines and not lines[-1].text:
+            lines.pop()
         if not lines:
             continue
         if kind == "markdown":
@@ -836,7 +847,7 @@ def extract_units(path: str, text: str) -> List[Unit]:
     elif suffix in SHELL_SUFFIXES | _RECIPE_SUFFIXES or name in SHELL_NAMES | _RECIPE_NAMES or "dockerfile" in name:
         lines = _shell_lines(path, text)
         if "dockerfile" in name:
-            lines = docker_lists(lines)
+            lines = docker_lists(join_continuations(lines, docker=True))
         texts = yaml_quotes(yaml_text(lines)) if suffix in YAML_SUFFIXES else toml_text(lines) if suffix == ".toml" else lines
         windows = _WINDOWS_SUFFIXES.get(suffix)
         joined = join_continuations(texts, mark=windows) if windows else join_continuations(texts, docker="dockerfile" in name)

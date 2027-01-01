@@ -103,6 +103,18 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
     return toks, i
 
 
+_WORD = re.compile(r"""(?:[^\s"'\\]|\\.|"(?:[^"\\]|\\.)*+"|'[^']*+')+""")
+_QUOTED_PART = re.compile(r""""((?:[^"\\]|\\.)*+)"|'([^']*+)'|\\(.)""")
+
+
+def split_words(s: str) -> List[str]:
+    """Every word of a text that is a command and nothing else, without its quotes."""
+    def plain(m: re.Match) -> str:
+        return re.sub(r'\\(["\\$`])', r"\1", m.group(1)) if m.group(1) is not None else m.group(2) if m.group(2) is not None else m.group(3)
+
+    return [_QUOTED_PART.sub(plain, word) for word in _WORD.findall(s)]
+
+
 def strip_trailing_punct(tok: str) -> str:
     if len(tok) > 2 and tok.endswith("**"):
         tok = tok[:-2]  # bold text in Markdown
