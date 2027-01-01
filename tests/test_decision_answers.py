@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
+import select
+from contextlib import ExitStack
 import stat
 import subprocess
 import sys
@@ -14,6 +17,8 @@ import pytest
 
 from github_repo_auditor.decision_answers import (
     AnswersError,
+    Withdrawal,
+    withdraw_answer,
     load_answers,
     main,
     record_answer,
@@ -45,12 +50,38 @@ def with_alerts(entry: dict, **listed: dict[int, str]) -> dict:
     return entry
 
 
+def reviewed(row: dict, report: Path) -> Withdrawal:
+    return Withdrawal(
+        row["decision_fingerprint"],
+        row["decision_key"],
+        row["answer"]["answer_id"],
+        row["answer"]["outcome"],
+        "sha256:" + hashlib.sha256(report.read_bytes()).hexdigest(),
+    )
+
+
+def published(digest: dict, answers: Path) -> dict:
+    return build_decision_digest(
+        _truth_at(
+            10,
+            with_alerts(_entry("a", 10), **ONE, secret_scanning={7: "open", 2: "open"}),
+        ),
+        previous_digest=digest,
+        answers=load_answers(answers)[0],
+        answers_state="read",
+    )
+
+
 def give(
     outcome: str, digest: dict, answers: Path, hours: float, field="decision_queue"
 ) -> str:
     """Answer the first question of a digest."""
     report = answers.parent.with_name("digest.json")
     report.write_text(json.dumps(digest))
+    if outcome == "withdraw":
+        return withdraw_answer(
+            reviewed(digest[field][0], report), digest_path=report, answers_path=answers
+        )
     return record_answer(
         outcome,
         digest[field][0]["decision_fingerprint"],
@@ -131,12 +162,15 @@ def test_the_file_is_private_and_holds_no_names(answers: Path, digest: dict) -> 
 def test_undo_and_a_new_answer_take_the_place_of_the_old_one(
     answers: Path, digest: dict
 ) -> None:
-    assert "no answer" in give("undo", digest, answers, 8)
+    with pytest.raises(AnswersError):
+        give("undo", digest, answers, 8)
     give("reject", digest, answers, 8)
     give("defer", digest, answers, 9)
     ((_, entry),) = load_answers(answers)[0].items()
     assert entry["outcome"] == "defer"
-    assert "Taken back" in give("undo", digest, answers, 10)
+    assert "Taken back" in give(
+        "withdraw", published(digest, answers), answers, 10, "answered_decisions"
+    )
     assert load_answers(answers) == ({}, "read")
 
 
@@ -222,12 +256,13 @@ def test_a_damaged_file_counts_as_no_answer_and_is_not_overwritten(
 ) -> None:
     assert load_answers(answers) == ({}, "none")
     give("reject", digest, answers, 8)
+    shown = published(digest, answers)
     for damage in damaged_files(answers.read_text()):
         answers.write_bytes(damage)
         assert load_answers(answers) == ({}, "damaged"), damage[:200]
-        for outcome in ("defer", "undo"):
+        for outcome in ("defer", "withdraw"):
             with pytest.raises(AnswersError, match="is damaged"):
-                give(outcome, digest, answers, 9)
+                give(outcome, shown, answers, 9, "answered_decisions")
         assert answers.read_bytes() == damage
 
 
@@ -295,3 +330,227 @@ def test_the_usual_place_is_outside_every_repository(
     assert main(["defer", question, "--digest", str(report)]) == 0
     usual = tmp_path / ".local/share/github-repo-auditor/decision-answers.json"
     assert load_answers(usual)[1] == "read"
+
+
+def test_undo_preserves_answers_omitted_from_the_digest(answers: Path) -> None:
+    first = build_decision_digest(_truth_at(0, with_alerts(_entry("a", 0), **ONE)))
+    give("reject", first, answers, 1)
+    old = build_decision_digest(
+        _truth_at(2, with_alerts(_entry("a", 2), **ONE)),
+        previous_digest=first,
+        answers=load_answers(answers)[0],
+        answers_state="read",
+    )
+    both = build_decision_digest(
+        _truth_at(3, *(with_alerts(_entry(n, 3), **ONE) for n in "ab")),
+        previous_digest=old,
+        answers=load_answers(answers)[0],
+        answers_state="read",
+    )
+    give("defer", both, answers, 4)
+    saved, _ = load_answers(answers)
+    assert len(saved) == 2
+    del saved[old["answered_decisions"][0]["decision_key"]]
+
+    assert "Taken back" in give("withdraw", old, answers, 5, field="answered_decisions")
+    assert load_answers(answers) == (saved, "read")
+    unchanged = answers.read_bytes()
+    assert "no answer" in give("withdraw", old, answers, 6, field="answered_decisions")
+    assert answers.read_bytes() == unchanged
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["duplicate", "same_fingerprint", "same_key", "bad_key", "bad_fingerprint"],
+)
+def test_undo_refuses_ambiguous_or_malformed_target(
+    answers: Path, digest: dict, invalid: str
+) -> None:
+    give("reject", digest, answers, 1)
+    unchanged = answers.read_bytes()
+    digest = published(digest, answers)
+    row = digest["answered_decisions"][0]
+    if invalid == "duplicate":
+        digest["decision_queue"] = [dict(row)]
+    elif invalid == "same_fingerprint":
+        digest["decision_queue"] = [dict(row, decision_key="sha256:" + "0" * 64)]
+    elif invalid == "same_key":
+        digest["decision_queue"] = [
+            dict(row, decision_fingerprint="sha256:" + "0" * 64)
+        ]
+    elif invalid == "bad_key":
+        row["decision_key"] = "invalid"
+    else:
+        row["decision_fingerprint"] = "invalid"
+    with pytest.raises(AnswersError):
+        give("withdraw", digest, answers, 2, "answered_decisions")
+    assert answers.read_bytes() == unchanged
+
+
+def test_undo_cannot_be_redirected_to_another_stored_key(answers: Path) -> None:
+    both = build_decision_digest(
+        _truth_at(0, *(with_alerts(_entry(n, 0), **ONE) for n in "ab"))
+    )
+    give("accept", both, answers, 1)
+    both["decision_queue"].reverse()
+    give("reject", both, answers, 2)
+    unchanged = answers.read_bytes()
+    both = build_decision_digest(
+        _truth_at(3, *(with_alerts(_entry(n, 3), **ONE) for n in "ab")),
+        previous_digest=both,
+        answers=load_answers(answers)[0],
+        answers_state="read",
+    )
+    target, other = both["answered_decisions"]
+    both["answered_decisions"] = [target | {"decision_key": other["decision_key"]}]
+    with pytest.raises(AnswersError):
+        give("withdraw", both, answers, 3, "answered_decisions")
+    assert answers.read_bytes() == unchanged
+
+
+def withdrawal_command(digest: dict, answers: Path) -> list[str]:
+    path = answers.parent.with_name("reviewed.json")
+    path.write_text(json.dumps(digest))
+    request = reviewed(digest["answered_decisions"][0], path)
+    return [
+        "withdraw",
+        request.fingerprint,
+        "--expect",
+        request.key,
+        request.answer_id,
+        request.outcome,
+        request.digest_id,
+        "--digest",
+        str(path),
+        "--answers",
+        str(answers),
+    ]
+
+
+@pytest.mark.parametrize(
+    "replacement,hour", [("accept", 1), ("reject", 2), ("defer", 2)]
+)
+def test_stale_withdrawal_preserves_replacement(
+    answers: Path, digest: dict, replacement: str, hour: int
+) -> None:
+    give("reject", digest, answers, 1)
+    cmd = withdrawal_command(published(digest, answers), answers)
+    give(replacement, digest, answers, hour)
+    before = answers.read_bytes()
+    assert main(cmd) == 2
+    assert answers.read_bytes() == before
+
+
+def test_cli_requires_reviewed_snapshot(answers: Path, digest: dict) -> None:
+    give("reject", digest, answers, 1)
+    before = answers.read_bytes()
+    shown = published(digest, answers)
+    cmd = withdrawal_command(shown, answers)
+    for invalid in (
+        ["undo", cmd[1], *cmd[7:]],
+        cmd[:2] + cmd[7:],
+        cmd + cmd[2:7],
+        cmd + cmd[7:9],
+        cmd + cmd[9:],
+        ["accept", *cmd[1:]],
+    ):
+        assert main(invalid) == 2
+        assert answers.read_bytes() == before
+    for index in (1, 3, 4, 5, 6):
+        altered = cmd.copy()
+        altered[index] = "accept" if index == 5 else "sha256:" + "0" * 64
+        assert main(altered) == 2
+        assert answers.read_bytes() == before
+    path = Path(cmd[8])
+    raw = path.read_bytes()
+    path.write_bytes(raw + b"\n")
+    assert main(cmd) == 2
+    assert answers.read_bytes() == before
+    path.write_bytes(raw)
+    assert main(cmd) == 0
+    assert load_answers(answers) == ({}, "read")
+    empty = answers.stat().st_ino
+    assert main(cmd) == 0
+    assert answers.stat().st_ino == empty
+
+
+@pytest.mark.parametrize(
+    "change", ["outcome", "time", "id", "withheld", "state", "malformed"]
+)
+def test_even_a_matching_digest_hash_cannot_authorize_inconsistent_content(
+    answers: Path, digest: dict, change: str
+) -> None:
+    give("reject", digest, answers, 1)
+    before = answers.read_bytes()
+    shown = published(digest, answers)
+    row = shown["answered_decisions"][0]
+    if change == "outcome":
+        row["answer"]["outcome"] = "accept"
+    elif change == "time":
+        row["answer"]["answered_at"] = START.isoformat()
+    elif change == "id":
+        row["answer"]["answer_id"] = "sha256:" + "0" * 64
+    elif change == "withheld":
+        shown["withheld_decisions"].append(dict(row))
+    elif change == "state":
+        shown["answers_state"] = "damaged"
+    else:
+        shown["decision_queue"] = None
+    assert main(withdrawal_command(shown, answers)) == 2
+    assert answers.read_bytes() == before
+
+
+@pytest.mark.parametrize("changed", ["report", "answer"])
+def test_queued_withdrawal_checks_after_lock(
+    answers: Path, digest: dict, changed: str
+) -> None:
+    from github_repo_auditor import decision_answers as module
+
+    give("reject", digest, answers, 1)
+    cmd = withdrawal_command(published(digest, answers), answers)
+    # Signal at the actual flock call, without replacing the lock.
+    script = """import fcntl,sys
+from github_repo_auditor.decision_answers import main
+lock=fcntl.flock
+def waiting(*args):
+    print("waiting",flush=True)
+    return lock(*args)
+fcntl.flock=waiting
+sys.exit(main(sys.argv[1:]))
+"""
+    with ExitStack() as cleanup:
+        with module._only_writer(answers):
+            child = cleanup.enter_context(
+                subprocess.Popen(
+                    [sys.executable, "-c", script, *cmd],
+                    stdout=subprocess.PIPE,
+                    text=True,
+                )
+            )
+            assert child.stdout and select.select([child.stdout], [], [], 10)[0]
+            assert child.stdout.readline().strip() == "waiting"
+            if changed == "report":
+                report = Path(cmd[cmd.index("--digest") + 1])
+                report.write_bytes(report.read_bytes() + b"\n")
+            else:
+                entries = load_answers(answers)[0]
+                entries[cmd[3]]["outcome"] = "accept"
+                module._write(answers, entries)
+            before = answers.read_bytes()
+        assert child.wait(timeout=10) == 2
+    assert answers.read_bytes() == before
+
+
+def test_duplicate_json_keys_block_withdrawal(answers: Path, digest: dict) -> None:
+    give("reject", digest, answers, 1)
+    cmd = withdrawal_command(published(digest, answers), answers)
+    path = Path(cmd[8])
+    original = path.read_bytes()
+    saved = answers.read_bytes()
+    path.write_bytes(b'{"answers_state":"none",' + original[1:])
+    cmd[6] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    assert main(cmd) == 2 and answers.read_bytes() == saved
+    cmd = withdrawal_command(published(digest, answers), answers)
+    damaged = b'{"answers":{},' + saved[1:]
+    answers.write_bytes(damaged)
+    assert main(cmd) == 2 and answers.read_bytes() == damaged

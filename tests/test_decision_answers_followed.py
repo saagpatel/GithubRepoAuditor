@@ -18,7 +18,7 @@ from github_repo_auditor.portfolio_decision_queue import (
     render_decision_digest_markdown,
 )
 from github_repo_auditor.portfolio_decision_queue import main as render_digest
-from tests.test_decision_answers import ONE, damaged_files, give, with_alerts
+from tests.test_decision_answers import ONE, damaged_files, give, reviewed, with_alerts
 from tests.test_portfolio_decision_chain import (
     CHECKS,
     COUNT,
@@ -295,8 +295,8 @@ def test_undo_and_a_new_answer_take_the_place_of_the_old_one(days: Days) -> None
     days.check(**ONE)
     days.answer("reject")
     days.check(**ONE)
-    assert "Taken back" in days.answer("undo", "answered_decisions")
-    assert "no answer" in days.answer("undo", "answered_decisions")
+    assert "Taken back" in days.answer("withdraw", "answered_decisions")
+    assert "no answer" in days.answer("withdraw", "answered_decisions")
     days.check(**ONE)
     assert days.where == "decision"
     days.answer("reject")
@@ -438,13 +438,33 @@ def test_random_answers_change_nothing_but_the_list(tmp_path: Path) -> None:
                 if alerts is None or rng.random() > chance:
                     continue
                 outcome = rng.choice(("accept", "defer", "reject", "undo"))
-                record_answer(
-                    outcome,
-                    row["decision_fingerprint"],
-                    digest_path=report,
-                    answers_path=answers,
-                    now=datetime.fromisoformat(_at(hours)),
-                )
+                if outcome == "undo":
+                    if row not in digest["answered_decisions"]:
+                        continue
+                    request = reviewed(row, report)
+                    current = load_answers(answers)[0].get(request.key)
+                    if (
+                        current
+                        and decision_answers._answer_id(current) != request.answer_id
+                    ):
+                        with pytest.raises(
+                            decision_answers.AnswersError, match="changed"
+                        ):
+                            decision_answers.withdraw_answer(
+                                request, digest_path=report, answers_path=answers
+                            )
+                        continue
+                    decision_answers.withdraw_answer(
+                        request, digest_path=report, answers_path=answers
+                    )
+                else:
+                    record_answer(
+                        outcome,
+                        row["decision_fingerprint"],
+                        digest_path=report,
+                        answers_path=answers,
+                        now=datetime.fromisoformat(_at(hours)),
+                    )
                 given[row["project"]] = {
                     check: {alert["number"] for alert in alerts[check]}
                     if outcome != "undo"
