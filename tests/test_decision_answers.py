@@ -295,3 +295,72 @@ def test_the_usual_place_is_outside_every_repository(
     assert main(["defer", question, "--digest", str(report)]) == 0
     usual = tmp_path / ".local/share/github-repo-auditor/decision-answers.json"
     assert load_answers(usual)[1] == "read"
+
+
+def test_undo_preserves_answers_omitted_from_the_digest(answers: Path) -> None:
+    first = build_decision_digest(_truth_at(0, with_alerts(_entry("a", 0), **ONE)))
+    give("reject", first, answers, 1)
+    old = build_decision_digest(
+        _truth_at(2, with_alerts(_entry("a", 2), **ONE)),
+        previous_digest=first,
+        answers=load_answers(answers)[0],
+        answers_state="read",
+    )
+    both = build_decision_digest(
+        _truth_at(3, *(with_alerts(_entry(n, 3), **ONE) for n in "ab")),
+        previous_digest=old,
+        answers=load_answers(answers)[0],
+        answers_state="read",
+    )
+    give("defer", both, answers, 4)
+    saved, _ = load_answers(answers)
+    assert len(saved) == 2
+    del saved[old["answered_decisions"][0]["decision_key"]]
+
+    assert "Taken back" in give("undo", old, answers, 5, field="answered_decisions")
+    assert load_answers(answers) == (saved, "read")
+    unchanged = answers.read_bytes()
+    assert "no answer" in give("undo", old, answers, 6, field="answered_decisions")
+    assert answers.read_bytes() == unchanged
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["duplicate", "same_fingerprint", "same_key", "bad_key", "bad_fingerprint"],
+)
+def test_undo_refuses_ambiguous_or_malformed_target(
+    answers: Path, digest: dict, invalid: str
+) -> None:
+    give("reject", digest, answers, 1)
+    unchanged = answers.read_bytes()
+    row = digest["decision_queue"][0]
+    if invalid == "duplicate":
+        digest["answered_decisions"] = [dict(row)]
+    elif invalid == "same_fingerprint":
+        digest["answered_decisions"] = [dict(row, decision_key="sha256:" + "0" * 64)]
+    elif invalid == "same_key":
+        digest["answered_decisions"] = [
+            dict(row, decision_fingerprint="sha256:" + "0" * 64)
+        ]
+    elif invalid == "bad_key":
+        row["decision_key"] = "invalid"
+    else:
+        row["decision_fingerprint"] = "invalid"
+    with pytest.raises(AnswersError):
+        give("undo", digest, answers, 2)
+    assert answers.read_bytes() == unchanged
+
+
+def test_undo_cannot_be_redirected_to_another_stored_key(answers: Path) -> None:
+    both = build_decision_digest(
+        _truth_at(0, *(with_alerts(_entry(n, 0), **ONE) for n in "ab"))
+    )
+    give("accept", both, answers, 1)
+    both["decision_queue"].reverse()
+    give("reject", both, answers, 2)
+    unchanged = answers.read_bytes()
+    target, other = both["decision_queue"]
+    both["decision_queue"] = [target | {"decision_key": other["decision_key"]}]
+    with pytest.raises(AnswersError):
+        give("undo", both, answers, 3)
+    assert answers.read_bytes() == unchanged
