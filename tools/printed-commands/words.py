@@ -46,6 +46,10 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
         while j < n:
             ch = s[j]
             if q:
+                if q == "'" and s.startswith("'\\''", j):  # how a shell writes a quote inside single quotes
+                    buf.append("'")
+                    j += 4
+                    continue
                 if ch == q:
                     q = None
                 elif ch == "\\" and q == '"' and s[j + 1 : j + 2] in ('"', "\\", "$", "`"):

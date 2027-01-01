@@ -23,7 +23,7 @@ class WordTests(ToolTestCase):
     def test_quotes_and_marks(self):
         for text, want in (
             ("a '' b", ["a", "", "b"]), ('a "C:\\new" b', ["a", "C:\\new", "b"]), ('a "x \\"y\\"" b', ["a", 'x "y"', "b"]), ("foo==4.2.0. Then b", ["foo==4.2.0"]), ('a "x." b', ["a", "x.", "b"]),
-            ("a b\\<4 c\\&d e", ["a", "b<4", "c&d", "e"]), ("a C:\\x\\y b", ["a", "C:\\x\\y", "b"]), ('a b">=9.0" c', ["a", "b>=9.0", "c"]), ("a @x/y@'1.2' c", ["a", "@x/y@1.2", "c"]), ('a b" c "d"', ["a", "b"]), ('a b"+"c', ["a", "b"]), ('a b"]', ["a", "b"]), ("a }", ["a"]), ("a */", ["a"]), ("a ..", ["a", ".."]), ("a 2>x", ["a"]), ("a <NAME> b", ["a", "<NAME>", "b"]), ("a (b)", ["a"]), ("a `", ["a"]),
+            ("a b\\<4 c\\&d e", ["a", "b<4", "c&d", "e"]), ("a C:\\x\\y b", ["a", "C:\\x\\y", "b"]), ('a b">=9.0" c', ["a", "b>=9.0", "c"]), ("a @x/y@'1.2' c", ["a", "@x/y@1.2", "c"]), ('a b" c "d"', ["a", "b"]), ('a b"+"c', ["a", "b"]), ('a b"]', ["a", "b"]), ("a 'it'\\''s b' c", ["a", "it's b", "c"]), ("a }", ["a"]), ("a */", ["a"]), ("a ..", ["a", ".."]), ("a 2>x", ["a"]), ("a <NAME> b", ["a", "<NAME>", "b"]), ("a (b)", ["a"]), ("a `", ["a"]),
         ):
             with self.subTest(text):
                 self.assertEqual(tokenize(text)[0], want)

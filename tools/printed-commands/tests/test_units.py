@@ -182,6 +182,92 @@ class ProbeTests(ToolTestCase):
         text = 'print(\n    "First\\n"\n    "uvx a\\n"\n    "pip "\n    "install b\\nuvx "\n    "c and "\n    "uvx d"\n)\n'
         self.assertEqual([(u.line, u.text, u.marks) for u in extract_units("a.py", text)], [(3, "uvx a", ()), (4, "pip install b", ((4, 5),)), (5, "uvx c and uvx d", ((4, 6), (10, 7)))])
 
+    def lists(self, path: str, text: str):
+        return [(u.line, u.words) for u in extract_units(path, text) if u.words]
+
+    def texts(self, path: str, text: str):
+        return [(u.line, " ".join(u.text.split()).strip("` ")) for u in extract_units(path, text) if not u.words]
+
+    def test_a_used_line_takes_nothing_else_with_it(self):
+        pair = "entrypoint: uvx{}command: foo==1"
+        for path, text, line in (
+            ("a.html", f"<pre>{pair.format(chr(10))}</pre><p>Or run <code>uvx bar</code></p>", 2), ("a.html", f"<pre>{pair.format('<br>')}</pre><pre>uvx bar</pre>", 1), ("a.md", f"<pre>{pair.format('<br>')}</pre>\n\nOr `uvx bar`", 3),
+            ("a.ipynb", json.dumps({"cells": [{"cell_type": "markdown", "source": "```yaml\n" + pair.format("\n") + "\n```\nOr `uvx bar`"}]}), 1),
+        ):
+            with self.subTest(text):
+                self.assertEqual([w for _, w in self.lists(path, text)], [["uvx", "foo==1"]])
+                self.assertEqual([(n, "uvx bar" in s) for n, s in self.texts(path, text)], [(line, True)])
+
+    def test_empty_arguments(self):
+        self.assertEqual(self.lists("a.yml", "s:\n  command: uvx foo\n  args: []"), [])
+        for after in ("", "\n", "  # none\n", "\n  next: 1\n", "\n# c\n\nt:\n  x: 1\n"):
+            self.assertEqual(self.lists("a.yml", f"s:\n  command: [uvx, foo]\n  args:{after}"), [(2, ["uvx", "foo"])], after)
+        for items in ("  - foo", "    - foo"):
+            self.assertEqual(self.lists("a.yml", f"s:\n  command: uvx\n  args:\n{items}"), [(2, ["uvx", "foo"])])
+
+    def test_strings_in_single_quotes(self):
+        for args in ("\n  - foo\n  - 'it''s \\ok'", " ['foo', 'it''s \\ok']"):
+            self.assertEqual(self.lists("a.yml", f"command: uvx\nargs:{args}"), [(1, ["uvx", "foo", "it's \\ok"])])
+        self.assertEqual(self.lists("a.toml", "command = 'uvx'\nargs = ['foo', 'C:\\dir\\']"), [(1, ["uvx", "foo", "C:\\dir\\"])])
+        self.assertEqual(self.lists("a.py", "run(['uvx', 'it\\'s', 'foo'])"), [(1, ["uvx", "it's", "foo"])])
+
+    def test_a_text_on_several_lines_is_no_structure(self):
+        for inside in ('args = ["bar"]', "[section]", "```", "see :)"):
+            self.assertEqual(self.lists("a.toml", f'[a]\ncommand = "uvx"\nd = """\n{inside}\n"""\nargs = ["foo"]'), [(2, ["uvx", "foo"])], inside)
+            self.assertEqual(self.lists("a.yml", f"command: uvx\ndescription: |\n  {inside}\nargs: [foo]"), [(1, ["uvx", "foo"])], inside)
+
+    def test_every_kind_of_item_in_a_list_of_lines(self):
+        for item, want in (("|\n    a\n    b", "a\nb"), (">-\n    a\n    b", "a b"), ("&p a", "a"), ("!!str 3", "3")):
+            self.assertEqual(self.lists("a.yml", f"command: uvx\nargs:\n  - foo\n  - {item}\n  - z"), [(1, ["uvx", "foo", want, "z"])], item)
+
+    def test_which_files_are_dockerfiles(self):
+        for path in ("Dockerfile", "Dockerfile.dev", "web.dockerfile", "web-Dockerfile", "Containerfile"):
+            self.assertEqual(self.lists(path, 'ENTRYPOINT ["uvx"]\nCMD ["foo"]'), [(1, ["uvx", "foo"])], path)
+        self.assertEqual(self.texts("test_dockerfile.py", 'x = ("uvx "\n  "foo")'), [(1, "uvx foo")])
+        self.assertEqual([u.floor for u in extract_units("dockerfile-guide.md", "mcp-audit reads files")], [1])
+
+    def test_continued_lines_in_a_dockerfile(self):
+        self.assertEqual(self.texts("Dockerfile", "RUN pip install \\\n\n  # why\n  foo"), [(1, "RUN pip install foo")])
+        self.assertEqual(self.texts("Dockerfile", "# syntax=x\n# escape=`\nFROM a\nRUN dir C:\\\nRUN pip install `\n  foo"), [(5, "RUN pip install foo")])
+        self.assertEqual(self.lists("Dockerfile", '# escape=`\nCMD ["uvx", `\n "foo"]'), [(2, ["uvx", "foo"])])
+
+    def test_marks_say_where_the_text_of_a_later_line_begins(self):
+        def starts(path, text):
+            return [[(ln, u.text[pos:].split()[0]) for pos, ln in u.marks] for u in extract_units(path, text)]
+
+        self.assertEqual(starts("Dockerfile", "RUN apt-get update && \\\n  pip install foo"), [[(2, "pip")]])
+        self.assertEqual(starts("a.yml", "run: >\n  echo a &&\n  uvx foo"), [[(3, "uvx")]])
+        self.assertEqual(starts("a.md", "Use `a\nb` and `uvx foo`"), [[(2, "b`")]])
+        self.assertEqual(starts("a.sh", 'bash -c "uvx \\"a\\" \\\n uvx \\"b\\""'), [[(2, "uvx")]])
+        self.assertEqual(starts("a.py", 'x = "a " + \\\n  "uvx foo"'), [[(2, "uvx")]])
+        self.assertEqual(starts("a.sh", "# uvx \\\n#   foo"), [[(2, "foo")]])
+
+    def test_a_fence_is_no_code_span(self):
+        text = "```sh\ntrue\n```\nRun `uvx\nfoo`."
+        self.assertEqual(self.texts("a.md", text), [(4, "Run `uvx foo`.")])
+        self.assertEqual(self.texts("a.md", "- ~~~\n  uvx a\n  ~~~\n\n`uvx\nb`"), [(2, "uvx a"), (5, "uvx b")])
+        self.assertEqual(self.texts("a.md", "A lone ` mark\n\n`uvx b`"), [(3, "uvx b")])
+
+    def test_what_prints_a_line_break(self):
+        for path, text, want in (
+            ("a.sh", "pip install --target 'C:\\new' foo", ["pip install --target 'C:\\new' foo"]), ("a.sh", 'pip install --target "C:\\new" foo', ['pip install --target "C:\\new" foo']),
+            ("a.sh", "printf 'x\\nuvx foo\\n'", ["uvx foo"]), ("a.sh", "x=$'a\\nuvx foo'", ["uvx foo'"]), ("a.yml", 'run: "x\\nuvx foo"', ['uvx foo"']), ("a.yml", "run: uvx --directory 'C:\\new' foo", ["run: uvx --directory 'C:\\new' foo"]),
+            ("a.toml", 'x = "a\\nuvx foo"', ['uvx foo"']), ("a.toml", "x = 'uvx -d C:\\new foo'", ["x = 'uvx -d C:\\new foo'"]), ("a.tape", 'Type "a\\nuvx foo"', ['uvx foo"']),
+        ):
+            self.assertEqual([s for _, s in self.texts(path, text)], want, text)
+
+    def test_long_values_and_comments_between_the_keys(self):
+        long = "x" * 9000
+        for text in (f'{{"command":"uvx","env":{{"A":"{long}"}},"args":["foo"]}}', f'{{"command":"uvx","args":["foo","{long}"]}}', f'{{"args":["foo","{long}"],"command":"uvx"}}'):
+            for path in ("a.json", "a.js"):
+                self.assertEqual([w[:2] for _, w in self.lists(path, text)], [["uvx", "foo"]])
+        self.assertEqual(self.lists("a.toml", 'command = [ # why\n  "uvx", "foo"]'), [(1, ["uvx", "foo"])])
+
+    def test_an_open_fence_inside_a_comment(self):
+        for text in ("<!-- a\n```\nb -->\nmcp-audit reads", "<!--\n```\n-->\n\nmcp-audit reads\n"):
+            self.assertEqual([(u.text, u.floor) for u in extract_units("a.md", text)], [("mcp-audit reads", 1)])
+        self.assertEqual(self.texts("a.md", "<!-- x --> `uvx a`\n```\n<!--\nuvx b\n```"), [(1, "uvx a"), (4, "uvx b")])
+
     def test_a_line_break_written_as_an_entity(self):
         text = 'line&#10;break\n\n{"command":"uvx","args":["foo"]}'
         for path in ("a.html", "a.md"):
