@@ -30,6 +30,7 @@ _KEY = re.compile(
 )
 _QUOTED = re.compile(r""""(?:[^"\\]|\\[\s\S])*+"|'(?:''|[^'])*+'""")
 _BLOCK = re.compile(r"[|>][-+\d]*(?=\s|$)")
+_HEADING = re.compile(r"#{1,6}[ \t]")
 _REST = re.compile(r"[ \t]*(?:(?<=\s)#[^\n]*)?$", re.M)  # nothing more on this line
 
 
@@ -72,6 +73,7 @@ class _Lines:
         self.text, self.finds, self.depth, self.whole = text, finds, depth, whole  # whole: a YAML file, not a page
         self.lines, self.starts = text.split("\n"), line_starts(text)
         self.open: List[_Mapping] = []  # the mappings around this line
+        self.fenced = False  # in a page: inside a block of code
         self.lost = 0  # how many tokens were read for brackets that nothing closes
 
     def indent(self, i: int) -> int:
@@ -210,7 +212,7 @@ class _Lines:
         self.inner(start, self.stop(last))
         if value in ("null", "Null", "NULL", "~"):
             return Value("null"), last + 1
-        good = value[:1] not in tuple("]},*|>%@`") and value[-1:] != ","
+        good = value[:1] not in tuple("]},*|>%@`") and (self.whole or value[-1:] != ",")
         return Value("text" if good else "odd", [value], lines=range(i + 1, last + 2)), last + 1
 
     # ------------------------------------------------ lines
@@ -225,11 +227,17 @@ class _Lines:
         if k >= 0 and pos <= ranges[k][1]:
             return i + 1  # inside an object that is read already
         if line[col] == "#":
+            if not self.whole and not self.fenced and _HEADING.match(line) and (i == 0 or not self.lines[i - 1].strip()):
+                self.leave(-1)
             if self.whole:
                 self.finds.nested(line, self.starts[i], self.depth, note=True)
             return i + 1
         if END.match(line) or (not self.whole and HEADER.match(line, col)):
             self.leave(-1)
+            self.fenced = self.fenced != (line[col] in "`~")
+            if self.whole and line[col] == "-":  # a value may follow the mark
+                start = len(line) - len(line[3:].lstrip())
+                return self.value(i, self.starts[i] + start, -1)[1]
             return i + 1
         dashes = []
         while pos < stop and self.text[pos] == "-" and (pos + 1 == stop or self.text[pos + 1] in " \t"):

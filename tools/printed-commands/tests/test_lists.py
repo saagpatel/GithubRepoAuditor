@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+import tomllib
 import unittest
 
 from support import ToolTestCase
@@ -268,6 +269,41 @@ class ListTests(ToolTestCase):
             ("a.json", '{"command": ['), ("a.toml", "command = [\n"), ("a.py", "command = (\n"), ("a.md", "command: ({[`\n"), ("a.js", "command /* `\n"),
         ):
             self.assertLess(seconds(path, part * 20_000), 8, part)
+
+    def test_comments_right_after_a_word(self):
+        for before in ("true", "1", "x", "x.y", '"z"', "[]", "f()"):
+            for path in ("a.js", "a.json"):
+                self.assertEqual(self.words(path, f'{{"command":"uvx", "enabled":{before}/*, "args":["old"], */, "args":["foo"]}}'), [["uvx", "foo"]], before)
+                self.assertEqual(self.words(path, f'{{"command":"uvx", "enabled":{before}//, "args":["old"],\n, "args":["foo"]}}'), [["uvx", "foo"]], before)
+        self.assertEqual(self.words("a.md", '{command: "uvx", /* args: ["old"], */ args: ["foo"]} and src/*.py, lib/*/x'), [["uvx", "foo"]])
+
+    def test_a_value_that_goes_on_in_the_next_line(self):
+        for more in ("[1:]", "+ more", "- more", ".copy()", "if a else b", "% x", "or b", "(x)", "* 2", "in b", "is b"):
+            self.assertEqual(self.words("a.py", f'x = {{"command": "uvx", "args": ["old", "new"]\n    {more}}}'), [], more)
+            self.assertEqual(self.words("a.py", f'f(command="uvx", args=["old", "new"]\n    {more})'), [], more)
+        for more in ("[1]", "+ more", ".concat(more)", "|| b", "? a : b", "(x)"):
+            self.assertEqual(self.words("a.js", f'x = {{command: "uvx", args: ["old", "new"]\n    {more}}}'), [], more)
+        self.assertEqual(self.words("a.py", 'command = "uvx"\nargs = ["foo"]\n(x)\n[y]\n-z'), [["uvx", "foo"]])
+
+    def test_variables_and_sections_of_a_page(self):
+        for text in ('```js\nx({command: runner, args: ["foo"]})\n```', 'x = {command: runner, args: ["foo"]}', 'command = runner\nargs = ["foo"]', "## A\ncommand: uvx\n\n## B\nargs: [foo]", '## A\ncommand = "uvx"\n\n## B\nargs = ["foo"]'):
+            self.assertEqual(self.words("a.md", text), [], text)
+        for text in ("```yaml\ncommand: uvx\n\n# why\nargs: [foo]\n```", '```toml\ncommand = "uvx"\n\n# why\nargs = ["foo"]\n```', "```\n```\n\n# A\n\n```yaml\ncommand: uvx\n\n# why\nargs: [foo]\n```", '```js\nx({\n  command: "uvx",\n\n# a\n  args: ["foo"]})\n```'):
+            self.assertEqual(self.words("a.md", text), [["uvx", "foo"]], text)
+
+        self.assertEqual(self.words("a.md", 'Write {command: npx, args: ["foo"]}'), [["npx", "foo"]])
+
+    def test_what_stands_on_the_line_of_a_document_mark(self):
+        for text in ("--- {command: uvx, args: [foo]}", "---  # why\ncommand: uvx\nargs: [foo]", "--- # {\n{command: uvx, args: [foo]}", "---\n--- {command: uvx,\n args: [foo]}\n...", "--- !!map {command: uvx, args: [foo]}", "--- |\n  {\"command\": \"uvx\", \"args\": [\"foo\"]}"):
+            self.assertEqual(self.words("a.yml", text), [["uvx", "foo"]], text)
+        self.assertEqual(self.words("a.yml", "command: uvx\n--- text\nargs: [foo]"), [])
+
+    def test_line_breaks_and_commas_in_a_value(self):
+        self.assertEqual(self.words("a.yml", "command: uvx\nargs:\n- pkg\n- --separator=,"), [["uvx", "pkg", "--separator=,"]])
+        for body in ("a\\\n\n   b", "a\\  \n b", "a\\\\\n b", "\na\n b\\\n", "a\\\n\\\n  b"):
+            text = f'command = "uvx"\nargs = ["""{body}"""]'
+            self.assertEqual(self.words("a.toml", text), [["uvx", tomllib.loads(text)["args"][0]]], body)
+        self.assertEqual(self.words("a.py", 'x(command="uvx", args=["""a\\\n  b"""])'), [["uvx", "a  b"]])
 
     def test_is_shell(self):
         for words, want in ((["bash", "-c", "x"], True), (["/bin/sh", "-lc"], True), (["sh", "-e", "-c", "x"], True), (["bash", "x.sh"], False), ([], False), (["uvx", "-c"], False)):

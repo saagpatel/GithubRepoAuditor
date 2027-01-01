@@ -92,7 +92,7 @@ class Finds:
 # ---------------------------------------------------------------- tokens
 
 class Token(NamedTuple):
-    kind: str  # "text" in quotes, "word" without, "line", "end", "tick", "other", or the mark itself
+    kind: str  # "text" in quotes, "word" without, "line", "end", "head", "tick", "other", or the mark itself
     pos: int
     value: str = ""
 
@@ -107,16 +107,16 @@ _SEP = r"(?P<sep>:=|[:=])"
 _TOKENS = {
     "json": (
         r"(?P<skip>\s+)", rf"(?P<note>//[^\n]*|{_SLASH_NOTE})", rf"(?P<text>{_DOUBLE}|'(?:[^'\\\n]|\\.)*+')",
-        _MARK, _OTHER, _SEP, r"(?P<word>[\w./@+-]+)",
+        _MARK, _OTHER, _SEP, r"(?P<word>(?:[\w.@+-]|/(?![/*]))+)",
     ),
     "toml": (
         r"(?P<skip>[ \t\r]+)", r"(?P<line>\n)", r"(?P<note>\#[^\n]*)", rf"(?P<text>{_LONG}|'{{3}}(?:[^']|'(?!''))*+'{{3}}|{_DOUBLE}|'[^'\n]*+')",
         _MARK, _OTHER, _SEP, r"(?P<word>[\w./@+-]+)",
     ),
     "code": (
-        r"(?P<skip>[ \t\r\f]+|\\\n)", r"(?P<line>\n)", rf"(?P<note>(?<![\w.:$])//[^\n]*|(?<![^\s,\[({{;])\#[^\n]*|{_SLASH_NOTE})",
+        r"(?P<skip>[ \t\r\f]+|\\\n)", r"(?P<line>\n)", rf"(?P<note>(?<!:)//[^\n]*|(?<![^\s,\[({{;])\#[^\n]*|{_SLASH_NOTE})",
         rf"(?P<text>(?:\b[rRbBfFuU]{{1,2}}|\$?@|@?\$)?(?:{_LONG}|{_LONG_SINGLE}|{_DOUBLE}|'(?:[^'\\\n]|\\.)*+')|(?<![/\\'\"])`(?:[^`\\]|\\[\s\S])*+`)",
-        _MARK, _OTHER, _SEP, r"(?P<word>[\w$./@~-]+)",
+        _MARK, _OTHER, _SEP, r"(?P<word>(?:[\w$.@~-]|/(?![/*]))+)",
     ),
     "python": (
         r"(?P<skip>[ \t\r\f]+|\\\n)", r"(?P<line>\n)", r"(?P<note>\#[^\n]*)",
@@ -124,7 +124,8 @@ _TOKENS = {
         _MARK, _OTHER, _SEP, r"(?P<word>[\w$./@~-]+)",
     ),
     "any": (
-        r"(?P<skip>[ \t\r]+)", r"(?P<line>\n)", rf"(?P<end>{END.pattern})", r"(?P<note>(?<![^\s,\[({])(?:\#|//)[^\n]*)",
+        r"(?P<skip>[ \t\r]+)", r"(?P<line>\n)", rf"(?P<end>{END.pattern})", r"(?P<head>(?<=\n\n)\#{1,6}[ \t][^\n]*)",
+        r"(?P<note>(?<![^\s,\[({])(?:\#|//)[^\n]*|/\*(?=[\s*\w])(?:[^*]|\*(?!/)){0,2000}+\*/)",
         rf"(?P<text>(?<!\w)(?:{_LONG}|{_LONG_SINGLE}|{_DOUBLE}|'(?:''|[^'\\\n]|\\(?:(?!'\s*(?:[,\]}}\#\n]|$)).)?)*+'))", r"(?P<tick>`)",
         _MARK, _OTHER, _SEP, r"(?P<word>[\w./@+~-]+)",
     ),
@@ -137,6 +138,7 @@ _TOKENS = {
 _TOKEN = {kind: re.compile("|".join((*parts, r"(?P<odd>[\s\S])")), re.M) for kind, parts in _TOKENS.items()}
 
 _ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|u\{([0-9a-fA-F]{1,6})\}|(\n[ \t]*)|([\s\S]))")
+_JOINED = re.compile(r"(?<!\\)((?:\\\\)*)\\[ \t]*\n\s*")  # how TOML writes one line on several
 _LETTERS = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "0": "\0", '"': '"', "'": "'", "\\": "\\", "`": "`"}
 _MORE_LETTERS = {"/": "/", " ": " ", "e": "\x1b"}  # of JSON, YAML and TOML
 
@@ -148,7 +150,7 @@ def _unescape(body: str, kind: str) -> str:
         if code:
             return chr(int(code, 16)) if int(code, 16) < 0x110000 else m.group(0)
         if m.group(5) is not None:
-            return ""
+            return "" if kind == "yaml" else m.group(5)[1:]
         letter = m.group(6)
         return _LETTERS[letter] if letter in _LETTERS else _MORE_LETTERS.get(letter, m.group(0)) if kind in ("json", "yaml", "toml") else m.group(0)
 
@@ -177,7 +179,7 @@ def unquote(raw: str, kind: str = "json") -> Optional[str]:
         return body.replace("''", "'") if mark == "'" else _unescape(body, kind)
     if kind == "toml":
         body = body[1:] if body[:1] == "\n" and start == 3 else body
-        return body if mark == "'" else _unescape(body, kind)
+        return body if mark == "'" else _unescape(_JOINED.sub(r"\1", body), kind)
     if kind == "any" and mark == "'":
         return body.replace("''", "'").replace("\\'", "'")  # as YAML and as source code write a quote
     return body if "r" in prefix or "@" in prefix else _unescape(body, kind)
@@ -188,8 +190,10 @@ def _tokens(text: str, kind: str, finds: Finds, depth: int, start: int = 0) -> I
         group, pos, raw = m.lastgroup, m.start(), m.group(0)
         if group == "skip":
             continue
-        if group == "note":
+        if group in ("note", "head"):
             finds.nested(raw, pos, depth, note=True)
+            if group == "head":
+                yield Token("head", pos)
         elif group == "text":
             value = unquote(raw, kind)
             if "\n" in raw:
@@ -276,7 +280,10 @@ def _value(parts: list, kind: str) -> Value:
         return Value("list", [item.value for item in one.items if item], one.pos) if good else Value("odd", pos=one.pos)
     if one.kind == "word" and one.value in _NULL:
         return Value("null")
-    return Value("text", [one.value], one.pos) if one.kind == "text" or (one.kind == "word" and kind not in _CODE) else Value("odd", pos=one.pos)
+    # Only in YAML a word without quotes is a text; elsewhere it is a variable, a number or the like. A page may show either,
+    # and there the name of a known tool is taken for the tool.
+    plain = one.kind == "word" and (kind == "yaml" or (kind == "any" and re.fullmatch(_LAUNCHER, one.value) is not None))
+    return Value("text", [one.value], one.pos) if one.kind == "text" or plain else Value("odd", pos=one.pos)
 
 
 def _launched(items: Sequence[Optional[Token]]) -> Optional[List[str]]:
@@ -375,9 +382,13 @@ class _Reader:
             self.settle(group)
 
 
-def _goes_on(token: Token) -> bool:
-    """A line that starts like this carries on the entry of the line before."""
-    return token.kind in ("other", ",", *_SEPARATORS) or (token.kind == "word" and (token.value[0] == "." or token.value in ("if", "else", "or", "and", "as", "satisfies")))
+def _goes_on(token: Token, mark: str, kind: str) -> bool:
+    """A line that starts like this carries on the entry of the line before. `mark`: of the brackets around both."""
+    if kind in ("python", "toml"):
+        return mark != ""  # inside brackets only a comma ends an entry, and outside of them every line does
+    if token.kind == "word":
+        return token.value[0] in ".-/" or token.value in ("if", "else", "or", "and", "as", "satisfies")
+    return token.kind in ("other", ",", *_SEPARATORS) or (mark != "" and token.kind in ("[", "("))
 
 
 def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> List[Tuple[int, int]]:
@@ -387,6 +398,7 @@ def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> List[Tupl
     found.append(Token("line", len(text)))
     reader = _Reader(kind, finds)
     ranges: List[Tuple[int, int]] = []
+    fenced = False
     fresh, in_line = True, False  # whether a statement starts here; whether an entry stood in a code span
     skip, line = 0, 0  # where a table header ends; where this line begins
     for i, token in enumerate(found[:-1]):
@@ -403,10 +415,12 @@ def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> List[Tupl
                 continue
             last = "".join(_kinds(top.parts[-1:]))
             waits = last in _SEPARATORS and (top.mark != "" or last != ":")  # `def f():` is complete, and `key:` in {...} is not
-            if top.mark != "[" and not waits and not _goes_on(following):
+            if top.mark != "[" and not waits and not _goes_on(following, top.mark, kind):
                 reader.finish()
                 fresh = True
             continue
+        if token.kind == "head" and (top.mark or fenced):
+            continue  # a comment in code that stands in the page
         if fresh and not top.mark:
             fresh = False
             if kind in _CODE:
@@ -417,7 +431,8 @@ def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> List[Tupl
                 reader.settle(top)
                 skip = header.end()
                 continue
-        if token.kind == "end":
+        if token.kind in ("end", "head"):  # a new block or a new section
+            fenced = fenced != (token.value.strip()[:1] in ("`", "~"))
             reader.finish()
             reader.settle(top)
         elif token.kind == "tick" and not top.mark:
