@@ -366,7 +366,7 @@ def source_lines(lines: Sequence[Line]) -> List[Line]:
     return out
 
 
-_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*+(?:"|\\?$)|\\"')
+_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*+"?|\\"')
 
 
 def open_strings(text: str) -> str:
