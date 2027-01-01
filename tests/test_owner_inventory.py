@@ -251,7 +251,8 @@ def test_strict_flags(monkeypatch, flag, value):
 
 
 @pytest.mark.parametrize(
-    "kind", ["http", "redirect", "partial", "invalid", "empty", "valid"]
+    "kind",
+    ["http", "redirect", "padded", "duplicate", "partial", "invalid", "empty", "valid"],
 )
 def test_strict_languages(monkeypatch, kind):
     import requests
@@ -259,7 +260,12 @@ def test_strict_languages(monkeypatch, kind):
     client = GitHubClient()
     monkeypatch.setattr(client, "get_authenticated_user", lambda: "sample")
     monkeypatch.setattr(client, "_private_inventory", lambda: [_owner_row()])
-    payload = {"empty": {}, "invalid": {"Python": False}}.get(kind, {"Python": 42})
+    payload = {
+        "empty": {},
+        "invalid": {"Python": False},
+        "padded": {" Python": 2},
+        "duplicate": {"Python": 1, "python": 2},
+    }.get(kind, {"Python": 42})
     request = Mock(
         return_value=Mock(
             status_code=206 if kind == "partial" else 200,
@@ -297,6 +303,7 @@ def test_strict_languages(monkeypatch, kind):
         "blank",
         "duplicate",
         "bad_edge",
+        "primary",
         "topic",
         None,
     ],
@@ -321,6 +328,7 @@ def test_language_inventory(monkeypatch, fault):
         edges[0]["node"]["name"] = " " if fault == "blank" else "language1"
     if fault == "bad_edge":
         edges[0] = None
+    node["primaryLanguage"] = {"name": "other" if fault == "primary" else "language1"}
     if fault == "topic":
         node["repositoryTopics"]["pageInfo"]["hasNextPage"] = True
     post = Mock(return_value=Mock(status_code=200, json=lambda: page))

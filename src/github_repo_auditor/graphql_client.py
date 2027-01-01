@@ -97,6 +97,15 @@ def _validate_breakdowns(node: dict) -> None:
                 type(item.get("size")) is not int or item["size"] < 0
             ):
                 raise ValueError("Invalid GraphQL language size.")
+        if field == "languages" and node.get("primaryLanguage") is not None:
+            primary = node["primaryLanguage"]
+            if (
+                not isinstance(primary, dict)
+                or not isinstance(primary.get("name"), str)
+                or primary["name"]
+                not in {edge["node"]["name"] for edge in node[field][key]}
+            ):
+                raise ValueError("Invalid GraphQL primary language.")
 
 
 def bulk_fetch_repos(

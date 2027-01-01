@@ -1566,9 +1566,15 @@ class GitHubClient:
                         or any(
                             not isinstance(key, str)
                             or not key.strip()
+                            or key != key.strip()
                             or type(size) is not int
                             or size < 0
                             for key, size in languages.items()
+                        )
+                        or len({key.casefold() for key in languages}) != len(languages)
+                        or (
+                            repo_data.get("language") is not None
+                            and repo_data["language"] not in languages
                         )
                     ):
                         raise ValueError("Invalid private language response.")
