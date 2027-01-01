@@ -80,7 +80,7 @@ class LicenseTests(ToolTestCase):
                             if fits:
                                 self.assertEqual(agreed_license([read_license(info)]), name.replace("LicenseRef-MIT", "") or None)
                             else:
-                                self.assertRaises(Odd, agreed_license, [read_license(info)])
+                                self.assertRaises(Odd, lambda: agreed_license([read_license(info)]))
 
     def test_other_names_in_the_older_field(self):
         for name, classifier in (
@@ -93,7 +93,7 @@ class LicenseTests(ToolTestCase):
             ("see LICENSE", "MIT License"), (MIT_TEXT, "MIT License"), (notice, "Mozilla Public License 1.1 (MPL 1.1)"), (notice, "Mozilla Public License 2.0 (MPL 2.0)"), ("UNLICENSED\nAll rights reserved.", "The Unlicense (Unlicense)"), ("Boost Software License 2.0", "Boost Software License 1.0 (BSL-1.0)"),
             ("CC0 2.0", "CC0 1.0 Universal (CC0 1.0) Public Domain Dedication"), ("GPLv3+", "GNU General Public License v3 (GPLv3)"), ("MIT License", "BSD License"), ("Proprietary", "MIT License"), ("MIT or so, ask me", "MIT License"),
         ):
-            self.assertRaises(Odd, agreed_license, [read_license(said(name, classifier))])
+            self.assertRaises(Odd, lambda: agreed_license([read_license(said(name, classifier))]))
 
     def test_a_classifier_that_is_not_known(self):
         for odd in ("License :: Freeware", "License :: Other/Proprietary License", "Academic Free License (AFL)", "GNU General Public License v2 (GPLv3)", "GNU Whatever (GPLv2)", "mit license"):
@@ -105,6 +105,32 @@ class LicenseTests(ToolTestCase):
             for sources in ([said(None, odd)], [said(None, odd, "MIT License")], [said(None, odd), said(None, "MIT License")]):
                 with self.subTest(sources=sources), self.assertRaises(Odd):
                     agreed_license(map(read_license, sources))
+
+    def test_approved_says_something(self):
+        approved = "License :: OSI Approved"
+        for stated, fits in (("MIT", True), ("MIT License", True), ("GPL-3.0-only", True), ("UNLICENSED", False), ("Proprietary", False), ("LicenseRef-A", False), ("CC-BY-4.0", False), ("see LICENSE", False), (MIT_TEXT, False)):
+            for sources in ([said(stated, approved)], [said(stated), said(None, approved)], [said(None, approved), said(stated)]):
+                with self.subTest(sources=sources):
+                    if fits:
+                        self.assertEqual(agreed_license(map(read_license, sources)), stated)
+                    else:
+                        self.assertRaises(Odd, agreed_license, map(read_license, sources))
+        self.assertIsNone(agreed_license([read_license(said(None, approved))]))
+
+    def test_an_expression_is_whole_or_refused(self):
+        for odd in ("MIT OR", "MIT WITH", "(MIT", "MIT)", "MIT License", "Beerware", "MIT, ISC", "UNLICENSED"):
+            for info in (said(expression=odd), said(odd, expression=odd), said(None, "MIT License", expression=odd)):
+                self.assertRaisesRegex(Odd, "license expression", read_license, info)
+        for count in (10, 225, 400):  # written with and without spaces it is the same, however long
+            one, other = said("OR".join(["(MIT)"] * count)), said(" OR ".join(["(MIT)"] * count))
+            results = []
+            for sources in ((one, other, said(None, "MIT License")), (other, one, said(None, "MIT License")), (one,), (other,)):
+                try:
+                    results.append(agreed_license(map(read_license, sources)))
+                except Odd:
+                    results.append(Odd)
+            self.assertEqual(len(set(results)), 1, count)
+            self.assertEqual(results[0] is Odd, count > 60)
 
     def test_expressions(self):
         for words, want in (
@@ -123,7 +149,7 @@ class LicenseTests(ToolTestCase):
             for info in (said(stated, "MIT License"), said(None, "MIT License", expression=stated.replace("\n", " "))):
                 with self.subTest(info=info):
                     if want is Odd:
-                        self.assertRaises(Odd, agreed_license, [read_license(info)])
+                        self.assertRaises(Odd, lambda: agreed_license([read_license(info)]))
                     else:
                         self.assertEqual(agreed_license([read_license(info)]), want)
 

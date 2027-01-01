@@ -9,7 +9,7 @@ import re
 from collections.abc import Iterable
 from typing import NamedTuple
 
-from answers import Odd, names, short_license, text
+from answers import Odd, names, short_license
 
 _NOTE = " (from the classifier; the license field has no short name)"
 
@@ -34,8 +34,10 @@ CLASSIFIERS = {  # the last part of each, as PyPI lists them, and the SPDX names
     "GNU Lesser General Public License v3 (LGPLv3)": _gnu("LGPL", "3.0", later=False), "GNU Lesser General Public License v3 or later (LGPLv3+)": _gnu("LGPL", "3.0", later=True),
     "GNU Affero General Public License v3": _gnu("AGPL", "3.0", later=False), "GNU Affero General Public License v3 or later (AGPLv3+)": _gnu("AGPL", "3.0", later=True),
 }
+_APPROVED = {*(one for means in CLASSIFIERS.values() for one in means), "ECL-2.0", "NCSA", "HPND", "OFL-1.1", "UPL-1.0", "BlueOak-1.0.0"} - {"BSD-4-Clause", "Apache-1.0", "CC0-1.0", *_gnu("GPL", "1.0")}
+CLASSIFIERS["OSI Approved"] = _APPROVED  # it names no license, but says something of it
 _SPELLED = {  # other common names in the older license field
-    **CLASSIFIERS, **dict.fromkeys(("Apache 2.0", "Apache 2", "Apache-2", "Apache License 2.0", "Apache License, Version 2.0", "Apache License Version 2.0", "Apache Software License 2.0"), _APACHE),
+    **{name: means for name, means in CLASSIFIERS.items() if name != "OSI Approved"}, **dict.fromkeys(("Apache 2.0", "Apache 2", "Apache-2", "Apache License 2.0", "Apache License, Version 2.0", "Apache License Version 2.0", "Apache Software License 2.0"), _APACHE),
     **dict.fromkeys(("BSD", "New BSD License", "Modified BSD License", "BSD-style"), _BSD), **dict.fromkeys(("BSD 3-Clause", "3-Clause BSD License", "BSD 3-Clause License"), {"BSD-3-Clause"}), **dict.fromkeys(("BSD 2-Clause", "2-Clause BSD License", "BSD 2-Clause License"), {"BSD-2-Clause"}),
     "The MIT License": {"MIT"}, "The MIT License (MIT)": {"MIT"}, "MIT License (MIT)": {"MIT"}, "ISC License": {"ISC"}, "PSF": {"PSF-2.0", "Python-2.0", "Python-2.0.1"}, "MPL 2.0": {"MPL-2.0"}, "Mozilla Public License 2.0": {"MPL-2.0"},
     "GPL": _gnu("GPL", "1.0", "2.0", "3.0"), "GPLv2": _gnu("GPL", "2.0"), "GPLv2+": _gnu("GPL", "2.0", later=True), "GPLv3": _gnu("GPL", "3.0"), "GPLv3+": _gnu("GPL", "3.0", later=True), "LGPL": _gnu("LGPL", "2.0", "2.1", "3.0"), "LGPLv3": _gnu("LGPL", "3.0"), "LGPLv3+": _gnu("LGPL", "3.0", later=True), "AGPLv3": _gnu("AGPL", "3.0"), "AGPLv3+": _gnu("AGPL", "3.0", later=True),
@@ -45,7 +47,7 @@ _IDS = {one.casefold(): one for one in (
     *(one for means in CLASSIFIERS.values() for one in means), "MIT-CMU", "CC-BY-3.0", "CC-BY-4.0", "CC-BY-SA-3.0", "CC-BY-SA-4.0", "ECL-2.0", "NCSA", "HPND", "OFL-1.1", "UPL-1.0", "BlueOak-1.0.0", "WTFPL",
 )}
 _EXCEPTIONS = {one.casefold(): one for one in ("Classpath-exception-2.0", "LLVM-exception", "GCC-exception-3.1", "Bootloader-exception", "Autoconf-exception-3.0", "Font-exception-2.0")}
-_PATHS = {(name if name.startswith("CC0") else f"OSI Approved :: {name}"): name for name in CLASSIFIERS}
+_PATHS = {(name if name.startswith(("CC0", "OSI")) else f"OSI Approved :: {name}"): name for name in CLASSIFIERS}
 
 
 class Stated(NamedTuple):
@@ -58,8 +60,6 @@ class Stated(NamedTuple):
 
 def read_expression(words: str) -> tuple[str, frozenset[str]] | None:
     """An SPDX expression as SPDX writes it, and the licenses in it. None when any of it is not known."""
-    if len(words) > 2000:
-        return None
     out: list[str] = []
     found = set()
     depth, want = 0, "license"
@@ -89,11 +89,13 @@ def read_expression(words: str) -> tuple[str, frozenset[str]] | None:
 
 def _understand(key: str, value: str) -> tuple[str, str | None, frozenset[str] | None]:
     line = re.sub(r"\s+", " ", re.sub(r"\n[ \t]*\|", "\n", value)).strip()  # METADATA folds a long text over several lines
-    if line.casefold() in _MEANS:
-        return line, line, _MEANS[line.casefold()]
     if expression := read_expression(line):
+        if len(expression[0]) > 500:
+            raise Odd("a package states a license expression that is too long to show")
         return expression[0], expression[0], expression[1]
-    return line, text(value, "the PyPI license expression") if key == "license_expression" else short_license(value, "PyPI"), None
+    if key == "license_expression":
+        raise Odd(f"the license expression {line[:80]!r} is not one that is understood")
+    return line, short_license(value, "PyPI"), _MEANS.get(line.casefold())
 
 
 def read_license(info: dict) -> Stated:
@@ -108,7 +110,7 @@ def read_license(info: dict) -> Stated:
     if len({declared for declared, _, _ in found}) > 1:
         raise Odd("a package states two licenses, an expression and another one in the older field")
     listed = names(info["classifiers"] if info.get("classifiers") is not None else [], "the PyPI classifiers")
-    paths = [c.removeprefix("License :: ") for c in listed if c.startswith("License :: ") and c != "License :: OSI Approved"]
+    paths = [c.removeprefix("License :: ") for c in listed if c.startswith("License :: ")]
     return Stated(*(found[0] if found else (None, None, None)), [_PATHS.get(path, f"License :: {path}") for path in paths])
 
 
@@ -128,6 +130,7 @@ def agreed_license(sources: Iterable[Stated]) -> str | None:
             raise Odd(f"the license classifier {one!r} is not one that is understood")
         if declared and (means is None or means.isdisjoint(CLASSIFIERS[one])):
             raise Odd(f"a package states the license {declared[0][0][:80]!r} and the classifier {one!r}, which do not surely fit")
-    if declared or not classified:
-        return declared[-1][1] or None if declared else None
-    return ", ".join(one.removesuffix(" License") for one in classified[0]) + _NOTE
+    if declared:
+        return declared[-1][1] or None
+    named = [one.removesuffix(" License") for one in (classified[0] if classified else ()) if one != "OSI Approved"]
+    return ", ".join(named) + _NOTE if named else None
