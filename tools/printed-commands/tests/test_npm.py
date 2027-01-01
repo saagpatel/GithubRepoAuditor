@@ -76,7 +76,7 @@ class NpmTests(ToolTestCase):
     def test_npm_commands(self):
         self.assertEqual(npm_commands({"bin": {"b": "x", "a": "y"}}, "@me/tool"), ["a", "b"])
         self.assertEqual(npm_commands({"bin": "cli.js"}, "@me/tool"), ["tool"])
-        for path in (".", "/", "./dir/..", "..", "../x.js", "a/../../x.js", "./"):
+        for path in (".", "/", "./dir/..", "..", "../x.js", "a/../../x.js", "./", "dir/", "dir/.", "dir/x/..", "x.js/"):
             for bins in (path, {"tool": path}):
                 with self.assertRaisesRegex(Odd, "no file of the package"):
                     npm_commands({"bin": bins}, "@me/tool")

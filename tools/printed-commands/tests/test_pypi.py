@@ -82,7 +82,7 @@ class WheelTests(ToolTestCase):
             wheels = [wheel(about=ABOUT.replace("Version: 1.0", f"Version: 1.0\nLicense: {name}") if name else ABOUT) for name in (first, second)]
             world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in zip(wheels, ("any", "win32"))))
             if good:
-                self.assertEqual(world.read()["license"], store)
+                self.assertEqual(world.read()["license"], store or first or second)
             else:
                 with self.assertRaises(answers.Odd):
                     world.read()
@@ -93,8 +93,12 @@ class WheelTests(ToolTestCase):
         folded = told.replace("\n", "\n        ")
         for store, own, want in (
             ({"license": "MIT"}, f"License-Expression: {long}", answers.Odd), ({"license_expression": long, "license": None}, f"License-Expression: {long}", long), ({"license_expression": long, "license": None}, "License-Expression: MIT", answers.Odd),
-            ({"license": told}, f"License: {folded}", None), ({"license": told}, f"License: {folded} but not for you", answers.Odd), ({"license": "MIT"}, f"License: {folded}", answers.Odd), ({"license": None}, f"License-Expression: {long}", None),
-            ({"license": None, "classifiers": ["License :: OSI Approved :: MIT License"]}, "License-Expression: GPL-3.0-only", answers.Odd), ({"license": None, "classifiers": ["License :: OSI Approved :: BSD License"]}, "License-Expression: BSD-2-Clause\nClassifier: License :: OSI Approved :: BSD License", "BSD (from the classifier; the license field has no short name)"), ({"license": "UNKNOWN"}, "License: MIT", None), ({"license": "MIT"}, "License: UNKNOWN", "MIT"), ({"license": "MIT"}, "Classifier: License :: OSI Approved :: BSD License", "MIT"), *(({"license": told, "classifiers": [f"License :: OSI Approved :: {name} License"]}, f"License: {folded}\nClassifier: License :: OSI Approved :: MIT License", want) for name, want in (("BSD", answers.Odd), ("MIT", "MIT (from the classifier; the license field has no short name)"))), ({"classifiers": ["License :: OSI Approved :: MIT License"]}, "Classifier: License :: OSI Approved :: BSD License", answers.Odd),
+            ({"license": told}, f"License: {folded}", None), ({"license": told}, f"License: {folded} but not for you", answers.Odd), ({"license": "MIT"}, f"License: {folded}", answers.Odd), ({"license": None}, f"License-Expression: {long}", long),
+            ({"license": None, "classifiers": ["License :: OSI Approved :: MIT License"]}, "License-Expression: GPL-3.0-only", answers.Odd), ({"license": None, "classifiers": ["License :: OSI Approved :: BSD License"]}, "License-Expression: BSD-2-Clause\nClassifier: License :: OSI Approved :: BSD License", "BSD-2-Clause"),
+            *(({"license": None, "classifiers": [f"License :: OSI Approved :: {classifier}"]}, f"License-Expression: {name}\nClassifier: License :: OSI Approved :: {classifier}", name if good else answers.Odd) for classifier, name, good in (
+                ("MIT License", "GPL-3.0-only", False), ("Apache Software License", "Apache-2.0", True), ("GNU General Public License v3 (GPLv3)", "GPL-3.0-only", True), ("GNU General Public License v3 (GPLv3)", "LGPL-3.0-only", False), ("Mozilla Public License 2.0 (MPL 2.0)", "MPL-2.0", True),
+                ("MIT License", "MIT AND GPL-3.0-only", True), ("BSD License", "MIT", False),
+            )), ({"license": "UNKNOWN"}, "License: MIT", "MIT"), ({"license_expression": "UNKNOWN", "license": "MIT"}, "License: MIT", "MIT"), ({"license_expression": " unknown ", "license": None}, "License: UNKNOWN", None), ({"license": "MIT"}, "License: UNKNOWN", "MIT"), ({"license": "MIT"}, "Classifier: License :: OSI Approved :: BSD License", "MIT"), *(({"license": told, "classifiers": [f"License :: OSI Approved :: {name} License"]}, f"License: {folded}\nClassifier: License :: OSI Approved :: MIT License", want) for name, want in (("BSD", answers.Odd), ("MIT", "MIT (from the classifier; the license field has no short name)"))), ({"classifiers": ["License :: OSI Approved :: MIT License"]}, "Classifier: License :: OSI Approved :: BSD License", answers.Odd),
         ):
             world = World("pypi")
             world.pypi["info"].update({"license": None, **store})
@@ -115,6 +119,16 @@ class WheelTests(ToolTestCase):
     def test_a_wheel_for_two_kinds_of_windows(self):
         world, data = World("pypi"), wheel(None, **{"demo-1.0.data/scripts/tool.exe": ""})
         world.release((data, listed(data, filename="demo-1.0-py3-none-win32.win_amd64.whl")))
+        self.assertEqual(world.read()["commands"], ["tool"])
+
+    def test_places_that_an_installer_changes(self):
+        for name in ("demo-1.0.data/scripts/./tool", "demo-1.0.data/scripts//tool", "demo-1.0.data/./scripts/tool", "demo-1.0.data/data/./bin/tool", "./demo-1.0.data/scripts/tool", "/x", "demo/../x", "demo-1.0.data\\scripts\\tool"):
+            world = World("pypi")
+            world.hold(wheel(None, **{name: ""}))
+            with self.subTest(name), self.assertRaisesRegex(answers.Odd, "writes to another place"):
+                world.read()
+        world = World("pypi")
+        world.hold(wheel(None, **{"demo/": "", "demo-1.0.data/scripts/": "", "demo-1.0.data/scripts/tool": ""}))
         self.assertEqual(world.read()["commands"], ["tool"])
 
     def test_the_list_of_commands(self):
