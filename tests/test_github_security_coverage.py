@@ -1628,6 +1628,38 @@ def test_a_failed_next_page_request_never_completes_the_check(
     assert "open_alerts" not in checked
 
 
+@pytest.mark.parametrize("provider", ["code_scanning", "secret_scanning"])
+@pytest.mark.parametrize("next_url", [None, "https://x.test/2"])
+def test_not_modified_on_a_later_page_does_not_repeat_the_prior_counts(
+    provider: str, next_url: str | None
+) -> None:
+    position = ("dependabot", "code_scanning", "secret_scanning").index(provider)
+    tagged = {"ETag": '"stable"'}
+    empty = [_Response(), _Response(), _Response()]
+    empty[position] = _Response(headers=tagged)
+    prior = _one_repository(*empty)
+    assert _providers(prior)[provider]["etag"] == '"stable"'
+
+    full = _Response(
+        200,
+        _numbered_alerts(provider, range(1, 101)),
+        headers=tagged,
+        next_url=next_url,
+    )
+    pages = [_Response(), _Response(), _Response()]
+    pages[position : position + 1] = [full, _Response(304)]
+
+    checked = _providers(_one_repository(*pages, prior=prior))[provider]
+
+    assert checked["state"] == "malformed"
+    assert checked["completed"] is False
+    assert checked["pagination_complete"] is False
+    assert checked["counts"] is None
+    assert checked["zero_findings"] is None
+    assert checked["etag"] is None
+    assert "open_alerts" not in checked
+
+
 @pytest.mark.parametrize(
     "limits",
     [{"base_request_limit": 2, "total_request_limit": 2}, {"quota_reserve": 4000}],
