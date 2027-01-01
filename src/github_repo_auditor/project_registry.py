@@ -26,7 +26,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
-from github_repo_auditor.private_identity import IdentityError
+from github_repo_auditor.private_identity import (
+    IdentityError,
+    binding_form,
+    has_supp_prefix,
+    private_identity,
+)
 
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
 # when the static page-id map stopped feeding the registry. A reader gating on
@@ -194,8 +199,8 @@ def supp_key_for(project_key: str | None) -> str | None:
     """
     if not project_key:
         return None
-    if project_key.startswith("supp:"):
-        return project_key
+    if has_supp_prefix(project_key):
+        return "supp:" + project_key.strip()[5:]
     return f"supp:{project_key}"
 
 
@@ -210,7 +215,26 @@ def load_overrides_config(
     dict[str, str],
     dict[str, str],
 ]:
-    """Load overrides + supplementary + memory-meta, falling back to defaults."""
+    """Read the public policy only. Private consumers select the full policy once."""
+    return _registry_policy(config_path, None)
+
+
+def _registry_policy(config_path, selected):
+    if selected is not None:
+        policy = selected["registry"]
+        return tuple(
+            policy[name]
+            for name in (
+                "overrides",
+                "supplementary",
+                "memory_meta",
+                "notion_projection_policy_schema_version",
+                "notion_title_aliases",
+                "notion_projection_only_rows",
+                "notion_truth_shadow_rows",
+            )
+        )
+
     if config_path is None or not config_path.exists():
         return (
             dict(DEFAULT_OVERRIDES),
@@ -367,11 +391,25 @@ class _Entry:
     )
 
     def __init__(
-        self, identity: dict, lifecycle_state: str | None, source: str, note: str | None
+        self,
+        identity: dict,
+        lifecycle_state: str | None,
+        source: str,
+        note: str | None,
     ):
         self.canonical_key = identity["project_key"]
         self.display_name = identity.get("display_name") or self.canonical_key
         self.repo_full_name = identity.get("repo_full_name") or None
+        if self.repo_full_name and has_supp_prefix(self.repo_full_name):
+            raise IdentityError("Reserved supplementary repository name.")
+        if (
+            source == "auditor"
+            and self.repo_full_name
+            and has_supp_prefix(self.canonical_key)
+        ):
+            raise IdentityError(
+                "A checkout with a repository cannot claim a supplementary key."
+            )
         self.group_key = identity.get("group_key")
         self.lifecycle_state = lifecycle_state
         self.source = source
@@ -379,8 +417,8 @@ class _Entry:
         self.matchset = {
             f
             for f in (
-                normalize(self.display_name),
-                normalize(self.canonical_key),
+                _bare(self.display_name),
+                _bare(self.canonical_key),
                 normalize(_repo_base(self.repo_full_name)),
             )
             if f
@@ -456,6 +494,86 @@ def _page_identity(value, *, strict):
     return value
 
 
+def _bindings(mapping):
+    result = {}
+    for raw, target in mapping.items():
+        key = binding_form(raw)
+        if result.setdefault(key, target) != target:
+            raise IdentityError("Conflicting registry bindings.")
+    return result
+
+
+def identity_key(value: str) -> str:
+    """Ignore outer padding and ASCII case only. Preserve all non-ASCII code points."""
+    return value.strip().translate(
+        str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+    )
+
+
+def _bare(value):
+    return "" if value and identity_key(value).startswith("supp:") else normalize(value)
+
+
+def is_qualified(name: str | None) -> bool:
+    return bool(
+        isinstance(name, str)
+        and ("/" in name or identity_key(name).startswith("supp:"))
+    )
+
+
+def _bind_supplements(entries, supplementary, overrides, *tables):
+    """Coalesce only an exact checkout. Never give its key to another remote."""
+    by_key = {}
+    by_identity = {}
+    for entry in entries:
+        if entry.canonical_key in by_key:
+            raise IdentityError("Duplicate registry key.")
+        by_key[entry.canonical_key] = entry
+        identity = identity_key((entry.repo_full_name or entry._supp_key()))
+        if identity in by_identity:
+            raise IdentityError("Duplicate registry identity.")
+        by_identity[identity] = entry
+    remaining = []
+    keys = set()
+    identities = set()
+    for row in supplementary:
+        key = row["canonical_key"]
+        remote = identity_key(row.get("repo_full_name") or "")
+        effective = remote or identity_key(supp_key_for(key))
+        if has_supp_prefix(remote) or key in keys or effective in identities:
+            raise IdentityError(
+                "Invalid supplementary repository or duplicate binding."
+            )
+        keys.add(key)
+        identities.add(effective)
+        match = by_identity.get(effective)
+        if key in by_key and (
+            by_key[key] is not match or (not remote and match.repo_full_name)
+        ):
+            raise IdentityError("Conflicting registry identity.")
+        if match is None:
+            remaining.append(row)
+        else:
+            for table in (overrides, *tables):
+                for alias, target in table.items():
+                    if target == key:
+                        table[alias] = match.canonical_key
+            if key != match.canonical_key and (leaf := _bare(key)):
+                match.matchset.add(leaf)
+                match.add_alias("supplementary:" + key)
+            if key != match.canonical_key and is_qualified(key):
+                if (
+                    overrides.setdefault(key, match.canonical_key)
+                    != match.canonical_key
+                ):
+                    raise IdentityError("Conflicting supplementary binding.")
+            display = row.get("display_name") or key
+            if form := _bare(display):
+                match.matchset.add(form)
+            match.add_alias("supplementary:" + display)
+    return remaining
+
+
 def build_project_registry(
     snapshot: dict,
     *,
@@ -471,6 +589,29 @@ def build_project_registry(
     ``snapshot`` is the serialized portfolio-truth (``snapshot.to_dict()``).
     All other sources are optional and degrade gracefully.
     """
+    return _build_registry(
+        snapshot,
+        private_identity(),
+        bridge_db_path=bridge_db_path,
+        notion_snapshot_path=notion_snapshot_path,
+        memory_dir=memory_dir,
+        scoring_pageids=scoring_pageids,
+        overrides_config_path=overrides_config_path,
+        generated_at=generated_at,
+    )
+
+
+def _build_registry(
+    snapshot,
+    selected,
+    *,
+    bridge_db_path,
+    notion_snapshot_path,
+    memory_dir,
+    scoring_pageids,
+    overrides_config_path,
+    generated_at,
+):
     (
         overrides,
         supplementary,
@@ -479,7 +620,11 @@ def build_project_registry(
         notion_title_aliases,
         notion_projection_only_rows,
         notion_truth_shadow_rows,
-    ) = load_overrides_config(overrides_config_path)
+    ) = (
+        load_overrides_config(overrides_config_path)
+        if selected is None
+        else _registry_policy(overrides_config_path, selected)
+    )
     generated_at = generated_at or datetime.now(timezone.utc)
 
     entries: list[_Entry] = [
@@ -491,10 +636,8 @@ def build_project_registry(
         )
         for p in snapshot.get("projects", [])
     ]
-    existing_keys = {entry.canonical_key for entry in entries}
+    supplementary = _bind_supplements(entries, supplementary, overrides, memory_meta)
     for supp in supplementary:
-        if supp["canonical_key"] in existing_keys:
-            continue
         entries.append(
             _Entry(
                 {
@@ -508,7 +651,6 @@ def build_project_registry(
                 supp.get("note"),
             )
         )
-        existing_keys.add(supp["canonical_key"])
 
     by_key = {e.canonical_key: e for e in entries}
     index: dict[str, _Entry] = {}
@@ -529,11 +671,32 @@ def build_project_registry(
                         "shadowed": entry.canonical_key,
                     }
                 )
-    override_norm = {normalize(raw): key for raw, key in overrides.items()}
-    title_alias_norm = {
-        normalize(raw): target for raw, target in notion_title_aliases.items()
-    }
-    projection_only_norm = {normalize(raw): raw for raw in notion_projection_only_rows}
+
+    def lookup_key(raw):
+        if is_qualified(raw):
+            return identity_key(raw)
+        return normalize(raw)
+
+    for entry in entries:
+        for spelling in (
+            entry.canonical_key,
+            entry.repo_full_name,
+            entry._supp_key(),
+        ):
+            if is_qualified(spelling):
+                qualified = identity_key(spelling)
+                if index.setdefault(qualified, entry) is not entry:
+                    raise IdentityError("Conflicting qualified registry identities.")
+    for raw, target in overrides.items():
+        if (
+            is_qualified(raw)
+            and identity_key(raw) in index
+            and index[identity_key(raw)].canonical_key != target
+        ):
+            raise IdentityError("Conflicting qualified registry override.")
+    override_norm = _bindings(overrides)
+    title_alias_norm = _bindings(notion_title_aliases)
+    projection_only_norm = {lookup_key(raw): raw for raw in notion_projection_only_rows}
 
     # Normalized forms two or more distinct projects share. The index keeps the
     # first and shadows the rest, so an implicit lookup on one of these forms
@@ -543,30 +706,28 @@ def build_project_registry(
     # another project's row. Notion joins therefore refuse these forms outright.
     collision_norms = {collision["normalized_form"] for collision in collisions}
 
-    def resolve_entry_direct(
-        raw: str, *, refuse_ambiguous: bool = False
-    ) -> _Entry | None:
-        norm = normalize(raw)
+    def resolve_entry_direct(raw: str) -> _Entry | None:
+        norm = lookup_key(raw)
         if not norm:
             return None
         if norm in override_norm:
-            target = by_key.get(override_norm[norm])
-            if target is not None:
-                return target
-        if refuse_ambiguous and norm in collision_norms:
+            return by_key.get(override_norm[norm])
+        if norm in collision_norms:
             # An explicit operator override above still binds; only the implicit
             # index lookup is refused, so a collision stays resolvable by decision
             # rather than by entry order.
             return None
         return index.get(norm)
 
-    def resolve_entry(raw: str, *, refuse_ambiguous: bool = False) -> _Entry | None:
-        entry = resolve_entry_direct(raw, refuse_ambiguous=refuse_ambiguous)
+    def resolve_entry(raw: str) -> _Entry | None:
+        entry = resolve_entry_direct(raw)
         if entry is not None:
             return entry
-        alias_target = title_alias_norm.get(normalize(raw))
+        if lookup_key(raw) in override_norm or lookup_key(raw) in collision_norms:
+            return None
+        alias_target = title_alias_norm.get(lookup_key(raw))
         if alias_target:
-            return resolve_entry_direct(alias_target, refuse_ambiguous=refuse_ambiguous)
+            return resolve_entry_direct(alias_target)
         return None
 
     notion_orphans: list[str] = []
@@ -577,10 +738,19 @@ def build_project_registry(
     # notion_export's repo-name keyspace and is not read here.
     page_owners = {}
     for title, page_id in _read_notion_projects(notion_snapshot_path, now=generated_at):
-        entry = resolve_entry(title, refuse_ambiguous=True)
+        form = lookup_key(title)
+        if selected is not None and form in projection_only_norm:
+            notion_projection_only.append(
+                {
+                    "title": title,
+                    "reason": notion_projection_only_rows[projection_only_norm[form]],
+                }
+            )
+            continue
+        entry = resolve_entry(title)
         if entry is not None:
             if page_id:
-                page_id = _page_identity(page_id, strict=False)
+                page_id = _page_identity(page_id, strict=selected is not None)
                 if (
                     entry.notion_local_page_id not in (None, page_id)
                     or page_owners.setdefault(page_id, entry) is not entry
@@ -594,15 +764,13 @@ def build_project_registry(
             elif not entry.notion_local_page_id:
                 entry.notion_local_title = min(entry.notion_local_title or title, title)
             entry.add_alias(f"notion:{title}")
-        elif normalize(title) in collision_norms:
+        elif form in collision_norms:
             notion_ambiguous.append(
                 {
                     "title": title,
-                    "normalized_form": normalize(title),
+                    "normalized_form": form,
                     "candidates": sorted(
-                        e.canonical_key
-                        for e in entries
-                        if normalize(title) in e.matchset
+                        e.canonical_key for e in entries if form in e.matchset
                     ),
                     "reason": (
                         "Two or more distinct projects share this normalized form, so no "
@@ -611,14 +779,12 @@ def build_project_registry(
                     ),
                 }
             )
-        elif normalize(title) in projection_only_norm:
+        elif form in projection_only_norm:
             notion_projection_only.append(
                 {
                     "title": title,
                     "reason": notion_projection_only_rows.get(title)
-                    or notion_projection_only_rows.get(
-                        projection_only_norm[normalize(title)]
-                    )
+                    or notion_projection_only_rows.get(projection_only_norm[form])
                     or "",
                 }
             )
@@ -626,9 +792,9 @@ def build_project_registry(
             notion_orphans.append(title)
 
     for project_name, page_id in (scoring_pageids or {}).items():
-        entry = resolve_entry(project_name, refuse_ambiguous=True)
+        entry = resolve_entry(project_name)
         if entry is not None:
-            page_id = _page_identity(page_id, strict=False)
+            page_id = _page_identity(page_id, strict=selected is not None)
             if page_owners.setdefault(
                 page_id, entry
             ) is not entry or entry.notion_scoring_page_id not in (
@@ -645,9 +811,10 @@ def build_project_registry(
             if parent and parent in by_key:
                 by_key[parent].memory_meta.append(f"project_{slug}")
                 continue
-            if not parent:
-                memory_orphans.append({"slug": slug, "kind": "meta-epic-note"})
-                continue
+            memory_orphans.append(
+                {"slug": slug, "kind": "unmatched" if parent else "meta-epic-note"}
+            )
+            continue
         entry = resolve_entry(slug)
         if entry is not None:
             if entry.memory_slug is None:
@@ -712,28 +879,89 @@ def build_project_registry(
 
 def build_index(registry: dict) -> dict:
     """Precompute lookup structures from a built registry for resolve()."""
+    qualified = {}
+
+    def exact(name, entry):
+        if is_qualified(name):
+            key = identity_key(name)
+            if qualified.setdefault(key, entry) is not entry:
+                qualified[key] = None
+
+    titles = registry.get("projection_policy", {}).get("notion_title_aliases", {})
+    _bindings(titles)
+    _bindings(registry.get("resolution_overrides", {}))
+    ambiguous = set()
     norm2entry: dict[str, dict] = {}
     for entry in registry["entries"]:
-        forms = {normalize(entry["display_name"])}
+        if entry.get("repo_full_name") and has_supp_prefix(entry["repo_full_name"]):
+            raise IdentityError("Reserved supplementary repository name.")
+        if (
+            entry.get("source") != "supplementary"
+            and entry.get("repo_full_name")
+            and (has_supp_prefix(entry["canonical_key"]) or entry.get("supp_key"))
+        ):
+            raise IdentityError("Conflicting supplementary checkout identity.")
+        for key in ("canonical_key", "repo_full_name", "supp_key"):
+            exact(entry.get(key), entry)
+        forms = {_bare(entry["display_name"]), _bare(entry["canonical_key"])}
         if entry.get("repo_full_name"):
             forms.add(normalize(_repo_base(entry["repo_full_name"])))
-        if "/" in (entry.get("canonical_key") or ""):
-            forms.add(normalize(entry["canonical_key"]))
+        # Observations from older schema 1.1 writers can reflect a lossy
+        # basename match. Only configured supplements contribute extra forms.
         for alias in entry.get("aliases", []):
-            forms.add(normalize(_strip_alias_prefix(alias)))
+            if alias.startswith("supplementary:"):
+                forms.add(_bare(_strip_alias_prefix(alias)))
         for form in forms:
             if form:
-                norm2entry.setdefault(form, entry)
+                if norm2entry.setdefault(form, entry) is not entry:
+                    ambiguous.add(form)
+    for form in ambiguous:
+        norm2entry.pop(form, None)
     override_norm = {
         normalize(raw): key
         for raw, key in registry.get("resolution_overrides", {}).items()
+        if not is_qualified(raw)
     }
     by_key = {e["canonical_key"]: e for e in registry["entries"]}
-    return {"norm2entry": norm2entry, "override_norm": override_norm, "by_key": by_key}
+    for raw, key in registry.get("resolution_overrides", {}).items():
+        exact(raw, by_key.get(key))
+    direct = norm2entry.copy()
+    exact_direct = qualified.copy()
+    for raw, target in titles.items():
+        if is_qualified(target):
+            entry = exact_direct.get(identity_key(target))
+        else:
+            form = normalize(target)
+            entry = (
+                by_key.get(override_norm[form])
+                if form in override_norm
+                else direct.get(form)
+            )
+        if entry is not None:
+            if is_qualified(raw):
+                if identity_key(raw) not in qualified:
+                    exact(raw, entry)
+            elif normalize(raw) not in ambiguous:
+                norm2entry.setdefault(normalize(raw), entry)
+    return {
+        "qualified": qualified,
+        "norm2entry": norm2entry,
+        "override_norm": override_norm,
+        "by_key": by_key,
+    }
 
 
 def resolve(name: str, index: dict) -> dict | None:
     """Map a free-form project name to its canonical entry, or None."""
+    if is_qualified(name):
+        entry = index["qualified"].get(identity_key(name))
+        if entry is None:
+            return None
+        return {
+            "canonical_key": entry["canonical_key"],
+            "display_name": entry["display_name"],
+            "matched_via": "qualified",
+        }
     norm = normalize(name)
     if not norm:
         return None
@@ -745,6 +973,7 @@ def resolve(name: str, index: dict) -> dict | None:
                 "display_name": entry["display_name"],
                 "matched_via": "override",
             }
+        return None
     entry = index["norm2entry"].get(norm)
     if entry is not None:
         return {

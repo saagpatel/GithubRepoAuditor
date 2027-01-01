@@ -190,7 +190,7 @@ def test_wrong_owner_under_legacy_normalization(select, targeted, name):
 @pytest.mark.parametrize("reverse", [True, False])
 def test_legacy_registry_conflict(select, field, reverse):
     doc = sample()
-    pairs = [("team/widget", "one"), ("widget", "two")]
+    pairs = [("team/widget", "one"), ("TEAM/Widget", "two")]
     doc["registry"][field] = dict(reversed(pairs) if reverse else pairs)
     select(doc)
     with pytest.raises(identity.IdentityError):
