@@ -499,3 +499,70 @@ def test_conflicting_scoring_rows(select, monkeypatch, reverse):
     )
     with pytest.raises(IdentityError, match="Conflicting scoring"):
         publish._build_project_registry_json(Mock(), include_notion=True)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conflicting_title_aliases(monkeypatch, reverse):
+    monkeypatch.delenv("GHRA_IDENTITY_FILE", raising=False)
+    monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+    pairs = [("Old App", "First"), ("old-app", "Second")]
+    aliases = dict(pairs[::-1] if reverse else pairs)
+    truth = dict(
+        projects=[
+            project("first", "sample/first", "First"),
+            project("second", "sample/second", "Second"),
+        ]
+    )
+    monkeypatch.setattr(
+        reg, "_registry_policy", lambda *args: ({}, [], {}, "v2", aliases, {}, {})
+    )
+    with pytest.raises(IdentityError):
+        reg.build_project_registry(truth)
+    with pytest.raises(IdentityError):
+        reg.build_index(
+            dict(entries=[], projection_policy=dict(notion_title_aliases=aliases))
+        )
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_uuid_ownership(select, monkeypatch, private):
+    if private:
+        select(sample())
+    else:
+        monkeypatch.delenv("GHRA_IDENTITY_FILE", raising=False)
+        monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+    truth = dict(
+        projects=[
+            project("first", "sample/first", "First"),
+            project("second", "sample/second", "Second"),
+        ]
+    )
+    page = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    for other in (page.upper(), page.replace("-", ""), page.replace("-", "").upper()):
+        rows = [("First", page), ("Second", other)]
+        monkeypatch.setattr(reg, "_read_notion_projects", lambda *a, **kw: rows)
+        with pytest.raises(IdentityError):
+            reg.build_project_registry(truth)
+        rows[1] = ("sample/first", other)
+        with pytest.raises(IdentityError):
+            reg.build_project_registry(
+                truth, scoring_pageids={"First": page, "Second": other}
+            )
+        data = reg.build_project_registry(
+            truth, scoring_pageids={"First": page, "sample/first": other}
+        )
+        first = next(e for e in data["entries"] if e["canonical_key"] == "first")
+        assert first["notion_local_page_id"] == first["notion_scoring_page_id"] == page
+
+
+def test_malformed_uuid(select, monkeypatch):
+    select(sample())
+    for bad in ("1_" + "2" * 30, "1" * 16 + "urn:uuid:" + "2" * 16, "１" * 32):
+        monkeypatch.setattr(
+            reg, "_read_notion_projects", lambda *a, **kw: [("Widget", bad)]
+        )
+        with pytest.raises(IdentityError):
+            reg.build_project_registry({})
+        monkeypatch.setattr(reg, "_read_notion_projects", lambda *a, **kw: [])
+        with pytest.raises(IdentityError):
+            reg.build_project_registry({}, scoring_pageids={"Widget": bad})

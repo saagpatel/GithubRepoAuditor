@@ -465,6 +465,28 @@ class _Entry:
         return out
 
 
+def _page_identity(value, *, strict):
+    """Canonicalize supported Notion UUIDs without coercing malformed input."""
+    if not isinstance(value, str) or not value.strip():
+        raise IdentityError("Invalid page identifier.")
+    if re.fullmatch(
+        r"[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value
+    ):
+        return str(UUID(value))
+    if strict:
+        raise IdentityError("Invalid verified page identifier.")
+    return value
+
+
+def _bindings(mapping):
+    result = {}
+    for raw, target in mapping.items():
+        key = identity_key(raw) if is_qualified(raw) else normalize(raw)
+        if result.setdefault(key, target) != target:
+            raise IdentityError("Conflicting registry bindings.")
+    return result
+
+
 def identity_key(value: str) -> str:
     """Ignore outer padding and ASCII case only. Preserve all non-ASCII code points."""
     return value.strip().translate(
@@ -649,15 +671,8 @@ def _build_registry(
             and index[identity_key(raw)].canonical_key != target
         ):
             raise IdentityError("Conflicting qualified registry override.")
-    override_norm = {}
-    for raw, key in overrides.items():
-        if override_norm.setdefault(lookup_key(raw), key) != key:
-            if selected is not None:
-                raise IdentityError("Conflicting registry bindings.")
-            override_norm[lookup_key(raw)] = key
-    title_alias_norm = {
-        lookup_key(raw): target for raw, target in notion_title_aliases.items()
-    }
+    override_norm = _bindings(overrides)
+    title_alias_norm = _bindings(notion_title_aliases)
     projection_only_norm = {lookup_key(raw): raw for raw in notion_projection_only_rows}
 
     # Normalized forms two or more distinct projects share. The index keeps the
@@ -714,13 +729,7 @@ def _build_registry(
         entry = resolve_entry(title, refuse_ambiguous=True)
         if entry is not None:
             if page_id:
-                if selected is not None:
-                    try:
-                        page_id = str(UUID(page_id))
-                    except ValueError:
-                        raise IdentityError(
-                            "Invalid verified page identifier."
-                        ) from None
+                page_id = _page_identity(page_id, strict=selected is not None)
                 if (
                     entry.notion_local_page_id not in (None, page_id)
                     or page_owners.setdefault(page_id, entry) is not entry
@@ -765,6 +774,7 @@ def _build_registry(
     for project_name, page_id in (scoring_pageids or {}).items():
         entry = resolve_entry(project_name, refuse_ambiguous=True)
         if entry is not None:
+            page_id = _page_identity(page_id, strict=selected is not None)
             if scoring_owners.setdefault(
                 page_id, entry
             ) is not entry or entry.notion_scoring_page_id not in (
@@ -857,6 +867,8 @@ def build_index(registry: dict) -> dict:
                 qualified[key] = None
 
     titles = registry.get("projection_policy", {}).get("notion_title_aliases", {})
+    _bindings(titles)
+    _bindings(registry.get("resolution_overrides", {}))
     title_forms = {normalize(raw) for raw in titles if not is_qualified(raw)}
     ambiguous = set()
     norm2entry: dict[str, dict] = {}
@@ -971,7 +983,7 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
                 )
                 name = "".join(seg.get("plain_text", "") for seg in segments).strip()
                 if name and page.get("id"):
-                    page_id = page["id"]
+                    page_id = _page_identity(page["id"], strict=False)
                     if (
                         not isinstance(page_id, str)
                         or result.setdefault(name, page_id) != page_id
