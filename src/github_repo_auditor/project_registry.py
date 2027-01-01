@@ -28,6 +28,7 @@ from uuid import UUID
 
 from github_repo_auditor.private_identity import (
     IdentityError,
+    binding_form,
     has_supp_prefix,
     private_identity,
 )
@@ -496,7 +497,7 @@ def _page_identity(value, *, strict):
 def _bindings(mapping):
     result = {}
     for raw, target in mapping.items():
-        key = identity_key(raw) if is_qualified(raw) else normalize(raw)
+        key = binding_form(raw)
         if result.setdefault(key, target) != target:
             raise IdentityError("Conflicting registry bindings.")
     return result
@@ -566,9 +567,10 @@ def _bind_supplements(entries, supplementary, overrides, *tables):
                     != match.canonical_key
                 ):
                     raise IdentityError("Conflicting supplementary binding.")
-            if form := _bare(row["display_name"]):
+            display = row.get("display_name") or key
+            if form := _bare(display):
                 match.matchset.add(form)
-            match.add_alias("supplementary:" + row["display_name"])
+            match.add_alias("supplementary:" + display)
     return remaining
 
 

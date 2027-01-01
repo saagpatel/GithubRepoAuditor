@@ -708,3 +708,44 @@ def test_reserved_remote(select, monkeypatch, private):
                     ]
                 }
             )
+
+
+def test_distinct_explicit_bindings(select, monkeypatch):
+    d = sample()
+    d["registry"].update(
+        supplementary=[],
+        overrides={"old/widget": "a", "widget": "b"},
+        notion_title_aliases={"prior/widget": "a", "previous": "widget"},
+    )
+    select(d)
+    truth = dict(projects=[project("a", "alpha/widget"), project("b", "beta/widget")])
+    monkeypatch.setattr(
+        reg,
+        "_read_notion_projects",
+        lambda *a, **kw: [("old/widget", PAGE), ("Widget", OTHER)],
+    )
+    data = reg.build_project_registry(truth)
+    assert {x["canonical_key"]: x["notion_local_page_id"] for x in data["entries"]} == {
+        "a": PAGE,
+        "b": OTHER,
+    }
+    index = reg.build_index(json.loads(json.dumps(data)))
+    for name, key in (
+        ("old/widget", "a"),
+        ("widget", "b"),
+        ("prior/widget", "a"),
+        ("previous", "b"),
+    ):
+        assert reg.resolve(name, index)["canonical_key"] == key
+
+
+def test_minimal_supplement_promotion(monkeypatch):
+    monkeypatch.delenv("GHRA_IDENTITY_FILE", raising=False)
+    monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+    monkeypatch.setattr(
+        reg, "DEFAULT_SUPPLEMENTARY", [{"canonical_key": "supp:widget"}]
+    )
+    for rows in ([], [project("widget", None)]):
+        data = reg.build_project_registry(dict(projects=rows))
+        assert data["entry_count"] == 1
+        assert reg.resolve("supp:widget", reg.build_index(data))

@@ -173,8 +173,15 @@ def _validate(data: dict) -> None:
         == NOTION_PROJECTION_POLICY_SCHEMA_VERSION
     )
     for key in fields:
-        _strings(policy[key], normalize, allow_empty=key == "memory_meta")
-    _strings(policy["notion_title_aliases"], _normalize)
+        _strings(policy[key], binding_form, allow_empty=key == "memory_meta")
+    _strings(
+        {
+            k: v
+            for k, v in policy["notion_title_aliases"].items()
+            if "/" not in k and not has_supp_prefix(k)
+        },
+        _normalize,
+    )
     seen: set[str] = set()
     remotes: set[str] = set()
     names: set[str] = set()
@@ -235,6 +242,16 @@ def _validate(data: dict) -> None:
 def has_supp_prefix(value: str) -> bool:
     prefix = value.strip()[:5]
     return prefix.isascii() and prefix.lower() == "supp:"
+
+
+def binding_form(value: str) -> str:
+    from github_repo_auditor.identity_names import normalize
+
+    if "/" in value or has_supp_prefix(value):
+        return value.strip().translate(
+            str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+        )
+    return normalize(value)
 
 
 def _read_pinned(path: Path) -> bytes:
