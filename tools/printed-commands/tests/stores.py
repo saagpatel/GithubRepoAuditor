@@ -73,7 +73,7 @@ class World:
 
     def read(self) -> dict:
         """What the reader of the store makes of it; it raises for an answer that cannot be used."""
-        with unittest.mock.patch.object(answers, "http_bytes", side_effect=self.http_bytes):
+        with unittest.mock.patch.object(answers, "_download", side_effect=self.http_bytes):
             return read_pypi(PYPI) if self.store == "pypi" else read_npm(NPM)
 
     def both(self, i: int = 0, **change) -> None:

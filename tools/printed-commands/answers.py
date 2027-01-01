@@ -33,6 +33,11 @@ _OPENER = urllib.request.build_opener(_SameHost)
 
 
 def http_bytes(url: str) -> bytes:
+    """The one way out: everything that is fetched comes through here."""
+    return _download(url)
+
+
+def _download(url: str) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json, */*"})
     try:
         with _OPENER.open(req, timeout=TIMEOUT) as resp:

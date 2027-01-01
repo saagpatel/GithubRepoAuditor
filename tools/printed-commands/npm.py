@@ -3,8 +3,7 @@ from __future__ import annotations
 
 import re
 
-import answers
-from answers import Odd, check_versions, command_names, date, need, short_license, text
+from answers import Odd, check_versions, command_names, date, http_json, need, short_license, text
 from versions import npm_key
 
 
@@ -33,7 +32,7 @@ def npm_commands(version: dict, name: str) -> list[str]:
 
 
 def read_npm(row: dict) -> dict:
-    data = answers.http_json("https://registry.npmjs.org/" + row["name"].replace("/", "%2f"))
+    data = http_json("https://registry.npmjs.org/" + row["name"].replace("/", "%2f"))
     if need(data, "name", str, "npm") != row["name"]:
         raise Odd(f"npm answered for {data['name']!r}")
     live = need(need(data, "dist-tags", dict, "npm"), "latest", str, "npm")

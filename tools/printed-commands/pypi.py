@@ -10,8 +10,7 @@ import urllib.parse
 import zipfile
 import zlib
 
-import answers
-from answers import Odd, check_versions, command_names, date, moment, names, need, same, short_license, text
+from answers import Odd, check_versions, command_names, date, http_bytes, http_json, moment, names, need, same, short_license, text
 from table import normalize_name
 from versions import parse_version
 
@@ -97,7 +96,7 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | Non
     address = need(wheel, "url", str, "PyPI")
     if not address.startswith(FILES) or urllib.parse.unquote(address.rsplit("/", 1)[1]) != wheel["filename"]:
         raise Odd(f"the address of {wheel['filename']} is not that file where PyPI keeps its files")
-    data = answers.http_bytes(wheel["url"])
+    data = http_bytes(wheel["url"])
     if hashlib.sha256(data).hexdigest() != need(need(wheel, "digests", dict, "PyPI"), "sha256", str, "PyPI"):
         raise Odd(f"{wheel['filename']} does not match the digest the store gives")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -149,7 +148,7 @@ def pypi_extras(info: dict) -> list[str] | None:
 
 
 def read_pypi(row: dict) -> dict:
-    data = answers.http_json(f"https://pypi.org/pypi/{row['name']}/json")
+    data = http_json(f"https://pypi.org/pypi/{row['name']}/json")
     info = need(data, "info", dict, "PyPI")
     if normalize_name("pypi", need(info, "name", str, "PyPI")) != normalize_name("pypi", row["name"]):
         raise Odd(f"PyPI answered for {info['name']!r}")
