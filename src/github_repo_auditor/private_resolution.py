@@ -3,7 +3,12 @@
 import re
 from copy import deepcopy
 
-from github_repo_auditor.private_identity import IdentityError, binding_form
+from github_repo_auditor.private_identity import (
+    IdentityError,
+    binding_form,
+    _owner,
+    _repo,
+)
 from github_repo_auditor.project_registry import (
     _build_registry,
     build_index,
@@ -30,6 +35,11 @@ def _validate_registry_input(truth):
             value = identity.get(field)
             if value is not None and not isinstance(value, str):
                 raise IdentityError("Invalid project identity field.")
+        remote = identity.get("repo_full_name")
+        if remote:
+            parts = remote.split("/")
+            if len(parts) != 2 or not _owner(parts[0]) or not _repo(parts[1]):
+                raise IdentityError("Invalid repository identity.")
 
 
 def private_resolver(truth: dict, selected: dict) -> dict[str, str]:

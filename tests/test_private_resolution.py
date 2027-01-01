@@ -177,3 +177,30 @@ def test_migration_to_qualified_title(select, mode):
         assert table["oldname"] == table["former/tool"] == "alpha/widget"
     else:
         assert "oldname" not in table and "former/tool" not in table
+
+
+@pytest.mark.parametrize(
+    "remote",
+    [
+        "widget",
+        " ",
+        "sample/",
+        "/widget",
+        "sample/a/b",
+        "sample/..",
+        "ſample/widget",
+        "sample/ bad",
+        42,
+    ],
+)
+def test_malformed_repository(select, remote):
+    select(sample())
+    with pytest.raises(IdentityError):
+        resolve(dict(projects=[project("local", remote, "Local")]))
+
+
+@pytest.mark.parametrize("remote", [None, ""])
+def test_empty_repository(select, remote):
+    select(sample())
+    result = resolve(dict(projects=[project("local", remote, "Local")]))
+    assert result["local"] == "supp:local"

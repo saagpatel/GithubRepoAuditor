@@ -207,6 +207,7 @@ def test_legacy_registry_conflict(select, field, reverse):
         "identity_names.py",
         "project_registry.py",
         "private_identity.py",
+        "private_resolution.py",
     ],
 )
 def test_matching_source_drift(select, monkeypatch, source):
@@ -521,6 +522,7 @@ def test_unpacked_source_defaults(select, tmp_path, monkeypatch):
         "registry_parser.py",
         "identity_names.py",
         "private_identity.py",
+        "private_resolution.py",
     ):
         shutil.copyfile(original / name, package / name)
     config = base / "config"

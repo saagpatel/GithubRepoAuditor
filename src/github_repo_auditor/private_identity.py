@@ -79,6 +79,7 @@ def public_digest() -> str:
         "registry_parser.py",
         "identity_names.py",
         "private_identity.py",
+        "private_resolution.py",
     ):
         digests.append(hashlib.sha256(path.with_name(source).read_bytes()).digest())
     return hashlib.sha256(b"".join(digests)).hexdigest()
