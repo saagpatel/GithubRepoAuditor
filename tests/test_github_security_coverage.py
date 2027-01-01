@@ -1508,17 +1508,24 @@ def test_alert_of_unreadable_severity_leaves_the_list_unknown(
 
 
 @pytest.mark.parametrize(
-    ("count", "links", "known"),
+    ("count", "links", "complete"),
     [(99, {}, True), (100, {}, False), (100, {"first": {"url": "x"}}, True)],
 )
-def test_a_full_page_without_any_link_leaves_the_list_unknown(
-    count: int, links: dict, known: bool
+def test_a_full_page_without_any_link_is_not_complete(
+    count: int, links: dict, complete: bool
 ) -> None:
     page = _Response(200, [_dependabot(n, "high") for n in range(1, count + 1)])
     page.links = links
-    observed = _providers(_one_repository(page, _Response(), _Response()))["dependabot"]
-    assert observed["counts"]["high"] == count
-    assert ("open_alerts" in observed) is known
+    checked = _providers(_one_repository(page, _Response(), _Response()))["dependabot"]
+    assert checked["pagination_complete"] is complete
+    if complete:
+        assert checked["counts"]["high"] == count
+        assert len(checked["open_alerts"]) == count
+    else:
+        assert checked["state"] == "not_requested"
+        assert checked["reason"] == "full_page_without_pagination_link"
+        assert checked["counts"] is None
+        assert "open_alerts" not in checked
 
 
 def test_alerts_on_several_pages_are_read_in_full_every_time() -> None:
