@@ -24,7 +24,7 @@ _LONG_NAMES = (
     (r"GNU Affero General Public", "AGPL"), (r"GNU (?:Lesser|Library) General Public", "LGPL"), (r"GNU General Public", "GPL"), (r"Mozilla Public", "MPL"), (r"Eclipse Public", "EPL"), (r"European Union Public", "EUPL"),
     (r"Python Software Foundation", "PSF"), (r"Boost Software", "BSL"),
 )
-_FAMILY = re.compile(r"(?<![A-Z])(AGPL|LGPL|GPL|MPL|EPL|EUPL|APACHE|BSD|MIT|ISC|PSF|UNLICENSE|ZLIB|BSL|CC0)(?![A-Z]{2})(?:[ -]*(?:SOFTWARE )?(?:LICEN[CS]E)?,?[ -]*(?:VERSION |V)?(\d))?")
+_FAMILY = re.compile(r"(?<![A-Z])(AGPL|LGPL|GPL|MPL|EPL|EUPL|APACHE|BSD|MIT|ISC|PSF|UNLICENSE|ZLIB|BSL|CC0)(?![A-Z]{2})(?:[ -]*(?:SOFTWARE )?(?:LICEN[CS]E)?,?[ -]*(?:VERSION |V\.? ?)?(\d))?")
 
 
 _OTHER_FAMILY = re.compile(r"\b(ARTISTIC|WTFPL|PUBLIC DOMAIN|CREATIVE COMMONS|CC-BY|PROPRIETARY|COMMERCIAL)\b")  # only in a name: a long text may speak of them
@@ -64,8 +64,12 @@ def _ids(expression: str) -> list[str]:
 
 
 def _known_expression(words: str) -> bool:
-    """Whether the older field holds an SPDX expression as well, and not a name such as "GPL v3"."""
-    return len(words) <= 300 and bool(_EXPRESSION.fullmatch(words)) and all(_SPDX.fullmatch(word) for word in _ids(words))
+    """Whether the older field holds an SPDX expression as well, and not a name such as "GPLv3" or "GPL v3 or later"."""
+    if len(words) > 300 or not _EXPRESSION.fullmatch(words):
+        return False
+    known = [bool(_SPDX.fullmatch(word)) for word in _ids(words)]
+    short = [not sure and _FAMILY.fullmatch(word.upper()) is not None for sure, word in zip(known, _ids(words))]
+    return not any(short) and (any(known) or any(re.search(r"[A-Za-z]-\d", word) for word in _ids(words)))
 
 
 def _families(words: str) -> dict[str, set[str]]:
@@ -81,11 +85,15 @@ def _families(words: str) -> dict[str, set[str]]:
     return found
 
 
+def _meaning(classifier: str) -> tuple[re.Match, str, str] | None:
+    return next(((m, family, means) for said, family, means in _MEANS if (m := re.fullmatch(said, classifier))), None)
+
+
 def fits(classifier: str, declared: str, exact: bool) -> bool:
     """Whether a classifier can mean this license. An SPDX expression is compared exactly, version included. Any other name is
     compared by the kind of license and its main version, and one that names no kind, such as "see LICENSE", does not speak
     against any classifier."""
-    entry = next(((m, family, means) for said, family, means in _MEANS if (m := re.fullmatch(said, classifier))), None)
+    entry = _meaning(classifier)
     if exact:
         if entry is None or not _EXPRESSION.fullmatch(declared):
             return False
@@ -112,6 +120,9 @@ def agreed_license(sources: Iterable[Stated]) -> str | None:
         raise Odd(f"PyPI and the wheels do not state the same license: {' / '.join(stated[:60] for stated, _ in declared)}")
     if len(classified) > 1:
         raise Odd(f"PyPI and the wheels do not have the same license classifiers: {' / '.join(', '.join(one) for one in classified)}")
+    for one in classified[0] if classified else ():
+        if _meaning(one) is None:
+            raise Odd(f"the license classifier {one!r} is not one that is understood")
     for stated, exact in declared:
         for one in classified[0] if classified else ():
             if not fits(one, stated, exact):

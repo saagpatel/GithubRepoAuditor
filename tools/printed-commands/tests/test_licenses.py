@@ -76,11 +76,37 @@ class LicenseTests(ToolTestCase):
         for classifier, name, good in (  # by its kind and main version
             ("MIT", "MIT License", True), ("BSD", "The MIT License (MIT)", False), ("BSD", "BSD 3-Clause", True), ("BSD", "New BSD License", True), ("Apache Software", "Apache License, Version 2.0", True), ("Apache Software", "Apache 2", True), ("MIT", "Apache 2.0", False), (v3, "GPLv3", True), (v3, "GPL v2", False),
             (v3, "GNU General Public License v3.0", True), (v3, "GNU Lesser General Public License v3", False), (v3, "LGPLv3", False), (v2, "GNU GPL", True), ("Mozilla Public License 2.0 (MPL 2.0)", "Mozilla Public License 1.1", False), ("Artistic", "MIT License", False), ("MIT", "MIT or Apache 2.0", True),
-            ("MIT", "MIT OR GNU General Public License v3", True), (v3, "MIT OR GNU General Public License v3", True), (v3, "MIT or GNU General Public License v3", True), ("BSD", "MIT OR GNU General Public License v3", False), ("MIT", "CC-BY-4.0", False),
+            ("MIT", "MIT OR GNU General Public License v3", True), (v3, "MIT OR GNU General Public License v3", True), (v3, "MIT or GNU General Public License v3", True), ("BSD", "MIT OR GNU General Public License v3", False), ("MIT", "CC BY 4.0", True), ("MIT", "Creative Commons BY 4.0", False),
             ("MIT", "Artistic License", False), ("Artistic", "Artistic License 2.0", True), ("MIT", "Proprietary", False), ("MIT", "Public Domain", False), ("Public Domain", "Public Domain", True), ("MIT", "see LICENSE", True), ("MIT", "Permitted by LIMITED use", True), ("Other/Proprietary", "Proprietary", True),
         ):
             self.assertFalse(read_license(said(name)).exact, name)
             self.assertEqual(fits(classifier, name, False), good, (classifier, name))
+
+    def test_an_expression_in_the_older_field(self):
+        """It is read as in the newer one, also when one of its licenses is not known."""
+        v3, later = "GNU General Public License v3 (GPLv3)", "GNU General Public License v3 or later (GPLv3+)"
+        for name, classifier, good in (
+            ("MIT-0 OR CC-BY-4.0", "MIT License", False), ("MIT OR CC-BY-4.0", "MIT License", True), ("mit or cc-by-4.0", "MIT License", True), ("GPL-3.0-only OR CC-BY-4.0", later, False), ("GPL-3.0-only OR CC-BY-4.0", v3, True), ("GPL-3.0-or-later AND Beerware", later, True),
+        ):
+            for info in (said(name, classifier), said(None, classifier, expression=name)):
+                with self.subTest(info=info):
+                    if good:
+                        self.assertEqual(agreed_license([read_license(info)]), name)
+                    else:
+                        self.assertRaises(Odd, agreed_license, [read_license(info)])
+        for name in ("GPLv3", "GPL-3", "GPL v3 or later", "GPLv3 or MIT", "BSD", "Apache-2", "see LICENSE", "LICENSE", "Proprietary"):
+            self.assertFalse(read_license(said(name)).exact, name)
+
+    def test_a_version_in_a_notice(self):
+        notice = "This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.\nIf a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/."
+        self.assertRaises(Odd, agreed_license, [read_license(said(notice, "Mozilla Public License 1.1 (MPL 1.1)"))])
+        self.assertEqual(agreed_license([read_license(said(notice, "Mozilla Public License 2.0 (MPL 2.0)"))]), "Mozilla Public License 2.0 (MPL 2.0)" + NOTE)
+        for version in ("v2", "v.2", "v. 2", "version 2", ", version 2.0", "-2", " 2"):
+            self.assertRaises(Odd, agreed_license, [read_license(said("GNU GPL " + version, "GNU General Public License v3 (GPLv3)"))])
+
+    def test_a_classifier_that_is_not_known(self):
+        for info in (said(None, "License :: Freeware"), said("see LICENSE", "License :: Freeware"), said("MIT", "License :: Freeware"), said(None, "MIT License", "License :: Freeware"), said(None, "Academic Free License (AFL)")):
+            self.assertRaisesRegex(Odd, "not one that is understood", agreed_license, [read_license(info)])
 
     def test_an_expression_that_is_not_known(self):
         for name in ("CC-BY-4.0", "WTFPL", "Beerware", "see LICENSE", "MIT License"):
