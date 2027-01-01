@@ -21,7 +21,7 @@ def said(license=None, *classifiers, expression=None):
 class LicenseTests(ToolTestCase):
     def test_one_source(self):
         for info, want in (
-            ({}, None), (said(), None), (said("UNKNOWN"), None), (said(" unknown "), None), (said("MIT"), "MIT"), (said("MIT", expression="MIT"), "MIT"), (said("UNKNOWN", expression="MIT"), "MIT"), (said("MIT", expression="UNKNOWN"), "MIT"), (said("", expression=LONG), LONG),
+            ({}, None), (said("mit", expression="MIT"), "MIT"), (said(), None), (said("UNKNOWN"), None), (said(" unknown "), None), (said("MIT"), "MIT"), (said("MIT", expression="MIT"), "MIT"), (said("UNKNOWN", expression="MIT"), "MIT"), (said("MIT", expression="UNKNOWN"), "MIT"), (said("", expression=LONG), LONG),
             (said("A License\n\nPermission is hereby granted", "Topic :: X", "MIT License"), "MIT" + NOTE), (said(None, "License :: OSI Approved", "License :: Other/Proprietary License"), "Other/Proprietary" + NOTE), (said(MIT_TEXT), None), (said(MIT_TEXT, "MIT License"), "MIT" + NOTE),
             (said(None, "MIT License", "Apache Software License"), "Apache Software, MIT" + NOTE), (said("see LICENSE", "MIT License"), "see LICENSE"), (said("x" * 81), None),
         ):
@@ -35,11 +35,12 @@ class LicenseTests(ToolTestCase):
         """Every pair and every three of these, in every order: accepted or refused alike, and refused when any pair is."""
         every = [read_license(info) for info in (
             said(), said("MIT"), said(expression="mit"), said("GPL-3.0-only"), said(None, "MIT License"), said(None, "BSD License"), said("MIT", "MIT License"), said("BSD"), said("see LICENSE"), said(MIT_TEXT), said(None, "GNU General Public License v3 (GPLv3)"), said("GPLv2"),
+            said("MIT-0 or Apache-2.0"), said(expression="MIT-0 OR Apache-2.0"), said(expression="CC-BY-4.0"), said("mit"),
         )]
 
         def answer(sources):
             try:
-                return (agreed_license(sources) or "").casefold()
+                return agreed_license(sources)
             except Odd:
                 return Odd
 
@@ -69,12 +70,22 @@ class LicenseTests(ToolTestCase):
             (v3, "LGPL-3.0-only", False), (later, "GPL-3.0-or-later", True), (later, "GPL-3.0-only", False), (v2, "GPL-3.0-only", False), (v2, "GPL-2.0-only WITH Classpath-exception-2.0", True), ("GNU Lesser General Public License v2 (LGPLv2)", "LGPL-2.1-only", True), ("GNU Affero General Public License v3", "AGPL-3.0-only", False),
             ("Mozilla Public License 2.0 (MPL 2.0)", "MPL-2.0", True), ("Mozilla Public License 1.1 (MPL 1.1)", "MPL-2.0", False), ("GNU General Public License (GPL)", "GPL-2.0-only", True), ("Other/Proprietary", "MIT", False), ("MIT", "Apache-2.0 WITH MIT", False),
             ("MIT", "mit", True), ("BSD", "mit", False), ("Artistic", "MIT", False),
-            # not an SPDX name: by its kind and main version
+        ):
+            for exact in (True, read_license(said(name)).exact):  # the older field holds an SPDX name too
+                self.assertEqual(fits(classifier, name, exact), good, (classifier, name, exact))
+        for classifier, name, good in (  # by its kind and main version
             ("MIT", "MIT License", True), ("BSD", "The MIT License (MIT)", False), ("BSD", "BSD 3-Clause", True), ("BSD", "New BSD License", True), ("Apache Software", "Apache License, Version 2.0", True), ("Apache Software", "Apache 2", True), ("MIT", "Apache 2.0", False), (v3, "GPLv3", True), (v3, "GPL v2", False),
             (v3, "GNU General Public License v3.0", True), (v3, "GNU Lesser General Public License v3", False), (v3, "LGPLv3", False), (v2, "GNU GPL", True), ("Mozilla Public License 2.0 (MPL 2.0)", "Mozilla Public License 1.1", False), ("Artistic", "MIT License", False), ("MIT", "MIT or Apache 2.0", True),
-            ("MIT", "see LICENSE", True), ("MIT", "Permitted by LIMITED use", True), ("Other/Proprietary", "Proprietary", True),
+            ("MIT", "MIT OR GNU General Public License v3", True), (v3, "MIT OR GNU General Public License v3", True), (v3, "MIT or GNU General Public License v3", True), ("BSD", "MIT OR GNU General Public License v3", False), ("MIT", "CC-BY-4.0", False),
+            ("MIT", "Artistic License", False), ("Artistic", "Artistic License 2.0", True), ("MIT", "Proprietary", False), ("MIT", "Public Domain", False), ("Public Domain", "Public Domain", True), ("MIT", "see LICENSE", True), ("MIT", "Permitted by LIMITED use", True), ("Other/Proprietary", "Proprietary", True),
         ):
-            self.assertEqual(fits(classifier, name), good, (classifier, name))
+            self.assertFalse(read_license(said(name)).exact, name)
+            self.assertEqual(fits(classifier, name, False), good, (classifier, name))
+
+    def test_an_expression_that_is_not_known(self):
+        for name in ("CC-BY-4.0", "WTFPL", "Beerware", "see LICENSE", "MIT License"):
+            self.assertRaises(Odd, agreed_license, [read_license(said(None, "MIT License", expression=name))])
+            self.assertEqual(agreed_license([read_license(said(expression=name))]), name)
 
 
 if __name__ == "__main__":
