@@ -23,7 +23,7 @@ PORTFOLIO_COHORT_PLAN_SCHEMA_VERSION = "PortfolioCohortPlanV1"
 COHORT_TRANSITION_PROTOCOL = "portfolio-default-attention-transition-v1"
 COHORT_TRANSITION_KINDS = frozenset({"steady", "shrink", "expand", "swap"})
 
-_COMMIT_RE_TEXT = "[0-9a-f]{40}"
+_COMMIT_RE_TEXT = "[0-9a-f]{40}|[0-9a-f]{64}"
 _SHA256_RE_TEXT = "[0-9a-f]{64}"
 
 

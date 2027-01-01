@@ -441,3 +441,21 @@ def test_plan_digest_identifies_only_the_snapshot_that_passed_validation(
         assert plan["source"]["prior_truth_sha256"] == hashlib.sha256(first).hexdigest()
     assert reads == [first]
     assert read_bytes(truth) == replacement
+
+
+def test_plan_accepts_sha256_producer_commit() -> None:
+    payload = build_cohort_plan_payload(
+        generated_at=NOW,
+        producer_commit="a" * 64,
+        producer_repository="saagpatel/GithubRepoAuditor",
+        catalog_sha256="c" * 64,
+        workspace_root="/workspace",
+        prior_truth_path="/tmp/portfolio-truth-latest.json",
+        prior_truth_sha256="b" * 64,
+        prior_truth_generated_at=NOW.isoformat(),
+        policy="portfolio-default-attention-v1",
+        prospective_repositories=("d/a",),
+        prior_published_repositories=("d/a",),
+    )
+
+    assert validate_cohort_plan(payload).required_repositories == ("d/a",)

@@ -705,12 +705,12 @@ def test_portable_contract_requires_security_receipt_binding(missing: str) -> No
         validate_truth_snapshot_payload(fixture)
 
 
-def _valid_producer_evidence() -> dict[str, object]:
+def _valid_producer_evidence(commit: str = "a" * 40) -> dict[str, object]:
     verified_at = GENERATED_AT.isoformat()
     return ProducerEvidence(
         repository="saagpatel/GithubRepoAuditor",
         expected_repository="saagpatel/GithubRepoAuditor",
-        commit="a" * 40,
+        commit=commit,
         ref="refs/heads/main",
         checkout_role="canonical-producer",
         checkout_path="/demo-workspace/producer",
@@ -720,7 +720,7 @@ def _valid_producer_evidence() -> dict[str, object]:
         receipt_id=producer_evidence_receipt_id(
             repository="saagpatel/GithubRepoAuditor",
             expected_repository="saagpatel/GithubRepoAuditor",
-            commit="a" * 40,
+            commit=commit,
             ref="refs/heads/main",
             checkout_role="canonical-producer",
             checkout_path="/demo-workspace/producer",
@@ -1834,3 +1834,25 @@ def test_fixture_contains_only_public_safe_synthetic_identity() -> None:
     raw = fixture_bytes().decode().lower()
     for forbidden in ("/users/", "saagpatel", "saagar", "@gmail.com", "gmail"):
         assert forbidden not in raw
+
+
+def test_contract_accepts_sha256_producer_commit() -> None:
+    fixture = build_contract_fixture()
+    fixture["producer"] = _valid_producer_evidence(commit="e" * 64)
+    fixture["inputs"]["github_security"] = {
+        "source_id": "github-security-coverage-receipt",
+        "schema_version": "GitHubSecurityCoverageReceiptV1",
+        "produced_at": GENERATED_AT.isoformat(),
+        "state": "fresh",
+        "age_hours": 0.0,
+        "producer_commit": "e" * 64,
+        "cohort_policy": "portfolio-default-attention-v1",
+        "cohort_repository_count": sum(
+            project["security"]["cohort_member"] for project in fixture["projects"]
+        ),
+        "path": "/demo-workspace/github-security.json",
+        "receipt_id": "sha256:" + "b" * 64,
+        "content_sha256": "b" * 64,
+    }
+
+    validate_truth_snapshot_payload(fixture, allow_synthetic_security_matrix=True)
