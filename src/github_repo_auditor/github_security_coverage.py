@@ -629,10 +629,11 @@ def _validate_provider_conditional_domain(
         valid = (
             http_status == 200 and result == ("modified" if requested else "not_used")
         ) or (http_status == 304 and requested and result == "not_modified")
+    elif state == "not_requested" and reason == "full_page_without_pagination_link":
+        valid = result == "incomplete"
     elif state == "not_requested":
         incomplete_reasons = {
             "base_request_limit",
-            "full_page_without_pagination_link",
             "quota_reserve_before_pagination_complete",
             "total_request_limit",
         }
@@ -910,6 +911,13 @@ def validate_normalized_security_provider(
             raise SecurityCoverageError(f"{provider}.observed_at is future-dated")
     elif state != "not_requested":
         raise SecurityCoverageError(f"{provider}.observed_at is required for {state}")
+    # Only an answered request can show a full page.
+    if value.get("reason") == "full_page_without_pagination_link" and (
+        observed_at is None
+    ):
+        raise SecurityCoverageError(
+            f"{provider}.observed_at is required for a full page without a link"
+        )
 
     if max_age_hours is not None:
         if max_age_hours <= 0:
