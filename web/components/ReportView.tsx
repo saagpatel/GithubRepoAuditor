@@ -37,7 +37,7 @@ export default function ReportView({ report }: { report: Report }) {
 				<span className="label">
 					Want the deep scan — code quality, secrets, dependency age?
 				</span>
-				<code>pipx run github-repo-auditor audit {report.username}</code>
+				<code>pipx run --spec github-repo-auditor audit {report.username}</code>
 			</div>
 
 			<WaitlistForm source={report.username} />
