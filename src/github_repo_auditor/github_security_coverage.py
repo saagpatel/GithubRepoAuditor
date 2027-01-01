@@ -124,6 +124,7 @@ _PROVIDER_NOT_REQUESTED_REASONS = frozenset(
         "base_request_limit",
         "collection_halted",
         "fixture_not_requested",
+        "full_page_without_pagination_link",
         "quota_reserve",
         "quota_reserve_before_pagination_complete",
         "rate_limited",
@@ -219,6 +220,8 @@ _COUNT_KEYS = {
     "secret_scanning": ("open",),
 }
 _ALERTS_PER_PAGE = 100
+# Dependabot pages by cursor only; these endpoints also accept a page number.
+_NUMBERED_PAGE_PROVIDERS = ("code_scanning", "secret_scanning")
 # The severities whose alerts are listed one by one in ``open_alerts``.
 _BLOCKING_SEVERITIES = {
     "dependabot": ("critical", "high"),
@@ -631,6 +634,7 @@ def _validate_provider_conditional_domain(
     elif state == "not_requested":
         incomplete_reasons = {
             "base_request_limit",
+            "full_page_without_pagination_link",
             "quota_reserve_before_pagination_complete",
             "total_request_limit",
         }
@@ -1478,7 +1482,9 @@ def _fetch_provider(
     prior: dict[str, Any],
 ) -> tuple[dict[str, Any], bool]:
     endpoint = _ENDPOINTS[provider]
-    next_url: str | None = f"{api_base_url}/repos/{repo_full_name}/{endpoint}"
+    first_url = f"{api_base_url}/repos/{repo_full_name}/{endpoint}"
+    next_url: str | None = first_url
+    page_number = 1
     params: dict[str, str] = {"state": "open", "per_page": str(_ALERTS_PER_PAGE)}
     headers: dict[str, str] = {}
     # "Not modified" would only repeat what the prior receipt knows, so a receipt
@@ -1507,7 +1513,7 @@ def _fetch_provider(
         try:
             response = session.get(
                 next_url,
-                params=params if first_response else None,
+                params=params or None,
                 headers=headers if first_response else None,
                 timeout=30,
             )
@@ -1537,7 +1543,14 @@ def _fetch_provider(
             if reserve_reached:
                 budget.stop_reason = "quota_reserve"
             prior_counts = prior.get("counts")
-            if prior.get("state") != "observed" or not isinstance(prior_counts, dict):
+            # Only the first request carries the prior tag, so only its "not
+            # modified" speaks for the prior receipt.
+            if (
+                not first_response
+                or not prior_etag
+                or prior.get("state") != "observed"
+                or not isinstance(prior_counts, dict)
+            ):
                 return (
                     _provider_result(
                         provider,
@@ -1616,11 +1629,24 @@ def _fetch_provider(
                 False,
             )
         next_url = response.links.get("next", {}).get("url")
+        page_number += 1
+        next_params: dict[str, str] = {}
         if next_url:
             several_pages = True
-        elif len(page) >= _ALERTS_PER_PAGE and not response.links:
-            # A full page without any link does not say whether it was the last.
-            listed.append({"number": None, "severity": None})
+        elif (
+            len(page) >= _ALERTS_PER_PAGE
+            and not response.links
+            and provider in _NUMBERED_PAGE_PROVIDERS
+            and not reserve_reached
+            and budget.total_requests < budget.total_limit
+        ):
+            next_url = first_url
+            next_params = {
+                "state": "open",
+                "per_page": str(_ALERTS_PER_PAGE),
+                "page": str(page_number),
+            }
+            several_pages = True
         if reserve_reached:
             budget.stop_reason = "quota_reserve"
             if next_url:
@@ -1635,8 +1661,22 @@ def _fetch_provider(
                     ),
                     True,
                 )
+        if not next_url and len(page) >= _ALERTS_PER_PAGE and not response.links:
+            # A full page without any link does not prove it was the last, and
+            # the next one could not be asked for by number.
+            return (
+                _provider_result(
+                    provider,
+                    state="not_requested",
+                    observed_at=now_iso,
+                    reason="full_page_without_pagination_link",
+                    conditional_request=bool(prior_etag),
+                    conditional_result="incomplete",
+                ),
+                reserve_reached,
+            )
         first_response = False
-        params = {}
+        params = next_params
         headers = {}
 
     result = _provider_result(

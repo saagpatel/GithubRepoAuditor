@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
 from github_repo_auditor.github_security_coverage import (
     DEFAULT_BASE_REQUEST_LIMIT,
@@ -1508,17 +1509,160 @@ def test_alert_of_unreadable_severity_leaves_the_list_unknown(
 
 
 @pytest.mark.parametrize(
-    ("count", "links", "known"),
+    ("count", "links", "complete"),
     [(99, {}, True), (100, {}, False), (100, {"first": {"url": "x"}}, True)],
 )
-def test_a_full_page_without_any_link_leaves_the_list_unknown(
-    count: int, links: dict, known: bool
+def test_a_full_page_without_any_link_is_not_complete(
+    count: int, links: dict, complete: bool
 ) -> None:
     page = _Response(200, [_dependabot(n, "high") for n in range(1, count + 1)])
     page.links = links
-    observed = _providers(_one_repository(page, _Response(), _Response()))["dependabot"]
-    assert observed["counts"]["high"] == count
-    assert ("open_alerts" in observed) is known
+    checked = _providers(_one_repository(page, _Response(), _Response()))["dependabot"]
+    assert checked["pagination_complete"] is complete
+    if complete:
+        assert checked["counts"]["high"] == count
+        assert len(checked["open_alerts"]) == count
+    else:
+        assert checked["state"] == "not_requested"
+        assert checked["reason"] == "full_page_without_pagination_link"
+        assert checked["counts"] is None
+        assert "open_alerts" not in checked
+
+
+def _numbered_alerts(provider: str, numbers: range) -> list[dict[str, Any]]:
+    if provider == "code_scanning":
+        return [{"number": n, "rule": {"severity": "error"}} for n in numbers]
+    return [{"number": n} for n in numbers]
+
+
+@pytest.mark.parametrize("provider", ["code_scanning", "secret_scanning"])
+@pytest.mark.parametrize("beyond", [0, 1])
+def test_a_full_page_without_any_link_is_followed_by_page_number(
+    provider: str, beyond: int
+) -> None:
+    full = _Response(
+        200,
+        _numbered_alerts(provider, range(1, 101)),
+        headers={"ETag": '"page"'},
+    )
+    rest = _Response(200, _numbered_alerts(provider, range(101, 101 + beyond)))
+    pages = [_Response(), _Response(), _Response()]
+    position = ("dependabot", "code_scanning", "secret_scanning").index(provider)
+    pages[position : position + 1] = [full, rest]
+    session = _Session([*pages, _remote_graphql_response(1)])
+
+    observed = _providers(_collect(session=session, cohort_count=1))[provider]
+
+    assert session.calls[position + 1][0] == session.calls[position][0]
+    assert session.calls[position + 1][1]["params"] == {
+        "state": "open",
+        "per_page": "100",
+        "page": "2",
+    }
+    assert len(observed["open_alerts"]) == 100 + beyond
+    assert observed["etag"] is None
+
+
+@pytest.mark.parametrize("provider", ["code_scanning", "secret_scanning"])
+@pytest.mark.parametrize(
+    ("answer", "state"),
+    [
+        (_Response(404), "not_found"),
+        (_Response(500), "transient_error"),
+        (_Response(200, {"message": "not a list"}), "malformed"),
+        (requests.ConnectionError("made up"), "transient_error"),
+    ],
+)
+def test_a_failed_next_page_request_never_completes_the_check(
+    provider: str, answer: _Response | Exception, state: str
+) -> None:
+    full = _Response(200, _numbered_alerts(provider, range(1, 101)))
+    pages: list[Any] = [_Response(), _Response(), _Response()]
+    position = ("dependabot", "code_scanning", "secret_scanning").index(provider)
+    pages[position : position + 1] = [full, answer]
+
+    class _FailingSession(_Session):
+        def get(self, url: str, **kwargs: Any) -> _Response:
+            response = super().get(url, **kwargs)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+    session = _FailingSession([*pages, _remote_graphql_response(1)])
+
+    checked = _providers(_collect(session=session, cohort_count=1))[provider]
+
+    assert session.calls[position + 1][1]["params"]["page"] == "2"
+    assert checked["state"] == state
+    assert checked["completed"] is False
+    assert checked["pagination_complete"] is False
+    assert checked["counts"] is None
+    assert checked["zero_findings"] is None
+    assert "open_alerts" not in checked
+
+
+@pytest.mark.parametrize("provider", ["code_scanning", "secret_scanning"])
+@pytest.mark.parametrize("next_url", [None, "https://x.test/2"])
+def test_not_modified_on_a_later_page_does_not_repeat_the_prior_counts(
+    provider: str, next_url: str | None
+) -> None:
+    position = ("dependabot", "code_scanning", "secret_scanning").index(provider)
+    tagged = {"ETag": '"stable"'}
+    empty = [_Response(), _Response(), _Response()]
+    empty[position] = _Response(headers=tagged)
+    prior = _one_repository(*empty)
+    assert _providers(prior)[provider]["etag"] == '"stable"'
+
+    full = _Response(
+        200,
+        _numbered_alerts(provider, range(1, 101)),
+        headers=tagged,
+        next_url=next_url,
+    )
+    pages = [_Response(), _Response(), _Response()]
+    pages[position : position + 1] = [full, _Response(304)]
+
+    checked = _providers(_one_repository(*pages, prior=prior))[provider]
+
+    assert checked["state"] == "malformed"
+    assert checked["completed"] is False
+    assert checked["pagination_complete"] is False
+    assert checked["counts"] is None
+    assert checked["zero_findings"] is None
+    assert checked["etag"] is None
+    assert "open_alerts" not in checked
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [{"base_request_limit": 2, "total_request_limit": 2}, {"quota_reserve": 4000}],
+)
+def test_page_probe_that_cannot_be_afforded_leaves_the_check_incomplete(
+    limits: dict[str, int],
+) -> None:
+    full = _Response(200, _numbered_alerts("code_scanning", range(1, 101)))
+    responses = [full] if "quota_reserve" in limits else [_Response(), full]
+    if "quota_reserve" in limits:
+        # Dependabot has its own quota headroom, so code scanning is still read.
+        responses.insert(0, _Response(headers={"X-RateLimit-Remaining": "5000"}))
+    session = _Session(responses)
+
+    receipt = collect_security_coverage(
+        _truth(1),
+        token="opaque-test-token",
+        expected_cohort_count=1,
+        session=session,
+        now=NOW,
+        producer_commit="a" * 40,
+        api_base_url="https://api.example.test",
+        **limits,
+    )
+
+    observed = _providers(receipt)["code_scanning"]
+    assert observed["state"] == "not_requested"
+    assert observed["reason"] == "full_page_without_pagination_link"
+    assert observed["counts"] is None
+    assert not any("page" in (call[1].get("params") or {}) for call in session.calls)
 
 
 def test_alerts_on_several_pages_are_read_in_full_every_time() -> None:
