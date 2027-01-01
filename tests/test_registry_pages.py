@@ -31,7 +31,7 @@ def test_conflicting_scoring_rows(monkeypatch, reverse):
                 }
             ],
             "has_more": not i,
-            "next_cursor": "next",
+            "next_cursor": "next" if not i else None,
         }
         return response
 
@@ -155,3 +155,53 @@ def test_page_sources(monkeypatch, reverse):
     rows[1] = ("Second", padded)
     with pytest.raises(IdentityError):
         reg.build_project_registry(truth)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_collection_completeness_precedes_conflicts(monkeypatch, reverse):
+    from github_repo_auditor import notion_client
+
+    def row(page):
+        return {
+            "id": page,
+            "properties": {"Project Name": {"title": [{"plain_text": "First"}]}},
+        }
+
+    def collect(last):
+        response = Mock(status_code=200)
+        response.json.side_effect = [
+            {"results": [row(PAGE)], "has_more": True, "next_cursor": "cursor"},
+            last,
+        ]
+        monkeypatch.setattr(
+            notion_client, "query_notion_collection", lambda *args, **kw: response
+        )
+        result = reg.fetch_scoring_pageids("fixture", "fixture")
+        assert response.json.call_count == 2
+        return result
+
+    rows = [row(OTHER), {}]
+    assert (
+        collect({"results": rows[::-1] if reverse else rows, "has_more": False}) == {}
+    )
+    assert (
+        collect(
+            {
+                "results": [row(OTHER)],
+                "has_more": False,
+                "request_status": {"type": "incomplete"},
+            }
+        )
+        == {}
+    )
+    assert (
+        collect({"results": [row(PAGE)], "has_more": False, "next_cursor": "cursor"})
+        == {}
+    )
+    assert collect(
+        {
+            "results": [row(PAGE)],
+            "has_more": False,
+            "request_status": {"type": "complete"},
+        }
+    ) == {"First": PAGE}

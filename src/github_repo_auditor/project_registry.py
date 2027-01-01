@@ -763,7 +763,7 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
     """
     from github_repo_auditor.notion_client import query_notion_collection
 
-    result: dict[str, str] = {}
+    rows = []
     cursor: str | None = None
     seen_cursors = set()
     try:
@@ -779,6 +779,13 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
                 payload.get("has_more"), bool
             ):
                 return {}
+            if "request_status" in payload:
+                request_status = payload["request_status"]
+                if (
+                    not isinstance(request_status, dict)
+                    or request_status.get("type") != "complete"
+                ):
+                    return {}
             for page in payload["results"]:
                 if (
                     not isinstance(page, dict)
@@ -797,9 +804,10 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
                 name = "".join(seg.get("plain_text", "") for seg in segments).strip()
                 if name:
                     page_id = _page_identity(page["id"], strict=False)
-                    if result.setdefault(name, page_id) != page_id:
-                        raise IdentityError("Conflicting scoring page IDs.")
-            if not payload.get("has_more"):
+                    rows.append((name, page_id))
+            if not payload["has_more"]:
+                if payload.get("next_cursor") is not None:
+                    return {}
                 break
             cursor = payload.get("next_cursor")
             if (
@@ -813,4 +821,9 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
         raise
     except Exception:
         return {}
+    # Only complete, structurally valid collections establish ownership.
+    result: dict[str, str] = {}
+    for name, page_id in rows:
+        if result.setdefault(name, page_id) != page_id:
+            raise IdentityError("Conflicting scoring page IDs.")
     return result
