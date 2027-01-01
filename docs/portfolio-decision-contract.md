@@ -55,7 +55,10 @@ This holds as long as each digest is built with the one before as
   the times stored with the question.
 - Each check must also list its open alerts, even when that list is empty. An alert
   whose severity nobody can read is in no count, so a zero alone closes nothing. The
-  same holds for a full page of 100 alerts without any link to a next page.
+  same holds for a full page of 100 alerts without any link to a next page: that check
+  is not complete, unless it can ask for the next page by number and read it. It can
+  for code and secret scanning while the request budget allows it; Dependabot has no
+  page numbers.
 - A question that cannot be listed is a row in `withheld_decisions`. Questions beyond
   the limit are there with `READBACK_STILL_OPEN`, and `truncated_decision_count`
   still counts them.
