@@ -5,6 +5,7 @@ only ever paired inside its own object, and a word in a string or a comment is n
 is written line by line."""
 from __future__ import annotations
 
+import itertools
 import re
 from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
 
@@ -252,13 +253,14 @@ def _matched(found: Sequence[Token]) -> Set[int]:
 # ---------------------------------------------------------------- one pass over the tokens
 
 class _Group:
-    __slots__ = ("mark", "pos", "parts", "items", "found", "tables", "col")
+    __slots__ = ("mark", "pos", "parts", "items", "found", "others", "tables", "col")
 
     def __init__(self, mark: str, pos: int, col: int = -1):
         self.mark, self.pos, self.col = mark, pos, col
         self.parts: list = []  # of the entry being read: tokens and closed groups
         self.items: List[Optional[Token]] = []  # of a list; None for anything but one text or word
         self.found: Dict[str, Tuple[int, Value]] = {}
+        self.others: List[Tuple[str, Tuple[int, Value]]] = []  # what a key has in the other branches of a template
         self.tables: Dict[Tuple[str, ...], Dict[str, Tuple[int, Value]]] = {}  # TOML: what a.b.KEY = ... says of a.b
 
 
@@ -270,6 +272,26 @@ _NULL = ("null", "Null", "NULL", "~", "None", "undefined")
 
 def _kinds(parts: list) -> List[str]:
     return [part.kind if isinstance(part, Token) else "group" for part in parts]
+
+
+def _apart(one: Value, other: Value) -> bool:
+    """Whether they stand in two branches of a template of which only one is ever used."""
+    return any(a[0] == b[0] and a[1] != b[1] for a, b in zip(one.branch, other.branch))
+
+
+def _worlds(group: _Group) -> List[Dict[str, Tuple[int, Value]]]:
+    """The object as it is, or as each choice of the branches in a template makes it."""
+    if not any(value.branch for _, value in group.found.values()):
+        return [group.found]
+    choices: Dict[str, List[Tuple[int, Value]]] = {}
+    for name, entry in (*group.others, *group.found.items()):
+        choices.setdefault(name, []).append(entry)
+    worlds: Dict[Tuple[int, ...], Dict[str, Tuple[int, Value]]] = {}
+    for picked in itertools.islice(itertools.product(*choices.values()), 200):
+        for _, value in picked:
+            world = {name: entry for name, entry in zip(choices, picked) if not _apart(entry[1], value)}
+            worlds[tuple(pos for pos, _ in world.values())] = world
+    return [world for places, world in worlds.items() if not any(set(places) < set(other) for other in worlds)]
 
 
 def _path(parts: Sequence[Token]) -> Tuple[str, ...]:
@@ -344,9 +366,9 @@ class _Reader:
         self.scopes: List[_Group] = []  # in source code: the blocks around this line, by their indentation
 
     def settle(self, group: _Group) -> None:
-        for found in (group.found, *group.tables.values()):
+        for found in (*_worlds(group), *group.tables.values()):
             self.finds.settle(found, self.kind == "yaml")
-        group.found, group.tables = {}, {}
+        group.found, group.tables, group.others = {}, {}, []
 
     def finish(self, by: str = "") -> None:
         """The entry is complete."""
@@ -362,12 +384,12 @@ class _Reader:
         if not parts:
             return
         kinds = _kinds(parts)
+        at = next((i for i, kind in enumerate(kinds) if kind in _SEPARATORS), -1) if group.mark != "[" else -1
+        if not (self.kind == "code" and _typed(parts[at + 1 :])):  # more follows the list, such as [::-1]
+            self.finds.vague.update(part.pos for part in parts[:-1] if isinstance(part, _Group))
         if group.mark == "[":
             group.items.append(parts[0] if kinds in (["text"], ["word"]) else None)
             return
-        at = next((i for i, kind in enumerate(kinds) if kind in _SEPARATORS), -1)
-        if not (self.kind == "code" and _typed(parts[at + 1 :])):  # more follows the list, such as [::-1]
-            self.finds.vague.update(part.pos for part in parts[:-1] if isinstance(part, _Group))
         if at < 1 or kinds[at - 1] not in ("text", "word"):
             return
         key, mark, found, name = parts[at - 1], kinds[at], group.found, parts[at - 1].value
@@ -390,15 +412,16 @@ class _Reader:
             return  # a line of YAML, which lists.py reads
         value = _value(parts[at + 1 :], self.kind)
         value.branch = tuple(self.branch)
-        apart = [other for other, (_, known) in found.items() if any(a[0] == b[0] and a[1] != b[1] for a, b in zip(known.branch, value.branch))]
-        if apart:  # {% if %} and {% else %}: each has its own command, together with what stands outside of them
-            self.finds.settle(found, self.kind == "yaml")
-            for other in apart:
-                del found[other]
+        if name in found and _apart(found[name][1], value):
+            group.others.append((name, found.pop(name)))  # {% if %} and {% else %}: each has its own
         if name in found and mark == ":" and group.mark == "{":
             self.finds.used.add(found[name][1].pos)  # of two equal keys in an object the last one counts
+            group.others = [(other, entry) for other, entry in group.others if other != name or _apart(entry[1], value)]
+        elif name in found and found is group.found:
+            self.settle(group)
+            found = group.found
         elif name in found:
-            self.finds.settle(found, self.kind == "yaml")
+            self.finds.settle(found)
             found.clear()
         found[name] = (key.pos, value)
 

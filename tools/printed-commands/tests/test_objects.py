@@ -167,9 +167,16 @@ class ObjectTests(ToolTestCase):
         for text, want in (
             ('{ {% if a %} "command":"uvx", {% else %} "args":["foo"], {% endif %} "enabled":true }', []), ('{"command":"uvx", {% if a %} "args":["a"] {% elif b %} "args":["b"] {% else %} "args":["c"] {% endif %} }', [["uvx", "a"], ["uvx", "b"], ["uvx", "c"]]),
             ('{ {%- if a -%} "command":"uvx","args":["a"] {%- else -%} "command":"npx","args":["b"] {%- endif -%} }', [["npx", "b"], ["uvx", "a"]]), ('{"command":"uvx", {% if a %} "env":{}, {% endif %} "args":["a"]}', [["uvx", "a"]]),
+            ('{ {% if a %} "command":"uvx", {% else %} "command":"npx", {% endif %} "args":["foo"] }', [["npx", "foo"], ["uvx", "foo"]]), ('{ {% if a %} "command":"uvx", {% else %} "command":["npx", "x"], {% endif %} {% if b %} "args":["a"] {% else %} "args":["b"] {% endif %} }', [["npx", "x", "a"], ["npx", "x", "b"], ["uvx", "a"], ["uvx", "b"]]),
+            ('{ {% if a %} "command":["uvx", "x"], {% else %} "args":["foo"], {% endif %} "b":1 }', [["uvx", "x"]]), ('{ {% if a %} "command":"uvx", {% else %} "command":"npx", {% endif %} "command":"bunx", "args":["a"] }', [["bunx", "a"]]),
             ('{ {% if a %} "command":"uvx", {% endif %} {% if b %} "args":["a"] {% endif %} }', [["uvx", "a"]]), ('{ {% if a %} {% if b %} "command":"uvx", {% endif %} {% else %} "args":["a"] {% endif %} }', []), ('{"command":"uvx", {% set x = 1 %} "args":["a"]}', [["uvx", "a"]]),
         ):
             self.assertEqual(sorted(self.words("a.json", text)), want, text)
+
+    def test_a_list_in_a_list(self):
+        for more, vague in (("[::-1]", True), (" + more", True), ("", False)):
+            finds = read("a.py", f'commands = [["uvx", "foo"]{more}, ["npx", "x"]]')
+            self.assertEqual(sorted(words[0] for pos, words in finds.bare if pos in finds.vague), ["uvx"] if vague else [], more)
 
     def test_two_equal_keys(self):
         for path in ("a.json", "a.js"):

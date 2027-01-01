@@ -12,10 +12,23 @@ _PLACEHOLDER_AT = re.compile(r"<[^<>\s/][^<>\s]*>")  # <PATH>, not a closing tag
 _GLUED = re.compile(r"""(["'])[<>=~!\w.\[][^\s"']{0,200}\1(?=[\s;&|)]|$)""")
 
 
+_QUOTE = re.compile(r"""\\.|(?<=\w)'(?=\w)|(["'`])""")
+
+
+def _open_quote(before: str) -> Optional[str]:
+    """The quote that is open at the end of this text. One in a word, as in don't, or inside other quotes is a letter."""
+    is_open: Optional[str] = None
+    for m in _QUOTE.finditer(before):
+        if m.group(1) and is_open in (None, m.group(1)):
+            is_open = None if is_open else m.group(1)
+    return is_open
+
+
 def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
     """Split shell-like words from s[i:], stopping at an operator, an unmatched
     closing quote or parenthesis, a comment, or the end of the line."""
     toks: List[str] = []
+    start_of_all = i
     n = len(s)
     first = True
     while i < n:
@@ -67,7 +80,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                 if opener and nxt in ("", " ", "\t", ",", ")", "]", ";", "\r", "\n"):
                     # "," is an argument when every quote before it is closed; otherwise this one closes the text around the command
                     close = s.find(ch, j + 1, j + 4000)
-                    opener = close > 0 and s[close + 1 : close + 2] in ("", " ", "\t", ";", "&", "|", ")", "\r", "\n") and s.count(ch, 0, j) % 2 == 0
+                    opener = close > 0 and s[close + 1 : close + 2] in ("", " ", "\t", ";", "&", "|", ")", "\r", "\n") and ch != _open_quote(s[max(0, start_of_all - 4000) : start_of_all])
                 if not opener and j > i and _GLUED.match(s, j):
                     opener = True
                 if opener and s.find(ch, j + 1, j + 4000) != -1:
