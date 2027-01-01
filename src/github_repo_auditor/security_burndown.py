@@ -257,6 +257,11 @@ def _repos_label(repos: tuple[str, ...]) -> str:
     return f"{label} (+{len(repos) - 4} more)" if len(repos) > 4 else label
 
 
+def _cell(text: str) -> str:
+    """Text for one table cell: a ``|`` would shift the columns after it."""
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
 def render_burndown_markdown(report: BurndownReport, source: str = "") -> str:
     """Render the burndown report as a Markdown document.
 
@@ -313,9 +318,12 @@ def render_burndown_markdown(report: BurndownReport, source: str = "") -> str:
         severity_label = entry.severity.upper()
         fix_version = entry.first_patched_version
 
+        # _shown has escaped the backslashes in repo names already.
+        repos = _repos_label(entry.affected_repos).replace("|", "\\|")
+
         lines.append(
-            f"| {advisory_label} | {severity_label} | {fix_version} "
-            f"| {_repos_label(entry.affected_repos)} |"
+            f"| {_cell(advisory_label)} | {severity_label} | {_cell(fix_version)} "
+            f"| {repos} |"
         )
 
     return "\n".join(lines)
