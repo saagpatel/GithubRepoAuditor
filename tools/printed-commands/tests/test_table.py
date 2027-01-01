@@ -1,0 +1,65 @@
+"""The shipped packages.json is complete and loads, and the compact writer round-trips."""
+from __future__ import annotations
+
+import json
+import unittest
+
+from support import TOOL
+import compact_json
+from table import PackageTable
+
+
+class TableTests(unittest.TestCase):
+    """The shipped packages.json is complete and agrees with the repo's own files."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = json.loads((TOOL / "packages.json").read_text())
+
+    def test_every_row_has_a_live_version_and_a_check_date(self):
+        for row in self.doc["packages"]:
+            with self.subTest(row["name"]):
+                for key in ("name", "store", "owner", "source", "live_version", "last_checked", "release_tag", "tag_status"):
+                    self.assertIn(key, row)
+                self.assertTrue(row["live_version"])
+                self.assertRegex(row["last_checked"], r"^\d{4}-\d\d-\d\dT")
+                self.assertTrue(row["release_tag"] or row["tag_status"].startswith("none"))
+                self.assertIn(row["live_version"], row["published_versions"])
+
+    def test_the_named_packages_are_present(self):
+        names = {r["name"] for r in self.doc["packages"]}
+        for name in (
+            "mcp-audits", "mcp-audits-labs", "mcp-audits-proof", "fastmcp-builder", "harness-scorecard", "vcr-core",
+            "mcp-trust", "shadow-mcp", "github-repo-auditor", "checkseal", "saagar-operant-mcp", "saagar-mcp-kit",
+            "saagar-portfolio-mcp",
+        ):
+            self.assertIn(name, names)
+
+    def test_rows_found_by_search_say_so(self):
+        searched = [r for r in self.doc["packages"] if r["found_by"] == "search"]
+        self.assertTrue(searched)
+        for row in searched:
+            self.assertIn("found by search", row["note"].lower())
+
+    def test_table_loads_and_has_no_duplicates(self):
+        table = PackageTable.load(TOOL / "packages.json")
+        self.assertEqual(len(table.rows), len(self.doc["packages"]))
+
+
+class CompactJsonTests(unittest.TestCase):
+    def test_round_trips_and_keeps_one_field_per_line(self):
+        doc = {"name": "x" * 60, "other": "y" * 60, "versions": [f"1.{i}.0" for i in range(40)], "tiny": {"a": 1}}
+        text = compact_json.dumps(doc)
+        self.assertEqual(json.loads(text), doc)
+        lines = text.splitlines()
+        self.assertIn('  "tiny": {"a": 1}', lines)  # a short value stays on its line
+        self.assertTrue(any(ln.startswith('  "name"') for ln in lines))
+        self.assertLess(max(map(len, lines)), 120)  # a long list wraps, several values to a line
+
+    def test_the_shipped_files_are_in_that_format(self):
+        text = (TOOL / "packages.json").read_text()
+        self.assertEqual(text, compact_json.dumps(json.loads(text)) + "\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
