@@ -69,7 +69,7 @@ def release_commands(files: list[dict], name: str, version: str, extras: list[st
         if f["packagetype"] == "bdist_wheel":
             try:
                 found.append(wheel_commands(f, name, version, extras, license_name))
-            except (zipfile.BadZipFile, zlib.error, configparser.Error, KeyError, ValueError, NotImplementedError, RuntimeError) as exc:
+            except (zipfile.BadZipFile, zlib.error, configparser.Error, KeyError, ValueError, NotImplementedError, RuntimeError, EOFError) as exc:
                 raise Odd(f"{f['filename']} cannot be read: {exc}") from exc  # torn, packed in an unknown way, or locked
     if any(commands != found[0][0] for commands, _ in found):
         raise Odd(f"the wheels of {name} {version} do not hold the same commands")
@@ -101,6 +101,8 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | Non
         raise Odd(f"{wheel['filename']} does not match the digest the store gives")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         # only at the top: a bundled copy of another package has its own files further down
+        if any(member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) for member in archive.infolist()):
+            raise Odd(f"{wheel['filename']} is packed in a way that wheels are not")
         members = archive.namelist()
         if len(set(members)) < len(members):
             raise Odd(f"{wheel['filename']} holds two files of the same name")
@@ -180,7 +182,8 @@ def read_pypi(row: dict) -> dict:
     check_versions("pypi", (v for v, part in releases.items() if part))
     versions = {v: parse_version(v) for v, part in releases.items() if part}
     # PyPI shows the newest version as live, and a yanked or unfinished one only when there is nothing else.
-    best = max(versions, key=lambda v: (not all(need(f, "yanked", bool, "PyPI") for f in releases[v]), not versions[v].is_prerelease, versions[v]))
+    yanked = {v: [need(f, "yanked", bool, "PyPI") for f in releases[v]] for v in versions}
+    best = max(versions, key=lambda v: (not all(yanked[v]), not versions[v].is_prerelease, versions[v]))
     if best != live:
         raise Odd(f"PyPI calls {live} live but also lists {best}")
     if all(f["yanked"] for f in files) != need(info, "yanked", bool, "PyPI"):

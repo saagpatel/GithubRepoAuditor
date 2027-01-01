@@ -11,7 +11,7 @@ def npm_license(version: dict) -> str | None:
     value = version.get("license", version.get("licenses"))
     parts = value if isinstance(value, list) else [value]
     found = [short_license(need(p, "type", str, "npm") if isinstance(p, dict) else p, "npm") for p in parts]
-    return " OR ".join(f for f in found if f) or None
+    return " OR ".join(found) if found and all(found) else None  # a part of a choice would be a wrong answer
 
 
 def npm_commands(version: dict, name: str) -> list[str]:

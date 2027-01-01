@@ -127,6 +127,20 @@ def twice(name: str) -> bytes:
     return data.getvalue()
 
 
+def repacked(method: int, damage: bool) -> bytes:
+    """The good wheel in another way of packing, and maybe with a broken last file."""
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", method) as new, zipfile.ZipFile(io.BytesIO(wheel())) as old:
+        for member in old.namelist():
+            new.writestr(member, old.read(member))
+        last = new.infolist()[-1]
+    packed = bytearray(data.getvalue())
+    if damage:
+        start = last.header_offset + 30 + len(last.filename)
+        packed[start + 2 : start + 12] = b"\xff" * 10
+    return bytes(packed)
+
+
 class RefusalTests(ToolTestCase):
     def assert_refused(self, store: str, *cases) -> None:
         for why, bend in cases:
@@ -183,6 +197,8 @@ class RefusalTests(ToolTestCase):
             )),
             ("still to come", lambda w: [w.both(i, upload_time_iso_8601="2999-01-01T00:00:00Z") for i in (0, 1)]), ("calls 'demo-1.0-py3-none-any.whl' a bdist_egg", lambda w: w.both(packagetype="bdist_egg")),
             *(("is not that file where PyPI keeps", lambda w, u=u: w.both(url=u)) for u in ("https://evil.invalid/demo-1.0-py3-none-any.whl", FILES + "demo-1.0-py3-none-win32.whl", FILES + "x")),
+            *(("packed in a way", lambda w, m=method, d=damage: w.hold(repacked(m, d))) for method in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA) for damage in (False, True)), ("cannot be read", lambda w: w.hold(repacked(zipfile.ZIP_DEFLATED, True))),
+            *(("no usable 'yanked'", lambda w, turn=turn: w.pypi["releases"].update({"0.9": [dict(SDIST, filename="demo-0.9.tar.gz"), {k: v for k, v in dict(SDIST, filename="demo-0.9.zip").items() if k != "yanked"}][::turn]})) for turn in (1, -1)),
             *(("two files of the same name", lambda w, n=name: w.hold(twice(n))) for name in ("METADATA", "entry_points.txt")), ("two different file lists", lambda w: [part.append(part[1]) for part in (w.pypi["urls"], w.pypi["releases"]["1.0"])]), ("also lists 2.0", lambda w: w.pypi["releases"].update({"2.0": [{**SDIST, "filename": "demo-2.0.tar.gz"}]})),
             ("also lists 0.10", lambda w: [f.update(yanked=True) for f in (*w.pypi["urls"], *w.pypi["releases"]["1.0"])]), ("on whether 1.0 is yanked", lambda w: w.pypi["info"].update(yanked=True)),
             ("under two spellings", lambda w: w.pypi["releases"].update({"0.9.0": [{**SDIST, "filename": "demo-0.9.0.tar.gz"}]})),
@@ -268,6 +284,8 @@ class SmallPartTests(ToolTestCase):
         self.assertIsNone(pypi.pypi_license({"license": "UNKNOWN"}))
         self.assertEqual(npm.npm_license({"license": {"type": "MIT"}}), "MIT")
         self.assertEqual(npm.npm_license({"licenses": [{"type": "MIT"}, {"type": "ISC"}]}), "MIT OR ISC")
+        for part in ("x" * 81, None, ""):
+            self.assertIsNone(npm.npm_license({"license": ["MIT", part]}))
 
     def test_npm_commands(self):
         self.assertEqual(npm.npm_commands({"bin": {"b": "x", "a": "y"}}, "@me/tool"), ["a", "b"])
