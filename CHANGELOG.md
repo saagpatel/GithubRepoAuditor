@@ -15,7 +15,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 - Keep verified page IDs paired with their titles, enforce one owner across registry page sources, and discard incomplete scoring responses.
 
-- Add an offline private input reader and compare audit identities against an independently supplied repository set. No application entry point selects it yet.
+- Add an offline private input reader and compare audit identities against an independently supplied repository set. Registry publication can now opt in. Qualified ownership survives serialization and ambiguous names require a decision.
 
 - An incomplete Notion event sync skips dependent Notion operations. The audit retains local reports and exits unsuccessfully. Watch mode reports the failed cycle and continues.
 
