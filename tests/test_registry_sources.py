@@ -347,7 +347,7 @@ def test_scoring_pages_that_did_not_arrive(world: World, failure: str) -> None:
 
 @pytest.mark.parametrize(
     "value",
-    ["nul\u0000path", "~no-such-user-at-all/x", 5, None, "", "  "],
+    ["nul\u0000path", "~no-such-user-at-all/x", "lone\ud800", 5, None, "", "  "],
 )
 @pytest.mark.parametrize(
     ("key", "counts"),
@@ -620,7 +620,19 @@ def test_warnings_name_the_source_and_never_a_path(
     assert registry["sources"]["memory_dir"]["file"].endswith("memory")
 
 
-@pytest.mark.parametrize("value", [5, "~/not-an-id", "made-up"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        5,
+        "~/not-an-id",
+        "made-up",
+        # UUID() alone would take each of these and make some id of it.
+        "1-1111111-2222-4333-8444-555555555555",
+        "11111111222243338444555555555555-",
+        "{11111111-2222-4333-8444-555555555555}",
+        "urn:uuid:11111111-2222-4333-8444-555555555555",
+    ],
+)
 def test_a_scoring_value_that_is_no_notion_id_queries_nothing(
     world: World, value: object
 ) -> None:
@@ -635,16 +647,40 @@ def test_a_scoring_value_that_is_no_notion_id_queries_nothing(
     query.assert_not_called()
 
 
-@pytest.mark.parametrize("written", ["{}", "{{{}}}", "urn:uuid:{}"])
+@pytest.mark.parametrize(
+    "written",
+    ["11111111-2222-4333-8444-555555555555", "11111111222243338444555555555555"],
+)
 def test_a_scoring_id_from_the_settings_is_asked_in_its_plain_form(
     world: World, written: str
 ) -> None:
     query = _built_in_pages(world)
     configured = json.loads(world.settings.read_text())
     wanted = "11111111-2222-4333-8444-555555555555"
-    configured["sources"]["scoring_data_source_id"] = written.format(wanted)
+    configured["sources"]["scoring_data_source_id"] = written
     world.settings.write_text(json.dumps(configured))
 
     world.publish()
 
     assert query.call_args.args[0] == wanted
+
+
+@pytest.mark.parametrize(
+    ("argument", "source"),
+    [
+        ("bridge_db_path", "bridge_db"),
+        ("memory_dir", "memory_dir"),
+        ("notion_snapshot_path", "notion_snapshot"),
+    ],
+)
+def test_a_path_the_file_system_cannot_spell_is_not_opened(
+    world: World, argument: str, source: str
+) -> None:
+    registry = registry_module.build_project_registry(
+        {"projects": []},
+        overrides_config_path=world.settings,
+        **{argument: world.bridge.with_name("lone\ud800")},
+    )
+
+    assert registry["sources"][source]["state"] == NOT_READ
+    assert registry["sources"][source]["reason"] == "cannot be opened"

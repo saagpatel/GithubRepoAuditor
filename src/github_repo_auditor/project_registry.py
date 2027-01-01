@@ -309,15 +309,22 @@ def _read_settings(config_path: Path | None) -> SourceRead:
     return SourceRead(COMPLETE, data, config_path, places=places)
 
 
+# A Notion id as written whole: 32 hex digits, plain or hyphenated.
+_NOTION_ID = re.compile(r"[0-9a-f]{32}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+
+
 def _place(key: str, value: object) -> Path | str | None:
     """What a written location resolves to, or ``None`` when it cannot be used."""
     if not isinstance(value, str) or not value.strip() or "\0" in value:
         return None
     try:
         if key == "scoring_data_source_id":
-            return str(UUID(value))  # a Notion id, sent in its plain form
-        return Path(value).expanduser()
-    except (ValueError, RuntimeError):  # no such id, or no such home folder
+            # UUID() alone makes an id out of much else. It is sent in one form.
+            return str(UUID(value)) if _NOTION_ID.fullmatch(value) else None
+        path = Path(value).expanduser()
+        os.fsencode(path)  # a name the file system cannot spell is no place
+        return path
+    except (ValueError, RuntimeError):  # no such name, or no such home folder
         return None
 
 
@@ -433,7 +440,8 @@ def _note(
 def _why(error: Exception) -> str:
     if isinstance(error, FileNotFoundError):
         return "not there"
-    return "cannot be opened" if isinstance(error, OSError) else "not valid JSON"
+    unopened = isinstance(error, (OSError, UnicodeEncodeError))
+    return "cannot be opened" if unopened else "not valid JSON"
 
 
 def _read_bridge_names(
@@ -451,8 +459,8 @@ def _read_bridge_names(
                 "SELECT DISTINCT project_name FROM activity_log "
                 "UNION SELECT DISTINCT project_name FROM pending_handoffs"
             ).fetchall()
-    except (OSError, sqlite3.Error) as exc:
-        why = _why(exc) if isinstance(exc, OSError) else "not a readable store"
+    except (OSError, UnicodeError, sqlite3.Error) as exc:
+        why = "not a readable store" if isinstance(exc, sqlite3.Error) else _why(exc)
         _note(reads, "bridge_db", NOT_READ, bridge_db_path, why)
         return []
     names = [r[0] for r in rows if isinstance(r[0], str) and r[0].strip()]
@@ -497,7 +505,7 @@ def _read_notion_projects(
 
     try:
         notion_snapshot_path.stat()
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return not_read(_why(exc))
     from github_repo_auditor.portfolio_truth_sources import (
         notion_snapshot_expired,
@@ -553,7 +561,7 @@ def _read_memory_slugs(
     try:
         # listdir, not glob: glob returns nothing for a folder it may not open.
         names = os.listdir(memory_dir)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         _note(reads, "memory_dir", NOT_READ, memory_dir, _why(exc))
         return []
     _note(reads, "memory_dir", COMPLETE, memory_dir)
