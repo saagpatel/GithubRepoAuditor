@@ -41,6 +41,19 @@ class SpecTests(ToolTestCase):
                 return False, out.read_text()
         return True, out.read_text()
 
+    def test_a_line_out_of_place(self):
+        both = {key: HELP[key].replace("  pin    Pin", "    pin    Pin") for key in (("--help-all",), ("--help",))}
+        for changed in (
+            {("pin", "--help"): HELP[("pin", "--help")].replace("  --add", "    --add")}, {("pin", "--help"): HELP[("pin", "--help")].replace("  --add", " --add")}, {("pin", "--help"): HELP[("pin", "--help")].replace("  --add", "\t--add")},
+            {("pin", "--help"): HELP[("pin", "--help")].replace("  --add TEXT  Key", "  add TEXT  Key")}, {("check", "--help"): HELP[("check", "--help")].replace("  A file\n", "  A file\n       of settings\n")}, both,
+        ):
+            self.assertEqual(self.generate(changed=changed), (False, "old"), changed)
+        pin = HELP[("pin", "--help")]
+        for more, good in (("\n  Install it with:\n\n    uv tool install 'x'\n", True), ("\n  --late  Key\n", False), ("\n    --late  Key\n", False), ("\n  late  A command\n", False)):
+            self.assertEqual(self.generate(changed={("pin", "--help"): pin + more})[0], good, more)
+        longer = HELP[("check", "--help")].replace("  A file\n", "  A file\n                 of settings\n")
+        self.assertTrue(self.generate(changed={("check", "--help"): longer})[0])
+
     def test_a_group_that_lists_more_than_the_whole(self):
         group = "Usage: mcp-audit pin [OPTIONS] COMMAND [ARGS]...\n\nOptions:\n" + END + "\nCommands:\n  keygen  Make a key\n"
         self.assertEqual(self.generate(changed={("pin", "--help"): group}), (False, "old"))

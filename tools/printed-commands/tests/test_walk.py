@@ -22,7 +22,18 @@ class WalkTests(ToolTestCase):
             (root / name).parent.mkdir(exist_ok=True)
             (root / name).write_text("uvx a")
         self.assertEqual({p.relative_to(root).as_posix() for p in iter_files(root, SKIP_DIRS)}, set(plain))
-        unread: list = []
+        for name in ("allowlist.private.json", "Secrets/b.md", ".SSH/c"):
+            (root / name).parent.mkdir(exist_ok=True)
+            (root / name).write_text("uvx a")
+        self.assertEqual({p.relative_to(root).as_posix() for p in iter_files(root, SKIP_DIRS)}, set(plain))
+        outside = new_folder()
+        (outside / "x.md").write_text("uvx a")
+        (root / "file.md").symlink_to(outside / "x.md")
+        (root / "folder").symlink_to(outside)
+        for name in ("allowlist.private.json", "Secrets", "Secrets/b.md", ".ssh/config", ".SSH/c", "file.md", "folder"):
+            unread = []
+            self.assertEqual((list(iter_files(root / name, SKIP_DIRS, unread)), len(unread)), ([], 1), name)
+        unread = []
         self.assertEqual(list(iter_files(root / ".env", SKIP_DIRS, unread)), [])
         self.assertEqual([(Path(p).name, why) for p, why in unread], [(".env", "may hold secrets, so it is not opened")])
 

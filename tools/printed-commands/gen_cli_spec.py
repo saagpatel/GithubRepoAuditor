@@ -22,7 +22,7 @@ import sys
 import tempfile
 import urllib.request
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional, Tuple
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -58,25 +58,52 @@ class NotUnderstood(Exception):
 
 
 _METAVAR = re.compile(r"(?!\S*\.\.\.$)\S+(?: RANGE)?|\[[^\[\]]+\]")  # one value: NAME, HOST:PORT, INTEGER RANGE or [one|two]
-_OPT_LINE = re.compile(r"^  (?P<names>-[^\s,]+(?:,\s*-[^\s,]+)*(?:\s+/\s+--[\w-]+)?)(?:(?P<gap>\s+)(?P<rest>\S.*))?$")
+_OPT_LINE = re.compile(r"  (?P<names>-[^\s,]+(?:,\s*-[^\s,]+)*(?:\s+/\s+--[\w-]+)?)(?:(?P<gap>\s+)(?P<rest>\S.*))?")
+_COMMAND_LINE = re.compile(r"  ([a-z][\w-]*(?: [a-z][\w-]*)*)(?:\s{2,}.*)?")
+_IS_OPTIONS = re.compile(r"(?:.*\s)?options:", re.I)  # also a group such as `Output options:`
+
+
+def read_rows(help_text: str) -> Iterator[Tuple[str, str]]:
+    """(heading, row) for each option or command. A row has two spaces before it, and its description goes on below where
+    it began. An empty line ends the list, and a footnote may follow. A line anywhere else is not understood: a row that was passed over would be missing in the spec."""
+    heading, below, columns, after = "", [], set(), False
+
+    def check() -> None:
+        places = {len(line) - len(line.lstrip(" ")) for line in below}
+        apart = not places <= columns if columns else len(places) > 1 or any(line.lstrip().startswith("-") for line in below)
+        if apart or any(place < 5 for place in places):
+            raise NotUnderstood(f"a line out of place under {heading!r}")
+
+    for line in help_text.splitlines():
+        if line.strip() and not line.startswith(" "):
+            check()
+            heading, below, columns = (line if re.fullmatch(r"[A-Z][\w ]*:", line) else ""), [], set()
+        elif not line.strip():
+            check()
+            heading, below, columns, after = "", [], set(), after or bool(heading)
+        elif not heading:  # a footnote, or the text at the top
+            if after and re.match(r"\s*(?:-|[a-z][\w-]*(?: [a-z][\w-]*)*\s{2,}\S)", line):
+                raise NotUnderstood(f"the line {line.strip()!r} after an empty one")
+        elif "\t" in line or re.match(r" \S", line):
+            raise NotUnderstood(f"the line {line.strip()!r}")
+        elif re.match(r"  \S", line):
+            described = re.match(r"  \S.*?\s{2,}(?=\S)", line)
+            if described:
+                columns.add(described.end())
+            yield heading, line
+        else:
+            below.append(line)
+    check()
 
 
 def parse_options(help_text: str) -> Dict[str, dict]:
     options: Dict[str, dict] = {}
-    in_options = False
-    for line in help_text.splitlines():
-        if re.match(r"\S.*\boptions:$|options:$", line, re.I):  # also a group such as `Output options:`
-            in_options = True
+    for heading, line in read_rows(help_text):
+        if not _IS_OPTIONS.fullmatch(heading):
             continue
-        if in_options and line and not line.startswith(" "):
-            in_options = False
-        if not in_options:
-            continue
-        m = _OPT_LINE.match(line)
+        m = _OPT_LINE.fullmatch(line)
         if not m:
-            if line.startswith("  -"):
-                raise NotUnderstood(f"option line {line.strip()!r}")
-            continue
+            raise NotUnderstood(f"option line {line.strip()!r}")
         names = re.split(r",\s*|\s+/\s+", m.group("names"))
         rest = (m.group("rest") or "").strip()
         metavar = None
@@ -109,11 +136,13 @@ def parse_usage_args(help_text: str, is_group: bool) -> List[dict]:
     return args
 
 
-def command_paths(help_all: str) -> List[List[str]]:
+def command_paths(help_text: str) -> List[List[str]]:
     paths = []
-    for line in help_all.splitlines():
-        m = re.match(r"^  ([a-z][\w-]*(?: [a-z][\w-]*)*)(?:\s{2,}.*)?$", line)
-        if m:
+    for heading, line in read_rows(help_text):
+        if not _IS_OPTIONS.fullmatch(heading):
+            m = _COMMAND_LINE.fullmatch(line)
+            if not m:
+                raise NotUnderstood(f"command line {line.strip()!r}")
             paths.append(m.group(1).split())
     return paths
 
@@ -148,7 +177,7 @@ def build(version: str) -> dict:
             parent.setdefault("commands", {})
             is_group = bool(re.search(r"COMMAND\]? \[ARGS\]", text))
             entry = {"options": parse_options(text), "args": parse_usage_args(text, is_group)}
-            below = {tuple([*path, *sub]) for sub in command_paths(text.partition("\nCommands:")[2])}
+            below = {tuple([*path, *sub]) for sub in command_paths(text)}
             if tuple(path) not in PASSTHROUGH and not below <= set(map(tuple, paths)):
                 raise NotUnderstood(f"{' '.join(path)} lists commands that --help-all does not")
             if is_group:

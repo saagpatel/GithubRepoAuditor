@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import json
-import tempfile
+import traceback
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from support import PACKAGES, TOOL, new_folder
@@ -12,10 +13,9 @@ from table import ConfigError, PackageTable
 
 
 def write(entries) -> Path:
-    tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
-    json.dump({"entries": entries}, tmp)
-    tmp.close()
-    return Path(tmp.name)
+    path = new_folder() / "allowlist.json"
+    path.write_text(json.dumps({"entries": entries}))
+    return path
 
 
 def entry(**kw) -> AllowEntry:
@@ -32,10 +32,38 @@ class MatchTests(unittest.TestCase):
             ("pip install mcp-audits==2.1.x", False), ("pip install mcp-audits==2.1,<9", False), ("pip install mcp-audits==2.1!1", False),
         ):
             self.assertEqual(entry.matches("a", "version-stale", command), covered, command)
+        entry = AllowEntry(path="*", reason="x", codes=[], contains="2.1")
+        for command, covered in (
+            ("pip install a==2.1", True), ("pip install a==1!2.1", False), ("pip install a==3.0+2.1", False), ("pip install a==3.2.1", False),
+        ):
+            self.assertEqual(entry.matches("a", "version-stale", command), covered, command)
 
     def test_a_quoted_option_is_an_option(self):
         for option in ("--x", '"--x"', "'--x'"):
             self.assertFalse(command_matches("mcp-audit scan", f"mcp-audit scan {option}"), option)
+
+    def test_a_release_on_npm_that_is_awaited(self):
+        row = {"store": "npm", "name": "saagar-mcp-kit", "live_version": "1.0.0-1"}
+        table = unittest.mock.Mock()
+        table.lookup.return_value = row
+        for live, due, over in (("1.0.0-1", "1.0.0", False), ("1.0.0-nightly.1", "1.0.0", False), ("1.0.0", "1.0.0", True), ("1.0.0", "1.0.0-nightly.1", True), ("1.0.1", "1.0.0", True)):
+            row["live_version"] = live
+            (one,) = load_allowlist(write([{"path": "a", "reason": "x", "pending_release": {"store": "npm", "package": "saagar-mcp-kit", "version": due}}]))
+            self.assertEqual(one.expired(table) is not None, over, (live, due))
+        with self.assertRaises(ConfigError):
+            load_allowlist(write([{"path": "a", "reason": "x", "pending_release": {"store": "npm", "package": "a", "version": "1.0"}}]))
+
+    def test_what_is_wrong_in_a_private_file(self):
+        path = new_folder() / "allowlist.private.json"
+        for one in ({"path": "a", "reason": "x", "secret-repo": 1}, {"path": "a", "reason": "x", "pending_release": {"package": "secret-repo", "version": "secret-repo"}}, {"path": "secret-repo"}):
+            path.write_text(json.dumps({"entries": [one]}))
+            with self.assertRaisesRegex(ConfigError, "entry 0 of allowlist.private.json: it is not valid") as caught:
+                load_allowlist(path)
+            self.assertNotIn("secret-repo", "".join(traceback.format_exception(caught.exception)))
+        path.write_text(json.dumps({"entries": [{"path": "secret-repo", "reason": "x", "pending_release": {"package": "secret-repo", "version": "1.0"}}]}))
+        table = unittest.mock.Mock()
+        table.lookup.return_value = None
+        self.assertEqual(load_allowlist(path)[0].expired(table), "entry 0 of allowlist.private.json no longer applies")
 
     def test_a_private_file_is_not_quoted(self):
         for name, private in (("allowlist.private.json", True), ("allowlist.json", False)):

@@ -37,20 +37,27 @@ _SECRET_NAME = re.compile(
 
 
 def may_hold_secrets(path: Path) -> bool:
-    """By its name alone, since such a file is not opened. An example such as .env.example is an ordinary page."""
-    return path.suffix.lower() in SECRET_SUFFIXES or _SECRET_NAME.fullmatch(path.name) is not None
+    """By its name alone, since such a file is not opened. An example such as .env.example is an ordinary page. A private
+    allowlist names private repos, which a finding in it would show."""
+    return path.name.casefold().endswith(".private.json") or path.suffix.lower() in SECRET_SUFFIXES or _SECRET_NAME.fullmatch(path.name) is not None
 
 
 def iter_files(root: Path, skip_dirs: set, unread: Optional[list] = None) -> Iterator[Path]:
     """Files under root, without those that may hold secrets. Folders that cannot be listed are added to `unread` as (path, reason)."""
+    why = ""
+    if root.is_symlink():
+        why = "is a link, which is not followed"
+    elif any(part.casefold() in SECRET_DIRS for part in root.absolute().parts) or (not root.is_dir() and may_hold_secrets(root)):
+        why = "may hold secrets, so it is not opened"
+    if why:
+        if unread is not None:
+            unread.append((str(root), why))
+        return
     if not root.is_dir():
-        if not may_hold_secrets(root):
-            yield root
-        elif unread is not None:
-            unread.append((str(root), "may hold secrets, so it is not opened"))
+        yield root
         return
     for dirpath, dirnames, filenames in os.walk(root, onerror=lambda exc: unread.append((exc.filename, exc.strerror)) if unread is not None else None):
-        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and d not in SECRET_DIRS)
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and d.casefold() not in SECRET_DIRS)
         for name in sorted(filenames):
             p = Path(dirpath) / name
             if name in SKIP_NAMES or p.suffix.lower() in SKIP_SUFFIXES or name.endswith(".min.js") or may_hold_secrets(p):

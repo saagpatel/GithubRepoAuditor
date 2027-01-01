@@ -22,20 +22,28 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
+from answers import readable
 from table import ConfigError, PackageTable
-from versions import parse_version
+from versions import npm_key, parse_version
 
 GLOB_CHARS = re.compile(r"[*?\[]")
 
 
 def contains_words(want: str, command: str) -> bool:
     """Whole words only: `mcp-audit trust` does not cover `mcp-audit trust-key`."""
-    return re.search(rf"(?<![\w-])(?<!\w\.){re.escape(want)}(?![\w+/!-]|\.[\w*]|,[<>=!~])", command) is not None
+    return re.search(rf"(?<![\w-])(?<!\w[.!+]){re.escape(want)}(?![\w+/!-]|\.[\w*]|,[<>=!~])", command) is not None
 
 
 def command_matches(entry: str, found: str) -> bool:
     want, got = entry.split(), found.split()
     return got[: len(want)] == want and not any(w.lstrip("\"'").startswith("-") for w in got[len(want):])
+
+
+def _order(store: str, version: str):
+    """A key to compare versions of one store, or None. To npm 1.0.0-1 comes before 1.0.0, and to PyPI after it."""
+    if store == "npm":
+        return npm_key(version) if readable("npm", version) else None
+    return parse_version(version)
 
 
 @dataclass
@@ -59,12 +67,17 @@ class AllowEntry:
 
     def expired(self, table: PackageTable) -> Optional[str]:
         """Why a pending-release entry no longer allows anything, or None while it still does."""
+        why = self._expired(table)
+        return f"{self.alias} no longer applies" if why and self.alias else why
+
+    def _expired(self, table: PackageTable) -> Optional[str]:
         if not self.pending:
             return None
         row = table.lookup(self.pending.get("store", "pypi"), self.pending["package"])
         if row is None:
             return f"{self.pending['package']} is not in the package table, so its release cannot be awaited"
-        live, due = parse_version(row.get("live_version") or ""), parse_version(self.pending["version"])
+        store = self.pending.get("store", "pypi")
+        live, due = _order(store, row.get("live_version") or ""), _order(store, self.pending["version"])
         if live is not None and due is not None and live >= due:
             return (
                 f"{self.pending['package']} {self.pending['version']} is live now, so this entry no longer applies. "
@@ -116,7 +129,7 @@ def read_entry(e: dict) -> AllowEntry:
     if "pending_release" in e:
         if not isinstance(pending, dict) or set(pending) - {"package", "version", "store"} or pending.get("store", "pypi") not in ("pypi", "npm"):
             raise ValueError("`pending_release` is an object with package, version and maybe store")
-        if not _is_text(pending.get("package")) or not _is_text(pending.get("version")) or parse_version(pending["version"]) is None:
+        if not _is_text(pending.get("package")) or not _is_text(pending.get("version")) or _order(pending.get("store", "pypi"), pending["version"]) is None:
             raise ValueError("`pending_release` needs a package and a version")
     return AllowEntry(e["path"], e["reason"], codes, e.get("contains"), commands or None, pending)
 
@@ -131,11 +144,12 @@ def load_allowlist(path: Optional[Path]) -> List[AllowEntry]:
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ConfigError(f"cannot read allowlist {path}: {exc}") from exc
     out = []
+    private = ".private." in Path(path).name  # its entries are only shown by number
     for i, e in enumerate(entries):
         try:
             entry = read_entry(e)
-            entry.alias = f"entry {i} of {Path(path).name}" if ".private." in Path(path).name else ""
+            entry.alias = f"entry {i} of {Path(path).name}" if private else ""
             out.append(entry)
         except ValueError as exc:
-            raise ConfigError(f"allowlist entry {i} of {Path(path).name}: {exc}") from exc
+            raise ConfigError(f"allowlist entry {i} of {Path(path).name}: {'it is not valid' if private else exc}") from (None if private else exc)
     return out
