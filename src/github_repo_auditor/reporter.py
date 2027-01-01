@@ -110,15 +110,13 @@ def _write_json_atomic(path: Path, data: object) -> None:
     The JSON is written to a sibling file and renamed over the destination, so a
     failure at any point keeps the previous file. A symlinked destination is
     resolved once and its target replaced, as a plain ``open(path, "w")`` would
-    write through it. An existing file keeps its mode and, where possible, its
-    group; when the group cannot be kept, group and other access are dropped
-    rather than granted to another group. A new file gets the ordinary umask mode.
-    A read-only report or a special file is refused, as before.
+    write through it; a link that cannot be resolved is refused. An existing file
+    keeps its mode and owner, and where possible its group; when only the group
+    cannot be kept, group and other access are dropped rather than granted to
+    another group. If the owner cannot be kept the write is refused. A new file
+    gets the ordinary umask mode. A read-only report or a special file is refused.
     """
-    try:
-        target = Path(os.path.realpath(path, strict=True))
-    except FileNotFoundError:
-        target = Path(os.path.realpath(path))
+    target = Path(os.path.realpath(path, strict=True)) if os.path.islink(path) else path
     try:
         existing = target.stat()
     except FileNotFoundError:
@@ -128,12 +126,16 @@ def _write_json_atomic(path: Path, data: object) -> None:
             raise OSError(f"{target} is not a regular file")
         os.close(os.open(target, os.O_WRONLY))  # refuses a read-only report
     temporary = target.with_name(f".report-{secrets.token_hex(8)}.tmp")
-    if existing is None:
-        staged_file = open(temporary, "x")  # the ordinary umask mode, as before
-    else:
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        staged_file = os.fdopen(descriptor, "w")
     try:
+        if existing is None:
+            staged_file = open(temporary, "x")  # the ordinary umask mode, as before
+        else:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                staged_file = os.fdopen(descriptor, "w")
+            except BaseException:
+                os.close(descriptor)
+                raise
         with staged_file as handle:
             json.dump(data, handle, indent=2, allow_nan=False)
             handle.flush()
@@ -143,6 +145,8 @@ def _write_json_atomic(path: Path, data: object) -> None:
                 try:
                     os.fchown(handle.fileno(), existing.st_uid, existing.st_gid)
                 except OSError:
+                    if os.fstat(handle.fileno()).st_uid != existing.st_uid:
+                        raise
                     mode &= 0o700
                 os.fchmod(handle.fileno(), mode)
         os.replace(temporary, target)
@@ -154,10 +158,11 @@ def _write_json_atomic(path: Path, data: object) -> None:
 def write_json_report(report: AuditReport, output_dir: Path) -> Path:
     """Write the full audit report as JSON.
 
-    A non-finite number is rejected while the replacement is staged, before the
-    destination is touched.
+    A non-finite number is rejected before anything is created, and the previous
+    report is replaced only by a complete new one.
     """
     data = _sanitize_for_json(report.to_dict())
+    json.dumps(data, allow_nan=False)  # validation only: fail before touching disk
     output_dir.mkdir(parents=True, exist_ok=True)
     path = _file_path(
         output_dir, "audit-report", report.username, report.generated_at, "json"

@@ -179,3 +179,65 @@ def test_a_replacement_that_cannot_keep_its_group_drops_group_and_other_access(
     write_json_report(report, tmp_path)
     assert stat.S_IMODE(destination.stat().st_mode) == 0o600
     assert load_unique_json(destination.read_text())["username"] == report.username
+
+
+def test_a_dangling_symlink_is_refused_without_touching_a_neighbour(tmp_path):
+    report = _make_report()
+    destination = _destination(report, tmp_path)
+    neighbour = tmp_path / "previous.json"
+    neighbour.write_text('{"previous": true}')
+    destination.symlink_to("missing/../previous.json")
+    with pytest.raises(OSError):
+        write_json_report(report, tmp_path)
+    assert neighbour.read_text() == '{"previous": true}'
+    assert _leftovers(tmp_path, destination) == ["previous.json"]
+
+
+def test_non_finite_report_fails_before_creating_the_output_folder(tmp_path):
+    report = _make_report()
+    report.average_score = float("nan")
+    with pytest.raises(ValueError):
+        write_json_report(report, tmp_path / "new-folder")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_failure_while_opening_the_staged_file_keeps_the_previous_report(
+    tmp_path, monkeypatch
+):
+    report = _make_report()
+    destination = _destination(report, tmp_path)
+    destination.write_text('{"previous": true}')
+
+    def fail(*_args, **_kwargs):
+        raise OSError("no descriptors")
+
+    monkeypatch.setattr(os, "fdopen", fail)
+    with pytest.raises(OSError):
+        write_json_report(report, tmp_path)
+    assert destination.read_text() == '{"previous": true}'
+    assert _leftovers(tmp_path, destination) == []
+
+
+def test_a_replacement_that_cannot_keep_the_owner_is_refused(tmp_path, monkeypatch):
+    report = _make_report()
+    destination = _destination(report, tmp_path)
+    destination.write_text('{"previous": true}')
+    real = os.fstat
+
+    def other_owner(fd):
+        result = real(fd)
+        return os.stat_result(
+            (result.st_mode, result.st_ino, result.st_dev, result.st_nlink)
+            + (result.st_uid + 1, result.st_gid)
+            + tuple(result)[6:]
+        )
+
+    def refuse(*_args):
+        raise PermissionError("cannot change owner")
+
+    monkeypatch.setattr(os, "fstat", other_owner)
+    monkeypatch.setattr(os, "fchown", refuse)
+    with pytest.raises(PermissionError):
+        write_json_report(report, tmp_path)
+    assert destination.read_text() == '{"previous": true}'
+    assert _leftovers(tmp_path, destination) == []
