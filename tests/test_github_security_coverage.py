@@ -2151,3 +2151,20 @@ def test_canonical_receipt_join_does_not_fall_back_to_repo_basename() -> None:
         )
         is entry
     )
+
+
+@pytest.mark.parametrize("timestamp", [{}, {"observed_at": None}])
+def test_partial_full_page_row_needs_only_an_incomplete_result(
+    timestamp: dict[str, None],
+) -> None:
+    entry = {
+        "state": "not_requested",
+        "reason": "full_page_without_pagination_link",
+        "conditional": {"requested": False, "result": "incomplete"},
+        **timestamp,
+    }
+    validate_security_provider("dependabot", entry)
+
+    entry["conditional"] = {"requested": False, "result": "not_used"}
+    with pytest.raises(ValueError, match="HTTP evidence"):
+        validate_security_provider("dependabot", entry)
