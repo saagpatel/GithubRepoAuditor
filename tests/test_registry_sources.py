@@ -412,7 +412,10 @@ def test_scoring_pages_that_did_not_arrive(world: World, failure: str) -> None:
     assert any("scoring pages" in line for line in registry["warnings"]["cant_tell"])
 
 
-@pytest.mark.parametrize("value", ["nul\u0000path", "~no-such-user-at-all/x", 5])
+@pytest.mark.parametrize(
+    "value",
+    ["nul\u0000path", "~no-such-user-at-all/x", "lone\ud800", 5, None, "", "  "],
+)
 @pytest.mark.parametrize(
     ("key", "counts"),
     [
@@ -534,3 +537,75 @@ def test_malformed_locations_leave_a_read_policy_whole(world: World) -> None:
 
     assert registry["entry_count"] == 1
     assert "entry_count" not in registry["warnings"]["partial_counts"]
+
+
+def _built_in_pages(world: World) -> Mock:
+    """A verified list and a scoring answer at the built-in locations, ready to bind."""
+    from github_repo_auditor import notion_client
+
+    world.write_notion([{"title": "Widget", "page_id": "built-in-page"}])
+    world.monkeypatch.setitem(
+        registry_module.DEFAULT_SOURCES, "notion_snapshot", str(world.notion)
+    )
+    world.monkeypatch.setitem(
+        registry_module.DEFAULT_SOURCES, "scoring_data_source_id", "built-in"
+    )
+    world.monkeypatch.setattr(notion_client, "get_notion_token", lambda: "fixture")
+    query = Mock()
+    world.monkeypatch.setattr(notion_client, "query_notion_collection", query)
+    return query
+
+
+@pytest.mark.parametrize("raw", [b'{"sources": ', b'{"sources": "\xff"}', None])
+def test_settings_that_fail_to_load_send_nothing_to_the_built_in_places(
+    world: World, raw: bytes | None
+) -> None:
+    query = _built_in_pages(world)
+    world.private_policy()
+    if raw is None:
+        real = Path.read_text
+
+        def refuse(path: Path, *args, **kwargs):
+            if path == world.settings:
+                raise PermissionError("fixture")
+            return real(path, *args, **kwargs)
+
+        world.monkeypatch.setattr(Path, "read_text", refuse)
+    else:
+        world.settings.write_bytes(raw)
+
+    registry = world.publish()
+
+    _assert_not_proven(registry, "settings", EVERY)
+    assert "built-in-page" not in json.dumps(registry)
+    query.assert_not_called()
+
+
+def test_a_settings_error_stops_the_public_policy_before_any_query(
+    world: World,
+) -> None:
+    query = _built_in_pages(world)
+    world.settings.write_bytes(b'{"sources": "\xff"}')
+
+    with pytest.raises(UnicodeDecodeError):
+        world.publish()
+    query.assert_not_called()
+
+
+def test_places_the_caller_named_are_not_overruled_by_the_settings(
+    world: World,
+) -> None:
+    configured = json.loads(world.settings.read_text())
+    configured["sources"]["memory_dir"] = 5
+    world.settings.write_text(json.dumps(configured))
+
+    registry = registry_module.build_project_registry(
+        {"projects": []},
+        memory_dir=world.memory,
+        scoring_pageids={},
+        overrides_config_path=world.settings,
+    )
+
+    assert _states(registry)["memory_dir"] == COMPLETE
+    assert _states(registry)["notion_scoring"] == COMPLETE
+    assert registry["warnings"]["partial_counts"] == []

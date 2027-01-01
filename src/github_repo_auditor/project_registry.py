@@ -28,7 +28,7 @@ import logging
 import os
 import re
 import sqlite3
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -267,7 +267,11 @@ def _read_settings(config_path: Path | None) -> SourceRead:
         return SourceRead(value={})
 
     def not_read(reason: str, error: Exception) -> SourceRead:
-        return SourceRead(NOT_READ, {}, config_path, reason, error)
+        # A file that is there and cannot be honoured names no usable place, so
+        # no built-in one is read instead. An absent file names nothing at all.
+        absent = isinstance(error, FileNotFoundError)
+        unusable = () if absent else tuple(_LOCATED)
+        return SourceRead(NOT_READ, {}, config_path, reason, error, unusable)
 
     try:
         data = json.loads(config_path.read_text())
@@ -278,11 +282,8 @@ def _read_settings(config_path: Path | None) -> SourceRead:
     except (ValueError, RecursionError) as exc:
         return not_read("not valid JSON", exc)
     if not isinstance(data, dict):
-        return replace(
-            not_read(
-                "not a settings object", ValueError("Settings are not a JSON object.")
-            ),
-            unusable=tuple(_LOCATED),
+        return not_read(
+            "not a settings object", ValueError("Settings are not a JSON object.")
         )
     sources = data.get("sources", {})
     if not isinstance(sources, dict):
@@ -291,17 +292,17 @@ def _read_settings(config_path: Path | None) -> SourceRead:
     unusable = tuple(
         name
         for name in _LOCATED
-        if sources.get(name) is not None and not _usable_location(sources[name])
+        if name in sources and not _usable_location(sources[name])
     )
     return SourceRead(COMPLETE, data, config_path, unusable=unusable)
 
 
 def _usable_location(value: object) -> bool:
-    if not isinstance(value, str) or "\0" in value:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
         return False
     try:
-        Path(value).expanduser()
-    except RuntimeError:  # a home folder that does not exist
+        os.fsencode(Path(value).expanduser())
+    except (RuntimeError, UnicodeError):  # no such home folder, or no such name
         return False
     return True
 
@@ -850,8 +851,13 @@ def _build_registry(
 ):
     # The publisher hands in the read its source locations came from, so there is
     # never a second opinion about the settings file.
+    # A caller that names the places itself passes no read: the file then only
+    # supplies the public policy.
+    located = settings is not None
     if settings is None:
         settings = _read_settings(overrides_config_path)
+    if scoring is None and scoring_pageids is not None:
+        scoring = SourceRead(COMPLETE)
     reads: dict[str, SourceRead] = {
         "settings": settings,
         "bridge_db": SourceRead(),
@@ -1082,9 +1088,11 @@ def _build_registry(
         else:
             bridge_orphans.append(name)
 
-    for name in settings.unusable:
+    for name in settings.unusable if located else ():
         _mark_unusable(reads, name, overrides_config_path, include_notion)
-    coverage = _coverage(reads, public_policy=selected is None, now=generated_at)
+    coverage = _coverage(
+        reads, located=located, public_policy=selected is None, now=generated_at
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1149,7 +1157,11 @@ def _mark_unusable(
 
 
 def _coverage(
-    reads: dict[str, SourceRead], *, public_policy: bool, now: datetime
+    reads: dict[str, SourceRead],
+    *,
+    located: bool,
+    public_policy: bool,
+    now: datetime,
 ) -> dict[str, Any]:
     """Everything the registry says about how much it read, from the reads alone."""
     sources: dict[str, dict[str, str]] = {}
@@ -1167,7 +1179,8 @@ def _coverage(
             what = row.get("file", "the Notion scoring pages")
             part = "all of " if read.state == IN_PART else ""
             cant_tell.append(f"can't tell: could not read {part}{what} ({read.reason})")
-            partial.update(_FEEDS[name])
+            if name != "settings" or located:
+                partial.update(_FEEDS[name])
             # Without its settings the public policy fell back to built-in entries.
             if name == "settings" and public_policy:
                 partial.add("entry_count")
