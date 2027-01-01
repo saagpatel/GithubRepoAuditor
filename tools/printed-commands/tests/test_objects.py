@@ -154,13 +154,19 @@ class ObjectTests(ToolTestCase):
             ('{ {% if a %} "command":"uvx", {% else %} "command":"npx", {% endif %} "args":["foo"] }', [["npx", "foo"], ["uvx", "foo"]]), ('{ {% if a %} "command":"uvx", {% else %} "command":["npx", "x"], {% endif %} {% if b %} "args":["a"] {% else %} "args":["b"] {% endif %} }', [["npx", "x", "a"], ["npx", "x", "b"], ["uvx", "a"], ["uvx", "b"]]),
             ('{"command":"foo", {% if a %} "entrypoint":["uvx"] {% else %} "args":["bar"] {% endif %}}', [["foo", "bar"], ["uvx", "foo"]]),
             ('{ {% if a %} "command":["uvx", "x"], {% else %} "args":["foo"], {% endif %} "b":1 }', [["uvx", "x"]]), ('{ {% if a %} "command":"uvx", {% else %} "command":"npx", {% endif %} "command":"bunx", "args":["a"] }', [["bunx", "a"]]),
-            ('{ {% if a %} "command":"uvx", {% endif %} {% if b %} "args":["a"] {% endif %} }', [["uvx", "a"]]), ('{ {% if a %} {% if b %} "command":"uvx", {% endif %} {% else %} "args":["a"] {% endif %} }', []), ('{"command":"uvx", {% set x = 1 %} "args":["a"]}', [["uvx", "a"]]),
+            ('{ {% if a %} "command":"uvx", {% endif %} {% if b %} "args":["a"] {% endif %} }', [["uvx", "a"]]), ('{ {% if a %} {% if b %} "command":"uvx", {% endif %} {% else %} "args":["a"] {% endif %} }', []), ('{"command":"uvx","args":[{% if a %}"foo"{% else %}"bar"{% endif %}]}', [["uvx", "bar"], ["uvx", "foo"]]), ('{"command":"uvx","args":["x"{% if a %}, "foo"{% endif %}, "y"]}', [["uvx", "x", "foo", "y"], ["uvx", "x", "y"]]),
+            ('{"command":"uvx","args":[{% if a %}"foo"{% else %}3{% endif %}]}', [["uvx", "foo"]]), ('{ {% if a %} "command":"npx", "args":["a"{% if b %}, "b"{% endif %}] {% else %} "command":"uvx", "args":["c"] {% endif %} }', [["npx", "a"], ["npx", "a", "b"], ["uvx", "c"]]),
+            ('{"command":["uvx","foo"]{% if debug %},"entrypoint":["echo"]{% endif %}}', [["echo", "uvx", "foo"], ["uvx", "foo"]]), ('{"command":["uvx","foo"]{% if debug %},"args":["-v"]{% endif %}}', [["uvx", "foo"], ["uvx", "foo", "-v"]]),
+            ('{"command": {% if a %}"uvx"{% else %}"npx"{% endif %}, "args":["foo"]}', []),
+            ('{"command":"uvx", {% set x = 1 %} "args":["a"]}', [["uvx", "a"]]),
             ('{"command":"uvx", {% if a %} "command":"npx", {% endif %} "args":["foo"]}', [["npx", "foo"], ["uvx", "foo"]]), ('{"command":"uvx", {% if a %} "command":"npx", {% else %} "command":"bunx", {% endif %} "args":["foo"]}', [["bunx", "foo"], ["npx", "foo"]]),
             ('{"command":"uvx", {% if a %} "command":"npx", {% elif b %} "command":"bunx", {% endif %} "args":["foo"]}', [["bunx", "foo"], ["npx", "foo"], ["uvx", "foo"]]), ('{"command":"uvx", {% if a %} "command":"npx", {% else %} "b":1, {% endif %} "args":["foo"]}', [["npx", "foo"], ["uvx", "foo"]]),
             ('{"command":"uvx", {% if a %} "command":"npx", "command":"bunx", {% endif %} "args":["foo"]}', [["bunx", "foo"], ["uvx", "foo"]]), ('{"command":"uvx", {% if a %} "command":"npx", {% endif %} "args":["a"], {% if b %} "args":["b"] {% endif %}}', [["npx", "a"], ["npx", "b"], ["uvx", "a"], ["uvx", "b"]]),
             ('{"command":"uvx", {% if a %} {% if b %} "command":"npx", {% endif %} {% endif %} "args":["foo"]}', [["npx", "foo"], ["uvx", "foo"]]), ('{ {% if a %} "command":"npx", {% endif %} "command":"uvx", "args":["foo"]}', [["uvx", "foo"]]),
         ):
             self.assertEqual(sorted(self.words("a.json", text)), want, text)
+        finds = read("a.json", '[["uvx", {% if a %}"foo"{% else %}"bar"{% endif %}, "x"]]')
+        self.assertEqual(sorted(finds.bare), [(1, ["uvx", "bar", "x"]), (1, ["uvx", "foo", "x"])])
 
     def test_templates_in_templates(self):
         for template in ('`see ${true ? `, args: ["demo"], ` : ""}`', '`${ {a: "}"}.a }, args: ["demo"],`', '`\\`, args: ["demo"], \\${`', '`${/* } */ "`"}, args: ["demo"],`', "`${x // }\n}, args: ['demo'],`", "`${'`'}, args: ['demo'],`"):
@@ -172,6 +178,24 @@ class ObjectTests(ToolTestCase):
             ("run({command: 'uvx', re: /[\"'`]/g, args: ['foo']})", [["uvx", "foo"]]), ('f(x => /`/, {command: "uvx", args: ["foo"]})', [["uvx", "foo"]]), ('run({command: "uvx", n: a / 2, m: b / 3, args: ["foo"]})', [["uvx", "foo"]]), ('{command:"uvx", d:`${/`}/.test(x)}, args: ["demo"],`, args:["foo"]}', [["uvx", "foo"]]),
         ):
             self.assertEqual(self.words("a.js", text), want, text)
+
+        for space in ("", " ", "  ", "\n", " \n\t ", " /* x */ ", " // x\n"):
+            for start in (":", ": !", ": a ||", ": [1,", ": x =>", ": f(", ": typeof"):
+                close = {"[": "]", "(": ")"}.get(next((c for c in start if c in "[("), ""), "")
+                text = f'const x = {{command: "uvx", nested: {{re{start}{space or " "}/[}}]/g{close}, args: ["inner"]}}, args: ["outer"]}}'
+                self.assertEqual(self.words("a.js", text), [["uvx", "outer"]], text)
+                self.assertEqual(self.words("a.js", f'{{command: "uvx", d: `${{ {{re{start}{space or " "}/[}}`]/g{close}}} }}, args: ["inner"],`, args: ["outer"]}}'), [["uvx", "outer"]], text)
+        for before in ("a", "1", "a)", "a]", '"b"', "`b`", "i++"):  # here it divides
+            opened = {")": "(", "]": "["}.get(before[-1], "")
+            self.assertEqual(self.words("a.js", f'x = {{command: "uvx", n: {opened}{before} / 2, b: {{c: d / 3}}, args: ["foo"]}}'), [["uvx", "foo"]], before)
+
+    def test_what_is_a_call(self):
+        pair = 'command = "uvx", args = ["foo"]'
+        for text in (f"for (let {pair}; ready; go()) {{}}", f"for ({pair}; a; b) {{}}", f"for await ({pair}) {{}}", f"x = ({pair})", f"({pair})", f"if ({pair}) {{}}", f"return ({pair})", f"a && ({pair})"):
+            self.assertEqual(self.words("a.js", text), [], text)
+        for text in (f"f({pair})", f"new A.B({pair})", f"f<T>({pair})", f"run!({pair})", f"a[0]({pair})", f"f()({pair})", 'run(command: "uvx", args: ["foo"])'):
+            self.assertEqual(self.words("a.js", text), [["uvx", "foo"]], text)
+        self.assertEqual(self.words("a.md", f"for ({pair}; a; b) {{}}"), [])
 
     def test_a_value_that_sets_another_name(self):
         for text in (

@@ -26,13 +26,24 @@ def is_shell(words: Sequence[str]) -> bool:
 
 # ---------------------------------------------------------------- what the values of one object make together
 
+_Branch = Tuple[Tuple[int, int], ...]  # where something stands in the {% if %} and {% else %} of a template: (which condition, which part)
+
+
 class Value:
     """The value of a key: one text, a list of words, null, or something that cannot be read ("odd")."""
-    __slots__ = ("kind", "words", "pos", "lines", "branch")
+    __slots__ = ("kind", "words", "pos", "lines", "branch", "arms")
 
     def __init__(self, kind: str, words: Sequence[str] = (), pos: int = -1, lines: Iterable[int] = ()):
         self.kind, self.words, self.pos, self.lines = kind, list(words), pos, lines
-        self.branch: Tuple[Tuple[int, int], ...] = ()  # where it stands in the {% if %} and {% else %} of a template
+        self.branch: _Branch = ()
+        self.arms: List[_Branch] = []  # the same for each word, when a list has conditions in it
+
+    def taken(self, turned: Set[Tuple[int, int]]) -> "Value":
+        """What is left of it when the conditions turn out like this. A word of None is something that cannot be read."""
+        if not self.arms:
+            return self
+        words = [word for word, branch in zip(self.words, self.arms) if turned.issuperset(branch)]
+        return Value("odd" if None in words else "list", words, self.pos, self.lines)
 
 
 class Finds:
@@ -120,7 +131,6 @@ _SEP = r"(?P<sep>:=|[:=])"
 _TAG = r"(?P<tag>\{%[^%\n]*%\})"  # {% else %} of a template stands between two entries
 _OPENS = ("if", "ifchanged", "unless", "for", "case", "block", "macro", "with", "call", "filter")
 _TURNS = ("else", "elif", "elsif", "elseif", "when", "empty")
-_REGEX = r"(?:(?<=[(,=:\[!&|?;{])|(?<=[(,=:\[!&|?;{>] )|(?<=return ))/(?![/*])(?:[^\\/\n\[]|\\.|\[(?:[^\]\\\n]|\\.){0,200}+\]){1,500}+/[a-z]*"  # of JavaScript
 _TOKENS = {
     "json": (
         r"(?P<skip>\s+)", _TAG, rf"(?P<note>//[^\n]*|{_SLASH_NOTE})", rf"(?P<text>{_DOUBLE}|'(?:[^'\\\n]|\\.)*+')",
@@ -132,8 +142,8 @@ _TOKENS = {
     ),
     "code": (
         r"(?P<skip>\s+|\\\r?\n)", rf"(?P<note>//[^\n]*|(?<![^\s,\[({{;])\#[^\n]*|{_SLASH_NOTE})",
-        rf"(?P<text>(?:\$?@|@?\$)?(?:{_LONG}|{_LONG_SINGLE}|{_WRAPS}))", r"(?P<template>`)", rf"(?P<regex>{_REGEX})",
-        _MARK, _OTHER, _SEP, r"(?P<word>(?:[\w$.@~-]|/(?![/*]))+)",
+        rf"(?P<text>(?:\$?@|@?\$)?(?:{_LONG}|{_LONG_SINGLE}|{_WRAPS}))", r"(?P<template>`)", r"(?P<slash>/)",
+        _MARK, _OTHER, _SEP, r"(?P<word>[\w$.@~-]+)",
     ),
     "any": (
         r"(?P<skip>[ \t\r]+)", _TAG, r"(?P<line>\n)", rf"(?P<end>{END.pattern})", r"(?P<head>(?<=\n\n)\#{1,6}[ \t][^\n]*)",
@@ -201,41 +211,65 @@ def unquote(raw: str, kind: str = "json") -> Optional[str]:
 
 
 _IN_TEMPLATE = re.compile(r"\\[\s\S]|\$\{|`")
-_IN_FIELD = re.compile(rf"{_WRAPS}|{_REGEX}|//[^\n]*|{_SLASH_NOTE}|(?P<mark>[{{}}`])")
+_REGEX = re.compile(r"/(?![/*])(?:[^\\/\n\[]|\\.|\[(?:[^\]\\\n]|\\.){0,200}+\]){1,500}+/[a-z]*")  # of JavaScript
+_BEFORE_REGEX = ("return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "await", "yield", "else", "do", "instanceof")
+
+
+def _regex(text: str, pos: int, before: Optional[Tuple[str, str]]) -> Optional[re.Match]:
+    """The regular expression that the / at `pos` begins. After a value it divides. `before`: group and text of the last token."""
+    group, raw = before or ("mark", "")
+    opens = raw not in (")", "]", "}") if group in ("mark", "sep") else raw in _BEFORE_REGEX if group == "word" else raw in ("!", "&", "|", "?", "~", "^", "=>", "==", "===", "!=", "!==")
+    return _REGEX.match(text, pos) if opens else None
 
 
 def _template_end(text: str, start: int) -> int:
-    """Where the JavaScript text `...${x ? `a` : "b"}...` at `start` ends: a field may hold texts of the same kind."""
-    marks, pos, limit = ["`"], start + 1, len(text)
+    """Where the JavaScript text `...${x ? `a` : "b"}...` at `start` ends. A field of it is source code again."""
+    marks, pos = ["`"], start + 1
+    before: Optional[Tuple[str, str]] = None
     while marks:
-        m = (_IN_TEMPLATE if marks[-1] == "`" else _IN_FIELD).search(text, pos, limit)
+        m = _IN_TEMPLATE.search(text, pos) if marks[-1] == "`" else _TOKEN["code"].match(text, pos)
         if m is None:
             return -1
-        pos, part = m.end(), m.group(0)
+        pos, part, group = m.end(), m.group(0), m.lastgroup
         if marks[-1] == "`":
             if part == "`":
                 marks.pop()
+                before = ("text", "")
             elif part == "${":
                 marks.append("{")
-        elif m.group("mark") == "}":
-            marks.pop()
-        elif m.group("mark"):
+                before = None
+            continue
+        if group == "template" or part == "{":
             marks.append(part)
+        elif part == "}":
+            marks.pop()
+        elif group == "slash" and (regex := _regex(text, m.start(), before)):
+            pos, group = regex.end(), "text"
+        if group not in ("skip", "note"):
+            before = (group or "odd", part)
     return pos
 
 
 def _pieces(text: str, kind: str, start: int) -> Iterator[Tuple[str, int, str]]:
     """(group, place, text) of each token."""
     failed = 0  # a file full of marks that nothing closes is not searched again and again
+    before: Optional[Tuple[str, str]] = None
     while True:
         for m in _TOKEN[kind].finditer(text, start):
-            end = _template_end(text, m.start()) if m.lastgroup == "template" and failed < 1_000_000 else -1
-            failed += len(text) - m.start() if m.lastgroup == "template" and end < 0 else 0
+            group, pos, end = m.lastgroup or "odd", m.start(), -1
+            if group == "template":
+                end = _template_end(text, pos) if failed < 1_000_000 else -1
+                failed += len(text) - pos if end < 0 else 0
+                group = "text" if end >= 0 else "odd"
+            elif group == "slash":
+                regex = _regex(text, pos, before)
+                end, group = (regex.end(), "regex") if regex else (-1, "odd")
+            if group not in ("skip", "note"):
+                before = (group, m.group(0))
+            yield group, pos, text[pos:end] if end >= 0 else m.group(0)
             if end >= 0:
-                yield "text", m.start(), text[m.start() : end]
                 start = end
                 break
-            yield "odd" if m.lastgroup == "template" else m.lastgroup or "odd", m.start(), m.group(0)
         else:
             return
 
@@ -291,12 +325,14 @@ def _matched(found: Sequence[Token]) -> Set[int]:
 # ---------------------------------------------------------------- one pass over the tokens
 
 class _Group:
-    __slots__ = ("mark", "pos", "parts", "items", "found", "others", "tables")
+    __slots__ = ("mark", "pos", "call", "parts", "items", "arms", "found", "others", "tables")
 
-    def __init__(self, mark: str, pos: int):
+    def __init__(self, mark: str, pos: int, call: bool = False):
         self.mark, self.pos = mark, pos
+        self.call = call  # the (...) after the name of a function
         self.parts: list = []  # of the entry being read: tokens and closed groups
         self.items: List[Optional[Token]] = []  # of a list; None for anything but one text or word
+        self.arms: List[_Branch] = []  # of each item
         self.found: Dict[str, Tuple[int, Value]] = {}
         self.others: List[Tuple[str, Tuple[int, Value]]] = []  # what a key has in the other branches of a template
         self.tables: Dict[Tuple[str, ...], Dict[str, Tuple[int, Value]]] = {}  # TOML: what a.b.KEY = ... says of a.b
@@ -315,23 +351,29 @@ def _apart(one: Value, other: Value) -> bool:
     return any(a[0] == b[0] and a[1] != b[1] for a, b in zip(one.branch, other.branch))
 
 
-def _worlds(group: _Group, arms: Dict[int, int], whole: Set[int]) -> List[Dict[str, Tuple[int, Value]]]:
-    """The object as it is, or as each way makes it in which the conditions of a template can turn out. In each, the last
-    of two equal keys counts. `arms`: how many branches each condition has; `whole`: those of which one is always used."""
-    entries = [*group.others, *group.found.items()]
+def _outcomes(branches: Iterable[_Branch], arms: Dict[int, int], whole: Set[int]) -> List[Set[Tuple[int, int]]]:
+    """Each way in which the conditions of a template can turn out, as the parts that are used then. `arms`: how many parts
+    each condition has; `whole`: those of which one is always used. After 300 ways it stops."""
     seen: Dict[int, Set[int]] = {}
-    for _, (_, value) in entries:
-        for condition, arm in value.branch:
+    for branch in branches:
+        for condition, arm in branch:
             seen.setdefault(condition, set()).add(arm)
-    if not seen:
-        return [group.found]
     choices = [[*sorted(used), *([] if condition in whole and len(used) == arms[condition] else [-1])] for condition, used in seen.items()]
-    worlds = {}
-    for picked in itertools.islice(itertools.product(*choices), 300):
-        turned = set(zip(seen, picked))
-        world = {name: entry for name, entry in entries if turned.issuperset(entry[1].branch)}
-        worlds[frozenset(pos for pos, _ in world.values())] = world
-    return [world for here, world in worlds.items() if not any(here < other for other in worlds)]
+    return [set(zip(seen, picked)) for picked in itertools.islice(itertools.product(*choices), 300)]
+
+
+_NO_CALL = ("for", "if", "while", "switch", "catch", "with", "return", "typeof", "case", "in", "of", "delete", "void", "throw", "await", "yield", "else", "do", "elif", "and", "or", "not", "unless", "until", "when", "foreach", "match")
+
+
+def _is_call(parts: list, pos: int, kind: str) -> bool:
+    """Whether the ( at `pos` follows something that can be called. `parts`: what stands before it."""
+    if not parts or not isinstance(parts[-1], Token):
+        return bool(parts) or kind != "code"
+    last = parts[-1]
+    if last.kind == "word":
+        return last.value not in _NO_CALL
+    name = len(parts) > 1 and isinstance(parts[-2], Token) and parts[-2].kind == "word" and parts[-2].pos + len(parts[-2].value) == last.pos
+    return kind != "code" or last.value == ">" or (last.value in ("!", "?") and name)  # f<T>(...), and NAME!(...) in Rust
 
 
 def _carries_on(part) -> bool:
@@ -377,6 +419,10 @@ def _value(parts: list, kind: str) -> Value:
     one = parts[0]
     if len(parts) > 1:
         return Value("odd", pos=one.pos)
+    if isinstance(one, _Group) and one.mark == "[" and any(one.arms):
+        value = Value("list", pos=one.pos)
+        value.words, value.arms = [item.value if item and item.kind == "text" else None for item in one.items], one.arms
+        return value
     if isinstance(one, _Group):
         good = one.mark == "[" and all(item is not None and (item.kind == "text" or kind == "yaml") for item in one.items)
         return Value("list", [item.value for item in one.items if item], one.pos) if good else Value("odd", pos=one.pos)
@@ -411,8 +457,13 @@ class _Reader:
         self.whole: Set[int] = set()  # those with an {% else %}
 
     def settle(self, group: _Group) -> None:
-        for found in (*_worlds(group, self.arms, self.whole), *group.tables.values()):
-            self.finds.settle(found, self.kind == "yaml")
+        entries, seen = [*group.others, *group.found.items()], len(self.finds.sure)
+        for turned in _outcomes((branch for _, (_, value) in entries for branch in (value.branch, *value.arms)), self.arms, self.whole):
+            # in each of them the last of two equal keys counts
+            self.finds.settle({name: (pos, value.taken(turned)) for name, (pos, value) in entries if turned.issuperset(value.branch)}, self.kind == "yaml")
+        for found in group.tables.values():
+            self.finds.settle(found)
+        self.finds.sure[seen:] = [one for i, one in enumerate(self.finds.sure[seen:], seen) if one not in self.finds.sure[seen:i]]
         group.found, group.tables, group.others = {}, {}, []
 
     def finish(self, by: str = "") -> None:
@@ -429,6 +480,7 @@ class _Reader:
         if not parts:
             if by == "," and group.mark == "[" and self.kind == "code":
                 group.items.append(None)  # a hole: ["a", , "b"]
+                group.arms.append(tuple(self.branch))
             return
         kinds = _kinds(parts)
         at = next((i for i, kind in enumerate(kinds) if kind in _SEPARATORS), -1) if group.mark != "[" else -1
@@ -436,6 +488,7 @@ class _Reader:
             self.finds.vague.update(part.pos for part, after in zip(parts, parts[1:]) if isinstance(part, _Group) and _carries_on(after))
         if group.mark == "[":
             group.items.append(parts[0] if kinds in (["text"], ["word"]) else None)
+            group.arms.append(tuple(self.branch))
             return
         if at < 1 or kinds[at - 1] not in ("text", "word"):
             return
@@ -455,7 +508,7 @@ class _Reader:
             return  # `a ? args : b` and the like
         if mark == "=" and any(isinstance(part, Token) and part.value == "=>" for part in parts[:at]):
             return  # () => command = ...
-        if self.kind == "code" and group.mark != "(" and (mark != ":" or group.mark != "{"):
+        if self.kind == "code" and not group.call and (mark != ":" or group.mark != "{"):
             if at + 2 < len(parts) and isinstance(parts[at + 1], _Group) and _carries_on(parts[at + 2]):
                 self.finds.used.add(parts[at + 1].pos)  # const command = ["a", "b"][0]
             return  # outside of objects and calls it is not clear what belongs together
@@ -463,7 +516,11 @@ class _Reader:
             at, mark = kinds.index("=", at), "="
         if self.kind == "any" and not group.mark and mark == ":" and by != "," and not found:
             return  # a line of YAML, which lists.py reads
+        if group.mark == "(" and not group.call:
+            return  # for (let command = ...; ...)
         value = _value(parts[at + 1 :], self.kind)
+        if by == "%" and value.kind == "null":
+            value = Value("odd")  # KEY: {% if a %} ...
         value.branch = tuple(self.branch)
         if name in found and _apart(found[name][1], value):
             group.others.append((name, found.pop(name)))  # {% if %} and {% else %}: each has its own
@@ -480,7 +537,7 @@ class _Reader:
         found[name] = (key.pos, value)
 
     def tag(self, word: str) -> None:
-        self.finish(";")
+        self.finish("%")
         if word in _OPENS:
             self.arms[len(self.arms)] = 1
             self.branch.append((len(self.arms) - 1, 0))
@@ -497,9 +554,13 @@ class _Reader:
         self.finish()
         group = self.groups.pop()
         self.settle(group)
-        words = launched(group.items) if group.mark == "[" else None
-        if words:
-            self.finds.bare.append((group.pos, words))
+        if group.mark == "[" and len(group.items) > 1:
+            lists = []
+            for turned in _outcomes(group.arms, self.arms, self.whole):
+                words = launched([item for item, branch in zip(group.items, group.arms) if turned.issuperset(branch)])
+                if words and words not in lists:
+                    lists.append(words)
+            self.finds.bare.extend((group.pos, words) for words in lists)
         self.groups[-1].parts.append(group)
         return group
 
@@ -578,7 +639,7 @@ def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> List[Tupl
             top.parts.append(Token("other", token.pos, "`"))
             skip = end
         elif token.kind in ("[", "{", "(") and token.pos in good:
-            reader.groups.append(_Group(token.kind, token.pos))
+            reader.groups.append(_Group(token.kind, token.pos, token.kind == "(" and _is_call(top.parts, token.pos, kind)))
         elif token.kind in ("]", "}", ")") and token.pos in good and top.mark:
             group = reader.close()
             if len(reader.groups) == 1:
