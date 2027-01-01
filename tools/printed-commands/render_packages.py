@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import html
 import json
 import sys
@@ -94,7 +95,10 @@ def render_html(doc: dict) -> str:
                 text = "<br>".join(html.escape(n) for n in notes(row))
             cells.append(f"<td>{text}</td>")
         body.append("<tr>" + "".join(cells) + "</tr>")
-    checked = html.escape(str(doc.get("checked_at") or "never"))
+    dates = [r.get("last_checked") for r in rows]
+    checked = "Not all of them have been checked." if rows else ""
+    if dates and all(dates):
+        checked = f"The oldest check is from {html.escape(min(dates, key=_dt.datetime.fromisoformat))} (Pacific)."
     n_search = sum(1 for r in rows if r.get("found_by") == "search")
     n_none = sum(1 for r in rows if str(r.get("tag_status", "")).startswith("none"))
     return f"""<!doctype html>
@@ -120,7 +124,7 @@ def render_html(doc: dict) -> str:
 </head>
 <body>
 <h1>Published packages</h1>
-<p>{len(rows)} packages. {n_search} found by search, {n_none} without a git tag for the live version. All of them last checked {checked} (Pacific). Source: packages.json, rewritten by refresh_packages.py from the public stores and each repo that has a manifest here.</p>
+<p>{len(rows)} packages. {n_search} found by search, {n_none} without a git tag for the live version. {checked} Source: packages.json, rewritten by refresh_packages.py from the public stores and each repo that has a manifest here.</p>
 <div class="wrap">
 <table>
 <thead><tr>{head}</tr></thead>

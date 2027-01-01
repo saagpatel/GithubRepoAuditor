@@ -23,11 +23,14 @@ PYPI = {"name": "demo", "store": "pypi", "repo": "someone/demo", "manifest": "py
 NPM = {**PYPI, "store": "npm", "manifest": "package.json"}
 
 
-def wheel(scripts: str | None = "[console_scripts]\ntool = demo:main\nother = demo:main\n", info: str = "demo-1.0.dist-info", **more: str) -> bytes:
+ABOUT = "Metadata-Version: 2.4\nName: demo\nVersion: 1.0\nProvides-Extra: b\nProvides-Extra: x\n\nProvides-Extra: text\n"
+
+
+def wheel(scripts: str | None = "[console_scripts]\ntool = demo:main\nother = demo:main\n", info: str = "demo-1.0.dist-info", about: str = ABOUT, **more: str) -> bytes:
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as archive:
         archive.writestr("demo/__init__.py", "")
-        archive.writestr(f"{info}/METADATA", "")
+        archive.writestr(f"{info}/METADATA", about)
         if scripts is not None:
             archive.writestr(f"{info}/entry_points.txt", scripts)
         for name, body in more.items():
@@ -51,14 +54,14 @@ class World:
     def __init__(self, store: str) -> None:
         self.store = store
         self.file = wheel()
-        files = [listed(self.file), SDIST]
+        files = [listed(self.file), copy.deepcopy(SDIST)]
         self.pypi = {
-            "info": {"name": "Demo", "version": "1.0", "license": "MIT", "provides_extra": ["x", "b"], "classifiers": []},
+            "info": {"name": "Demo", "version": "1.0", "yanked": False, "license": "MIT", "provides_extra": ["x", "b"], "classifiers": []},
             "releases": {"0.9": [{**SDIST, "filename": "demo-0.9.tar.gz"}], "0.10": [{**SDIST, "filename": "demo-0.10.tar.gz"}], "0.1": [], "1.0": files},
             "urls": copy.deepcopy(files),
         }
         self.npm = {
-            "dist-tags": {"latest": "1.0.0"}, "maintainers": [{"name": "me"}], "time": {"1.0.0": "2026-01-01T00:00:00.000Z"},
+            "name": "demo", "dist-tags": {"latest": "1.0.0"}, "maintainers": [{"name": "me"}], "time": {"1.0.0": "2026-01-01T00:00:00.000Z"},
             "versions": {**{v: {"name": "demo", "version": v} for v in ("0.10.0", "0.9.0")}, "1.0.0": {"name": "demo", "version": "1.0.0", "bin": {"tool": "x.js", "other": "y.js"}, "license": "MIT"}},
         }
         self.manifest = {"pyproject.toml": 'project = {name = "demo", version = "1.1"}', "package.json": '{"name": "demo", "version": "1.1.0"}'}
@@ -144,10 +147,28 @@ class GoodAnswerTests(ToolTestCase):
         self.assertEqual((row["commands"], row["license"], row["owner"], row["release_tag"]), ([], None, None, None))
         self.assertEqual((row["owner_basis"], row["tag_status"]), ("unknown: npm lists no maintainers", "none: no git tag names the live version"))
         world, path = World("pypi"), table(PYPI)
-        world.pypi["info"].update(license=None, provides_extra=None)
+        world.pypi["info"].update(license=None, provides_extra=None, requires_dist=["a; extra == 'Old_x'", "b; " + " or ".join(f"platform_machine == 'm{i}'" for i in range(60))])
         world.pypi["urls"] = world.pypi["releases"]["1.0"] = [SDIST]
         self.assertEqual(world.run(path)[0], 0)
-        self.assertEqual([rows(path)[0][k] for k in ("commands", "extras", "license")], [None, [], None])
+        self.assertEqual([rows(path)[0][k] for k in ("commands", "extras", "license")], [None, ["Old_x"], None])
+        world, path = World("pypi"), table({**PYPI, "repo": None, "manifest": None, "owner": "me"})
+        self.assertEqual(world.run(path)[0], 0)
+        self.assertEqual([rows(path)[0][k] for k in ("owner", "owner_basis")], ["me", "as the table has it: there is no source repo"])
+
+    def test_old_file_names_and_a_wheel_added_later(self):
+        world, path = World("pypi"), table(PYPI)
+        for version, kind, name in (
+            ("0.5-1", "sdist", "demo-0.5-1.tar.gz"), ("0.5b1", "sdist", "demo-0.5-beta1.tar.gz"), ("0.5", "bdist_wininst", "demo-0.5.win32.exe"), ("0.6", "bdist_dumb", "demo-0.6.linux-x86_64.tar.gz"),
+            ("0.7", "bdist_rpm", "demo-0.7-1.noarch.rpm"), ("0.8", "bdist_egg", "demo-0.8-py2.7.egg"),
+        ):
+            world.pypi["releases"][version] = [{**SDIST, "packagetype": kind, "filename": name}]
+        good = world.pypi["urls"], world.pypi["releases"]["1.0"]
+        world.pypi["urls"] = world.pypi["releases"]["1.0"] = [SDIST]
+        self.assertEqual((world.run(path)[0], rows(path)[0]["commands"]), (0, None))
+        world.pypi["urls"], world.pypi["releases"]["1.0"] = good
+        code, said = world.run(path)
+        self.assertEqual((code, said, rows(path)[0]["commands"]), (0, "changed demo: commands\n", ["other", "tool"]))
+        self.assertEqual(world.run(path), (0, "ok      demo 1.0\n"))
 
     def test_a_new_version_may_drop_things(self):
         world, path = World("npm"), table(NPM)
@@ -159,9 +180,10 @@ class GoodAnswerTests(ToolTestCase):
 
     def test_yanked_versions_stay(self):
         world, path = World("pypi"), table(PYPI)
-        for f in (*world.pypi["urls"], *world.pypi["releases"]["1.0"]):
+        for f in (world.pypi["info"], *world.pypi["urls"], *world.pypi["releases"]["1.0"]):
             f["yanked"] = True
-        del world.pypi["releases"]["1.0"]  # only in `urls`
+        for v in ("0.9", "0.10"):
+            world.pypi["releases"][v][0] = {**world.pypi["releases"][v][0], "yanked": True}  # all are, so the newest is still shown
         self.assertEqual(world.run(path)[0], 0)
         self.assertIn("1.0", rows(path)[0]["published_versions"])
 
@@ -223,7 +245,7 @@ class OddAnswerTests(ToolTestCase):
             archive.writestr("aaa-1.dist-info/entry_points.txt", "[console_scripts]\nwrong = a:b\n")
         self.assert_kept(
             "pypi", ("another package", holding(wheel(info="other-9.dist-info"))), ("another package's scripts", holding(wheel(**{"other-9.0.data/scripts/x": ""}))), ("nothing said", holding(wheel(info="demo"))), ("another version", holding(wheel(info="demo-0.9.dist-info"))), ("two packages", holding(two.getvalue())),
-            ("no commands any more", holding(wheel(None))), ("one command less", holding(wheel("[console_scripts]\ntool = demo:main\n"))), ("a path as a command", holding(wheel("[console_scripts]\n../../x = a:b\n"))), ("a colour code", holding(wheel("[console_scripts]\n\x1b[31mx = a:b\n"))),
+            ("no commands any more", holding(wheel(None))), *((f"target {bad!r}", holding(wheel(f"[console_scripts]\ntool = demo:main\nother = demo:main\nbad = {bad}\n"))) for bad in ("", "demo", ":main", "demo:", "1:2", "a b:c")), ("one command less", holding(wheel("[console_scripts]\ntool = demo:main\n"))), ("a path as a command", holding(wheel("[console_scripts]\n../../x = a:b\n"))), ("a colour code", holding(wheel("[console_scripts]\n\x1b[31mx = a:b\n"))),
             ("torn", holding(torn)), ("not a zip", holding(b"hello")), ("other bytes", lambda w: setattr(w, "file", wheel(None))),
         )
 
@@ -242,7 +264,7 @@ class OddAnswerTests(ToolTestCase):
         live = ("versions", "1.0.0")
         self.assert_kept("npm", *self.fields(
             "npm",
-            (("dist-tags",), (MISSING, None, {}, [], {"latest": 1}, {"latest": "9.9.9"})), (("dist-tags", "latest"), (*NOT_TEXT, "junk")),
+            (("name",), (*NOT_TEXT, "other")), (("dist-tags",), (MISSING, None, {}, [], {"latest": 1}, {"latest": "9.9.9"})), (("dist-tags", "latest"), (*NOT_TEXT, "junk")),
             (("versions",), (MISSING, None, [], {})), (live, (MISSING, None, {}, [])), ((*live, "name"), (*NOT_TEXT, "other")), ((*live, "version"), (*NOT_TEXT, "0.9.0")),
             ((*live, "bin"), (MISSING, None, [], False, "", 5, {}, {"../x": "a"}, {"\x1b": "a"}, {"tool": "x.js"}, *({"tool": "x.js", "other": v} for v in (None, 5, "", {})))), ((*live, "license"), (MISSING, None, 5, True, [], {}, {"type": 5}, "", [5])),
             (("versions", "0.9.0"), (MISSING, None, 5)), (("versions", "0.8.0"), ({}, {"name": "other", "version": "0.8.0"}, {"name": "demo", "version": "0.7.0"})), (("versions", "junk\0"), ({},)), (("time",), (MISSING, None, {}, [])), (("time", "1.0.0"), (*NOT_TEXT, "../../etc")),
@@ -259,7 +281,7 @@ class OddAnswerTests(ToolTestCase):
 
         self.assert_kept("pypi", *((str(c), lambda w, c=c: respell(w, **c)) for c in ({}, {"license": None}, {"provides_extra": ["x"]})))
         old = {"store": "pypi", "live_version": "1.0", "license": "MIT"}
-        with self.assertRaisesRegex(refresh.Odd, "known license"):
+        with self.assertRaisesRegex(refresh.Odd, "license of 1.0 changed"):
             refresh.check_change(old, {**old, "live_version": "1.0.0", "license": None, "published_versions": ["1.0.0"], "commands": [], "extras": []})
 
     def test_no_commands_is_a_fact_too(self):
@@ -270,6 +292,135 @@ class OddAnswerTests(ToolTestCase):
         self.assertEqual((world.run(path)[0], rows(path)[0]["commands"]), (0, []))
         before = path.read_bytes()
         world.pypi["urls"] = world.pypi["releases"]["1.0"] = [SDIST]
+        self.assertEqual((world.run(path)[0], path.read_bytes()), (1, before))
+
+    def test_answers_that_contradict_themselves_or_the_table(self):
+        def both(w, **change):
+            for where in (w.pypi["urls"], w.pypi["releases"]["1.0"]):
+                where[1].update(change)
+
+        def older(w):
+            w.pypi["info"]["version"] = "0.10"
+            w.pypi["urls"] = w.pypi["releases"]["0.10"]
+
+        self.assert_kept(
+            "pypi", ("another digest in urls", lambda w: w.pypi["urls"][0].update(digests={"sha256": "0" * 64})), ("another type in urls", lambda w: w.pypi["urls"][1].update(packagetype="bdist_dumb")),
+            ("the same file twice", lambda w: [part.append(part[1]) for part in (w.pypi["urls"], w.pypi["releases"]["1.0"])]), ("another date", lambda w: both(w, upload_time_iso_8601="2025-01-01T00:00:00Z")),
+            ("another license", lambda w: w.pypi["info"].update(license="GPL-3.0")), ("one extra more", lambda w: w.pypi["info"].update(provides_extra=["b", "x", "y"])), ("an older live version", older),
+            ("two heads", lambda w: setattr(w, "head", w.head + w.head)),
+        )
+        self.assert_kept("npm", ("one command more", lambda w: w.npm["versions"]["1.0.0"]["bin"].update(new="n.js")), ("back", lambda w: (w.npm["dist-tags"].update(latest="0.10.0"), w.npm["time"].update({"0.10.0": "2025-01-01"}))))
+
+    def test_versions_that_contradict_the_list(self):
+        new = [{**SDIST, "filename": "demo-2.0.tar.gz"}]
+        self.assert_kept(
+            "pypi", ("a newer one is listed", lambda w: w.pypi["releases"].update({"2.0": new})), ("the live one is yanked", lambda w: [f.update(yanked=True) for part in (w.pypi["urls"], w.pypi["releases"]["1.0"]) for f in part]),
+            ("live is not listed", lambda w: w.pypi["releases"].update({"1.0": []})), ("another date in urls", lambda w: w.pypi["urls"][0].update(upload_time_iso_8601="2020-01-01T00:00:00Z")),
+            ("yanked, as text", lambda w: w.pypi["releases"].update({"2.0": [{**new[0], "yanked": "false"}]})), ("yanked in info only", lambda w: w.pypi["info"].update(yanked=True)), ("yanked in one list", lambda w: w.pypi["urls"][0].update(yanked=True)), ("a wheel called an egg", lambda w: [part[0].update(packagetype="bdist_egg") for part in (w.pypi["urls"], w.pypi["releases"]["1.0"])]),
+            ("a requirement of no extra", lambda w: w.pypi["info"].update(requires_dist=["a; extra == 'zzz'"])),
+        )
+        for spelling in ("v1.0.0", " 1.0.0", "1.0.0+x"):
+            self.assert_kept("npm", (spelling, lambda w, v=spelling: (w.npm["versions"].update({v: {"name": "demo", "version": v}}), w.npm["dist-tags"].update(latest=v), w.npm["time"].update({v: "2026-01-01"}))))
+        world, path = World("pypi"), table(PYPI)
+        world.pypi["releases"].update({"2.0": [{**new[0], "yanked": True}], "2.1rc1": [{**SDIST, "filename": "demo-2.1rc1.tar.gz"}]})
+        world.pypi["info"]["requires_dist"] = ["a; extra == 'X'", "b"]
+        self.assertEqual(world.run(path)[0], 0)
+
+    def test_what_is_known_stays_when_a_new_version_is_out(self):
+        def release(w):
+            w.npm["versions"]["2.0.0"] = {"name": "demo", "version": "2.0.0"}
+            w.npm["dist-tags"]["latest"], w.npm["time"]["2.0.0"] = "2.0.0", "2026-02-01"
+
+        self.assert_kept(
+            "npm", ("no owner", lambda w: (release(w), w.npm.update(maintainers=[]))), ("older code", lambda w: (release(w), w.manifest.update({"package.json": '{"name": "demo", "version": "0.1.0"}'}))),
+        )
+        self.assert_kept("pypi", ("older code", lambda w: w.manifest.update({"pyproject.toml": 'project = {name = "demo", version = "0.1"}'})))
+
+    def test_a_person_can_allow_what_is_refused(self):
+        """Yanking the newest version takes PyPI back to the one before. The message names the one field to clear."""
+        world, path = World("pypi"), table(PYPI)
+        self.assertEqual(world.run(path)[0], 0)
+        doc = json.loads(path.read_text())
+        doc["packages"][0].update(live_version="1.1", last_published="2026-01-03", commands=["new"], published_versions=["0.9", "0.10", "1.0", "1.1"])
+        path.write_text(json.dumps(doc))
+        world.pypi["releases"]["1.1"] = [{**SDIST, "filename": "demo-1.1.tar.gz", "yanked": True}]
+        code, said = world.run(path)
+        self.assertEqual(code, 1)
+        self.assertIn("went back from 1.1 to 1.0; if that is right, set live_version to null", said)
+        doc["packages"][0]["live_version"] = None
+        path.write_text(json.dumps(doc))
+        self.assertEqual(world.run(path)[0], 0)
+        self.assertEqual([rows(path)[0][k] for k in ("live_version", "commands")], ["1.0", ["other", "tool"]])
+
+    def test_each_refusal_says_why(self):
+        """On a row that knows nothing, so that no later guard can be what stops it."""
+        def both(w, i=0, **change):
+            for part in (w.pypi["urls"], w.pypi["releases"]["1.0"]):
+                part[i].update(change)
+
+        def file(w, data):
+            w.file = data
+            both(w, digests={"sha256": hashlib.sha256(data).hexdigest()})
+
+        for store, why, bend in (
+            ("pypi", "no default branch", lambda w: setattr(w, "head", "x")), ("pypi", "not a tag", lambda w: setattr(w, "tags", "x\n")), ("pypi", "sent no usable 'info'", lambda w: w.pypi.update(info=5)),
+            ("pypi", "cannot be the name of one", lambda w: w.pypi["info"].update(provides_extra=["-a"])), ("pypi", "license that is not text", lambda w: w.pypi["info"].update(license=5)),
+            ("pypi", "does not match the digest", lambda w: both(w, digests={"sha256": "0" * 64})), ("pypi", "names no function", lambda w: file(w, wheel("[console_scripts]\na = b\n"))),
+            ("pypi", "holds other-1.0.dist-info", lambda w: file(w, wheel(info="other-1.0.dist-info"))), ("pypi", "which package it holds", lambda w: file(w, wheel(info="demo"))),
+            *(("pypi", "METADATA", lambda w, a=ABOUT.replace(*change): file(w, wheel(about=a))) for change in (("demo", "other"), ("1.0", "9"), ("Extra: b", "Extra: c"), ("Extra: b", "Extra: b\nLicense-Expression: GPL-3.0"), (ABOUT, ""))),
+            ("npm", "still to come", lambda w: w.npm["time"].update({"1.0.0": "2999-01-01"})), ("npm", "cannot be a command name", lambda w: w.npm["versions"]["1.0.0"].update(bin={"-x": "x"})),
+            ("npm", "is not usable text", lambda w: w.npm.update(maintainers=[{"name": " me "}])), ("pypi", "under demo 0.5", lambda w: w.pypi["releases"].update({"0.5": [{**SDIST, "packagetype": "bdist_dumb", "filename": "demo-0.51.linux.zip"}]})),
+            ("pypi", "under two spellings", lambda w: w.pypi["releases"].update({"0.9.0": [{**SDIST, "filename": "demo-0.9.0.tar.gz"}]})),
+            ("pypi", "calls 'demo-1.0-py3-none-any.whl' a bdist_egg", lambda w: both(w, packagetype="bdist_egg")), ("pypi", "a version that cannot be read", lambda w: w.pypi["releases"].update(junk=[{**SDIST, "filename": "demo-junk.tar.gz"}])),
+            ("pypi", "extras is not a list", lambda w: w.pypi["info"].update(provides_extra="x")), ("pypi", "manifest's version cannot be read", lambda w: w.manifest.update({"pyproject.toml": 'project = {name = "demo", version = "other"}'})),
+            ("pypi", "'name' from PyPI is not usable text", lambda w: w.pypi["info"].update(name="x" * 301)), ("npm", "neither a path nor a list", lambda w: w.npm["versions"]["1.0.0"].update(bin=5)), ("npm", "a folder of commands", lambda w: w.npm["versions"]["1.0.0"].update(bin=None, directories={"bin": "x"})),
+            ("pypi", "dynamic as well", lambda w: w.manifest.update({"pyproject.toml": 'project = {name = "demo", version = "1.1", dynamic = ["version"]}'})), ("pypi", "still to come", lambda w: [both(w, i, upload_time_iso_8601="2999-01-01T00:00:00Z") for i in (0, 1)]),
+        ):
+            world, path = World(store), table(PYPI if store == "pypi" else NPM)
+            bend(world)
+            with self.subTest(why):
+                code, said = world.run(path)
+                self.assertEqual(code, 1)
+                self.assertIn(why, said)
+
+    def test_windows_wheels_and_two_licenses(self):
+        world, path = World("pypi"), table(PYPI)
+        files = []
+        for name, script in (("a", "tool"), ("b", "tool.exe")):
+            data = wheel(None, **{f"demo-1.0.data/scripts/{script}": ""})
+            files.append((data, listed(data, url=f"https://files.invalid/{name}", filename=f"demo-1.0-py3-none-{name}.whl")))
+        world.pypi["urls"] = world.pypi["releases"]["1.0"] = [f for _, f in files]
+        world.pypi["info"].update(license=None, classifiers=["License :: OSI Approved :: MIT License", "License :: OSI Approved :: Apache Software License"])
+        plain = world.http_bytes
+        world.http_bytes = lambda url: files["ab".index(url[-1])][0] if "files.invalid" in url else plain(url)
+        self.assertEqual(world.run(path)[0], 0)
+        self.assertEqual(rows(path)[0]["commands"], ["tool"])
+        self.assertTrue(rows(path)[0]["license"].startswith("Apache Software, MIT (from"))
+
+    def test_a_twice_named_extra_and_the_wheels_own_license(self):
+        world, path = World("pypi"), table(PYPI)
+        world.pypi["info"]["provides_extra"] = ["b", "b", "x"]
+        world.file = wheel(about=ABOUT.replace("Extra: b", "Extra: b\nProvides-Extra: B\nLicense: MIT"))
+        for part in (world.pypi["urls"], world.pypi["releases"]["1.0"]):
+            part[0]["digests"] = {"sha256": hashlib.sha256(world.file).hexdigest()}
+        self.assertEqual(world.run(path)[0], 0)
+
+    def test_what_a_person_wrote_as_code_version_may_be_replaced(self):
+        world, path = World("pypi"), table({**PYPI, "live_version": "1.0", "code_version": "next"})
+        self.assertEqual((world.run(path)[0], rows(path)[0]["code_version"]), (0, "1.1"))
+
+    def test_an_address_that_fails_is_named(self):
+        with unittest.mock.patch.object(refresh, "http_bytes", return_value=b"<html>"), self.assertRaisesRegex(refresh.Odd, "https://a.invalid did not send JSON"):
+            refresh.http_json("https://a.invalid")
+        with unittest.mock.patch.object(refresh.urllib.request, "urlopen", side_effect=OSError("HTTP Error 404")), self.assertRaisesRegex(refresh.Odd, "someone/demo/a%23b/x.json: HTTP Error 404"):
+            refresh.read_manifest("someone/demo", "a#b", "x.json")
+
+    def test_a_resolved_dynamic_version_stays_resolved(self):
+        world, path = World("pypi"), table(PYPI)
+        world.manifest["pyproject.toml"] = 'project = {name = "demo", dynamic = ["version"]}'
+        world.tags = f"{SHA}\trefs/tags/v0.9\n"
+        self.assertEqual((world.run(path)[0], rows(path)[0]["code_version"]), (0, "0.9 (dynamic, latest git tag)"))
+        before, world.tags = path.read_bytes(), ""
         self.assertEqual((world.run(path)[0], path.read_bytes()), (1, before))
 
     def test_manifests(self):
@@ -329,6 +480,7 @@ class SmallPartTests(ToolTestCase):
         long = "GPL-2.0-or-later WITH Classpath-exception-2.0"
         self.assertEqual(refresh.pypi_license({"license_expression": long, "license": "x"}), long)
         text = {"license": "MIT License\n\nPermission is hereby granted", "classifiers": ["Topic :: X", "License :: OSI Approved :: MIT License"]}
+        self.assertIsNone(refresh.pypi_license({"license": "UNKNOWN"}))
         self.assertEqual(refresh.pypi_license(text), "MIT (from the classifier; the license field has no short name)")
         self.assertEqual(refresh.npm_license({"license": {"type": "MIT"}}), "MIT")
         self.assertEqual(refresh.npm_license({"licenses": [{"type": "MIT"}, {"type": "ISC"}]}), "MIT OR ISC")
@@ -363,7 +515,7 @@ class SmallPartTests(ToolTestCase):
             "demo-1.0.data/scripts/demo-run": "#!python", "demo/_vendor/other-2.dist-info/entry_points.txt": "[console_scripts]\nwrong = x:y\n",
         })
         with unittest.mock.patch.object(refresh, "http_bytes", return_value=data):
-            self.assertEqual(refresh.release_commands([SDIST, listed(data)], "demo", "1.0"), ["Demo", "demo-run"])
+            self.assertEqual(refresh.release_commands([SDIST, listed(data)], "demo", "1.0", ["b", "x"], None), ["Demo", "demo-run"])
 
     def test_shipped_rows_without_a_manifest_use_the_store_only(self):
         shipped = [r for r in json.loads((TOOL / "packages.json").read_text())["packages"] if not r["manifest"]]
@@ -430,10 +582,25 @@ class CommandLineTests(ToolTestCase):
         self.assertEqual((code, path.read_text()), (2, edited))
         self.assertIn("nothing was written", said)
 
+    def test_links_and_lost_files(self):
+        world, path = World("pypi"), table(PYPI)
+        link = new_folder() / "link.json"
+        link.symlink_to(path)
+        self.assertEqual(world.run(link)[0], 0)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(rows(path)[0]["last_checked"], "now")
+        plain = world.git
+        world.git = lambda *args: (path.unlink(missing_ok=True), plain(*args))[1]
+        self.assertEqual(world.run(path)[0], 2)
+        world, path = World("pypi"), table(PYPI)
+        before = path.read_bytes()
+        with unittest.mock.patch.object(refresh, "dump_file", side_effect=PermissionError("no")):
+            self.assertEqual((world.run(path)[0], path.read_bytes()), (2, before))
+
     def test_unusable_tables_are_errors(self):
-        for text in ("{", "[]", "{}", '{"packages": null}', '{"packages": {}}', '{"packages": [5]}', '{"packages": [{}]}', *(
-            json.dumps({"packages": [PYPI, {**PYPI, **bad}]}) for bad in (
-                {"name": None}, {"name": "../x"}, {"store": "PyPI"}, {"repo": "x"}, {"repo": 5}, {"repo": None}, {"manifest": "../x.toml"}, {"manifest": 5}, {"tag_prefixes": "v"}, {"tag_prefixes": [""]}, {"extras": "x"}, {}, {"name": "Demo"},
+        for text in ('{"packages": [{"name": "demo", "store": "pypi", "note": "mine", "note": ""}]}', "{", "[]", "{}", '{"packages": null}', '{"packages": {}}', '{"packages": [5]}', '{"packages": [{}]}', *(
+            json.dumps({"packages": [PYPI, {**PYPI, "name": "second", **bad}]}) for bad in (
+                {"name": None}, {"name": "../x"}, {"store": "PyPI"}, {"repo": "x"}, {"repo": 5}, {"repo": None}, {"manifest": "../x.toml"}, {"manifest": 5}, {"tag_prefixes": "v"}, {"tag_prefixes": [""]}, {"extras": "x"}, {"name": "demo"}, {"name": "Demo"},
             )
         ), json.dumps({"packages": [PYPI], "known_wrong_names": {"demo": "x"}})):
             path = new_folder() / "packages.json"

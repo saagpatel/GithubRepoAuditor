@@ -8,10 +8,12 @@ raw.githubusercontent.com. A row without a manifest uses the store only. Nothing
 is published or tagged, and only the given packages.json is written.
 
 A person edits the fields name, store, repo, manifest, found_by, note,
-tag_prefixes, deprecated and successor, and `source` where there is no manifest.
+tag_prefixes, deprecated and successor, `source` where there is no manifest and
+`owner` of a PyPI row where there is no repo.
 This script fills in the rest. Two rules keep a bad answer out of the table: each
-value must have the right form and belong to this package, and nothing known is
-lost while the live version stays the same. When either fails, the row
+value must have the right form and belong to this package, and what is known stays
+known: a published release never changes, and no version goes back. A person can
+still allow such a change by editing the row; the message says what to clear. When either fails, the row
 stays as it was, its date included, and the run ends with status 1.
 
 Usage:
@@ -24,7 +26,9 @@ from __future__ import annotations
 import argparse
 import configparser
 import datetime as _dt
+import email.parser
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -33,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -53,8 +58,8 @@ ORDER = (
     "last_checked", "store_url", "last_published", "published_versions", "commands", "extras", "repo", "manifest",
     "default_branch", "found_by", "deprecated", "successor", "tag_prefixes", "note",
 )
-# Facts that do not vanish while the same version is live.
-LASTING = ("license", "owner", "commands", "extras", "code_version", "release_tag", "default_branch")
+FIXED = ("license", "last_published", "commands", "extras")  # part of a release, which nobody can change
+LASTING = ("owner", "code_version", "release_tag", "default_branch")  # may change, but do not vanish
 
 
 class Odd(Exception):
@@ -69,12 +74,18 @@ def now_pacific() -> str:
 
 def http_bytes(url: str) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json, */*"})
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-        return resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return resp.read()
+    except (OSError, http.client.HTTPException) as exc:
+        raise Odd(f"{url}: {exc or type(exc).__name__}") from exc  # a 404 for a manifest: it moved, so `repo` or `manifest` needs an edit
 
 
 def http_json(url: str):
-    return json.loads(http_bytes(url))
+    try:
+        return json.loads(http_bytes(url))
+    except ValueError as exc:
+        raise Odd(f"{url} did not send JSON: {exc}") from exc
 
 
 def git_remote(repo: str, *args: str) -> str:
@@ -97,11 +108,10 @@ def git_remote(repo: str, *args: str) -> str:
 
 
 def default_branch(repo: str) -> str:
-    for line in git_remote(repo, "--symref", "HEAD").split("\n"):
-        m = re.fullmatch(r"ref: refs/heads/(\S+)\tHEAD", line)
-        if m:
-            return text(m.group(1), "the default branch")
-    raise Odd(f"no default branch for {repo}")
+    m = re.fullmatch(r"ref: refs/heads/(\S+)\tHEAD\n[0-9a-f]{40,64}\tHEAD\n?", git_remote(repo, "--symref", "HEAD"))
+    if m is None:
+        raise Odd(f"no default branch for {repo}")
+    return text(m.group(1), "the default branch")
 
 
 def remote_tags(repo: str) -> list[str]:
@@ -115,7 +125,7 @@ def remote_tags(repo: str) -> list[str]:
 
 
 def read_manifest(repo: str, branch: str, path: str) -> dict:
-    data = http_bytes(f"https://raw.githubusercontent.com/{repo}/{branch}/{path}").decode("utf-8")
+    data = http_bytes(f"https://raw.githubusercontent.com/{repo}/{urllib.parse.quote(branch)}/{path}").decode("utf-8")
     return json.loads(data) if path.endswith(".json") else tomllib.loads(data)
 
 
@@ -123,7 +133,7 @@ def read_manifest(repo: str, branch: str, path: str) -> dict:
 
 def text(value, what: str) -> str:
     """One line of visible text, as it came; never a number or list turned into text."""
-    if not isinstance(value, str) or not value.strip() or not value.isprintable() or len(value) > 300:
+    if not isinstance(value, str) or not value or value != value.strip() or not value.isprintable() or len(value) > 300:
         raise Odd(f"{what} is not usable text")
     return value
 
@@ -144,7 +154,7 @@ def names(value, what: str) -> list[str]:
 
 def command_names(value, what: str) -> list[str]:
     found = names(list(value), what)
-    if not all(re.fullmatch(r"[\w.@+-]+", n) for n in found):
+    if not all(re.fullmatch(r"\w[\w.@+-]*", n) for n in found):
         raise Odd(f"{what} holds something that cannot be a command name")
     return found
 
@@ -157,7 +167,9 @@ def extra_names(value) -> list[str]:
 
 
 def date(value: str) -> str:
-    _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))  # raises when it is no date
+    when = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))  # raises when it is no date
+    if (when if when.tzinfo else when.replace(tzinfo=_dt.timezone.utc)) > _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=1):
+        raise Odd(f"{value} is still to come")
     return value
 
 
@@ -177,7 +189,8 @@ def short_license(value, source: str) -> str | None:
         return None
     if not isinstance(value, str):
         raise Odd(f"{source} sent a license that is not text")
-    return value.strip() if 0 < len(value.strip()) <= 80 and value.strip().isprintable() else None
+    value = value.strip()
+    return value if 0 < len(value) <= 80 and value.isprintable() and value.upper() != "UNKNOWN" else None  # old build tools write UNKNOWN
 
 
 def npm_license(version: dict) -> str | None:
@@ -191,10 +204,9 @@ def pypi_license(info: dict) -> str | None:
     found = short_license(info.get("license_expression"), "PyPI") or short_license(info.get("license"), "PyPI")
     if found:
         return found
-    for c in names(info.get("classifiers") or [], "the PyPI classifiers"):
-        if c.startswith("License :: OSI Approved :: "):
-            return c.rsplit(" :: ", 1)[-1].removesuffix(" License") + " (from the classifier; the license field has no short name)"
-    return None
+    classifiers = names(info["classifiers"] if info.get("classifiers") is not None else [], "the PyPI classifiers")
+    known = [c.rsplit(" :: ", 1)[-1].removesuffix(" License") for c in classifiers if c.startswith("License :: OSI Approved :: ")]
+    return ", ".join(known) + " (from the classifier; the license field has no short name)" if known else None
 
 
 # ---------------------------------------------------------------- the stores
@@ -202,21 +214,33 @@ def pypi_license(info: dict) -> str | None:
 def check_file(f: dict, name: str, version: str) -> None:
     """A file of this release: its name says which package and version it holds."""
     filename, kind = need(f, "filename", str, "PyPI"), need(f, "packagetype", str, "PyPI")
-    stem = re.sub(r"\.(?:tar\.(?:gz|bz2|xz)|tgz|zip|whl|egg)$", "", filename)
-    parts = stem.split("-")[:2] if kind in ("bdist_wheel", "bdist_egg") else stem.rsplit("-", 1)
-    if len(parts) != 2 or normalize_name("pypi", parts[0]) != normalize_name("pypi", name) or not same("pypi", parts[1], version):
+    if (kind == "bdist_wheel") != filename.endswith(".whl"):
+        raise Odd(f"PyPI calls {filename!r} a {kind}")
+    if kind in ("bdist_wheel", "bdist_egg"):
+        first, _, rest = filename.partition("-")
+        pairs = [(first, rest.removesuffix(".egg").split("-")[0])]
+    elif kind == "sdist":  # either part may hold a dash: my-tool-1.0-beta1.tar.gz
+        stem = re.sub(r"\.(?:tar\.(?:gz|bz2|xz|Z)|tgz|zip)$", "", filename)
+        pairs = [(stem[: m.start()], stem[m.end() :]) for m in re.finditer("-", stem)]
+    else:  # the old formats: demo-1.0.win32.exe, demo-1.0-1.noarch.rpm
+        pairs = [(name, version)] if f"{normalize_name('pypi', filename)}-".startswith(f"{normalize_name('pypi', f'{name}-{version}')}-") else []
+    if not any(normalize_name("pypi", a) == normalize_name("pypi", name) and same("pypi", b, version) for a, b in pairs):
         raise Odd(f"PyPI lists {filename!r} under {name} {version}")
 
 
-def release_commands(files: list[dict], name: str, version: str) -> list[str] | None:
+def release_commands(files: list[dict], name: str, version: str, extras: list[str], license_name: str | None) -> list[str] | None:
     """Console commands of a release, or None when it has no wheel to read. The table has one list for every system."""
-    found = [wheel_commands(f, name, version) for f in files if f["packagetype"] == "bdist_wheel"]
+    found = [wheel_commands(f, name, version, extras, license_name) for f in files if f["packagetype"] == "bdist_wheel"]
     if any(commands != found[0] for commands in found):
         raise Odd(f"the wheels of {name} {version} do not hold the same commands")
     return found[0] if found else None
 
 
-def wheel_commands(wheel: dict, name: str, version: str) -> list[str]:
+# module:function, with the extras it needs; an entry without one starts nothing
+_ENTRY_POINT = re.compile(r"[^\W\d]\w*(?:\.\w+)*[ \t]*:[ \t]*[^\W\d]\w*(?:\.\w+)*[ \t]*(?:\[[\w., \t-]*\])?")
+
+
+def wheel_commands(wheel: dict, name: str, version: str, extras: list[str], license_name: str | None) -> list[str]:
     data = http_bytes(need(wheel, "url", str, "PyPI"))
     if hashlib.sha256(data).hexdigest() != need(need(wheel, "digests", dict, "PyPI"), "sha256", str, "PyPI"):
         raise Odd(f"{wheel['filename']} does not match the digest the store gives")
@@ -230,13 +254,23 @@ def wheel_commands(wheel: dict, name: str, version: str) -> list[str]:
                 raise Odd(f"{wheel['filename']} holds {top}, which is not {name} {version}")
         if len(infos) != 1:
             raise Odd(f"{wheel['filename']} does not say which package it holds")
-        scripts = {m.group(1) for n in archive.namelist() if (m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", n))}
+        about = email.parser.Parser().parsestr(archive.read(f"{infos[0]}/METADATA").decode("utf-8"))
+        own = (normalize_name("pypi", about.get("Name", "")), {normalize_name("pypi", e) for e in about.get_all("Provides-Extra", [])})
+        own_license = pypi_license({"license_expression": about.get("License-Expression"), "license": about.get("License"), "classifiers": about.get_all("Classifier")})
+        agrees = own == (normalize_name("pypi", name), {normalize_name("pypi", e) for e in extras}) and same("pypi", about.get("Version", ""), version)
+        if not agrees or (own_license and license_name and own_license != license_name):
+            raise Odd(f"the METADATA in {wheel['filename']} does not agree with what PyPI says")
+        # a compiled command has .exe at its end in a wheel for Windows, and is called without it
+        scripts = {m.group(1).removesuffix(".exe") for n in archive.namelist() if (m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", n))}
         if f"{infos[0]}/entry_points.txt" in archive.namelist():
             parser = configparser.ConfigParser(delimiters=("=",), interpolation=None, strict=False, default_section="\0")
             parser.optionxform = str  # command names keep their case
             parser.read_string(archive.read(f"{infos[0]}/entry_points.txt").decode("utf-8"))
             if parser.has_section("console_scripts"):
-                scripts |= set(parser["console_scripts"])
+                for command, target in parser["console_scripts"].items():
+                    if not _ENTRY_POINT.fullmatch(target):
+                        raise Odd(f"{wheel['filename']} names no function for the command {command!r}")
+                    scripts.add(command)
     return command_names(scripts, "the wheel")
 
 
@@ -253,22 +287,41 @@ def refresh_pypi(row: dict) -> dict:
     for version in releases:  # older ones too: a version once added to the history stays there
         for f in need(releases, text(version, "a PyPI version"), list, "PyPI"):
             check_file(f, row["name"], version)
-    files = releases.get(live) or urls
-    for f in [*files, *urls]:
+    files = need(releases, live, list, "PyPI")
+    for f in urls:
         check_file(f, row["name"], live)
-    if not files or {f["filename"] for f in files} != {f["filename"] for f in urls}:
+    lists = [
+        sorted(
+            (f["filename"], f["packagetype"], need(need(f, "digests", dict, "PyPI"), "sha256", str, "PyPI"), need(f, "upload_time_iso_8601", str, "PyPI"), need(f, "yanked", bool, "PyPI"))
+            for f in part
+        ) for part in (files, urls)
+    ]
+    if not files or lists[0] != lists[1] or len({name for name, *_ in lists[0]}) != len(files):
         raise Odd(f"PyPI gives two different file lists for {live}, or none")
     # A yanked version stays: it was published, and an exact pin still installs it.
-    versions = {live, *(v for v, listed in releases.items() if listed)}
+    versions = {v: parse_version(v) for v, part in releases.items() if part}
+    if None in versions.values():
+        raise Odd("PyPI lists a version that cannot be read")
+    # PyPI shows the newest version as live, and a yanked or unfinished one only when there is nothing else.
+    best = max(versions, key=lambda v: (not all(need(f, "yanked", bool, "PyPI") for f in releases[v]), not versions[v].is_prerelease, versions[v]))
+    if best != live:
+        raise Odd(f"PyPI calls {live} live but also lists {best}")
+    if all(f["yanked"] for f in files) != need(info, "yanked", bool, "PyPI"):
+        raise Odd(f"PyPI does not agree with itself on whether {live} is yanked")
+    wanted = {e for r in info.get("requires_dist") or [] for e in re.findall(r"""extra\s*==\s*["']([^"']+)["']""", r)}
+    extras = extra_names(sorted(wanted) if info["provides_extra"] is None else info["provides_extra"])  # null for a release older than the field
+    if {normalize_name("pypi", e) for e in wanted} - {normalize_name("pypi", e) for e in extras}:
+        raise Odd("PyPI lists requirements of an extra that it does not list")
+    license_name = pypi_license(info)
     return {
         "live_version": live,
-        "license": pypi_license(info),
+        "license": license_name,
         "store_url": f"https://pypi.org/project/{row['name']}/",
         "last_published": min(date(need(f, "upload_time_iso_8601", str, "PyPI")) for f in files),
-        "published_versions": sorted(versions, key=lambda v: (parse_version(v) is not None, parse_version(v) or v)),
-        "commands": release_commands(files, row["name"], live),
-        "extras": extra_names([] if info["provides_extra"] is None else info["provides_extra"]),
-        "owner_basis": "source repo owner (the PyPI JSON API does not list maintainers)" if row.get("repo") else "given by hand",
+        "published_versions": sorted(versions, key=parse_version),
+        "commands": release_commands(files, row["name"], live, extras, license_name),
+        "extras": extras,
+        "owner_basis": "source repo owner (the PyPI JSON API does not list maintainers)" if row.get("repo") else "as the table has it: there is no source repo" if row.get("owner") else "unknown",
         "owner": row["repo"].split("/")[0] if row.get("repo") else row.get("owner"),
     }
 
@@ -277,6 +330,8 @@ def npm_commands(version: dict, name: str) -> list[str]:
     """Commands of the published npm version, from the `bin` field the registry keeps for it."""
     bins = version.get("bin")
     if bins is None:
+        if isinstance(version.get("directories"), dict) and version["directories"].get("bin"):
+            raise Odd("the npm package names a folder of commands, which is not read")
         return []
     if isinstance(bins, str):
         text(bins, "the npm `bin`")
@@ -290,6 +345,8 @@ def npm_commands(version: dict, name: str) -> list[str]:
 
 def refresh_npm(row: dict) -> dict:
     data = http_json("https://registry.npmjs.org/" + row["name"].replace("/", "%2f"))
+    if need(data, "name", str, "npm") != row["name"]:
+        raise Odd(f"npm answered for {data['name']!r}")
     live = need(need(data, "dist-tags", dict, "npm"), "latest", str, "npm")
     published = need(data, "versions", dict, "npm")
     for v in published:  # older ones too: a version once added to the history stays there
@@ -332,6 +389,8 @@ def code_version(row: dict, branch: str, tagged: dict[str, str]) -> str:
         raise Odd(f"{row['manifest']} belongs to {project['name']!r}")
     if "version" in project:
         version = need(project, "version", str, "the manifest")
+        if "version" in (project.get("dynamic") or []):
+            raise Odd("the manifest gives a version and calls it dynamic as well")
         if not readable(row["store"], version):
             raise Odd("the manifest's version cannot be read")
         return version
@@ -376,19 +435,29 @@ def check_row(row) -> None:
 
 
 def check_change(old: dict, new: dict) -> None:
-    """A known fact does not become empty by itself, a list does not lose a part, and history only grows."""
+    """Compare with what is known. Where a real change is refused here, the message says which field to clear."""
+    store, before, now = new["store"], old.get("live_version"), new["live_version"]
+    order = npm_key if store == "npm" else parse_version
+    again = "if that is right, set live_version to null in the row and run this again"
     gone = [v for v in old.get("published_versions") or [] if v not in new["published_versions"]]
     if gone:
-        raise Odd(f"{', '.join(gone[:3])} is no longer listed; if that is right, remove it from the row by hand")
-    if old.get("live_version") and same(new["store"], old["live_version"], new["live_version"]):
-        for key in LASTING:
-            known = old.get(key)  # an empty list is a fact as well: this package has no commands
-            if known is not None and (new.get(key) is None or known and not new[key]) and not (key in ("code_version", "release_tag", "default_branch") and not new.get("manifest")):
-                raise Odd(f"the known {key} is missing from the answer; if that is right, clear it in the row by hand")
-        for key in ("commands", "extras"):
-            lost = [v for v in old.get(key) or [] if v not in new[key]]
-            if lost:
-                raise Odd(f"{key} no longer hold {', '.join(lost[:3])}; if that is right, remove it from the row by hand")
+        raise Odd(f"{', '.join(gone[:3])} is no longer listed; if that is right, remove it from published_versions in the row")
+    unchanged = before is not None and same(store, before, now)
+    for key in LASTING:
+        known, found = old.get(key), new.get(key)
+        if not known or (key == "release_tag" and not unchanged) or (key != "owner" and not new.get("manifest")):  # without a manifest no source is read
+            continue
+        lost = not found
+        if found and key == "code_version" and readable(store, known.split(" ")[0]):  # it may also be "dynamic", or what a person wrote
+            lost = found == "dynamic" or order(found.split(" ")[0]) < order(known.split(" ")[0])
+        if lost:
+            raise Odd(f"{key} went from {known!r} to {found!r}; if that is right, set {key} to null in the row and run this again")
+    if before is not None and not unchanged and readable(store, before) and order(now) < order(before):
+        raise Odd(f"the live version went back from {before} to {now}; {again}")
+    for key in FIXED if unchanged else ():
+        # `commands` is null while a release has no wheel to read; one can be added later
+        if key in old and new.get(key) != old[key] and not (key == "commands" and old[key] is None):
+            raise Odd(f"{key} of {before} changed from {old[key]!r} to {new.get(key)!r}, and a release cannot change; {again}")
 
 
 def refresh_row(row: dict) -> dict:
@@ -396,19 +465,28 @@ def refresh_row(row: dict) -> dict:
     for version in fresh["published_versions"]:  # the live one is among them
         if not readable(row["store"], version):
             raise Odd(f"{version!r} is not a version")
-    if row["store"] == "pypi" and len({parse_version(v) for v in fresh["published_versions"]}) < len(fresh["published_versions"]):
-        raise Odd("PyPI lists one version under two spellings")
+    order = npm_key if row["store"] == "npm" else parse_version
+    if len({str(order(v)) for v in fresh["published_versions"]}) < len(fresh["published_versions"]):
+        raise Odd("one version is listed under two spellings")
     new = {**row, **fresh, **source_fields(row, fresh["live_version"]), "last_checked": now_pacific()}
     check_change(row, new)
     check_fields(new)
     return {**{k: new[k] for k in ORDER if k in new}, **{k: v for k, v in new.items() if k not in ORDER}}
 
 
+def once(pairs: list[tuple[str, object]]) -> dict:
+    """A JSON object whose keys all differ. Of two equal keys one would be lost when the table is written."""
+    found = dict(pairs)
+    if len(found) < len(pairs):
+        raise ValueError(f"a key is there twice, among {', '.join(k for k, _ in pairs)[:80]}")
+    return found
+
+
 def load(path: Path) -> tuple[dict, bytes]:
     """The table and its exact bytes. What the checker would refuse is refused here as well."""
     try:
         data = path.read_bytes()
-        doc = json.loads(data.decode("utf-8"))
+        doc = json.loads(data.decode("utf-8"), object_pairs_hook=once)
     except (OSError, ValueError) as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("packages"), list):
@@ -425,8 +503,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--only", action="append", default=[], help="refresh only this package name (repeatable)")
     ap.add_argument("--check", action="store_true", help="write nothing; exit 1 if a live field is stale or a check failed")
     args = ap.parse_args(argv)
+    path = args.file.resolve()  # a link stays a link; the file it names is rewritten
     try:
-        doc, before = load(args.file)
+        doc, before = load(path)
         unknown = sorted(set(args.only) - {row["name"] for row in doc["packages"]})
         if unknown:
             raise ConfigError(f"no such package in {args.file.name}: {', '.join(unknown)}")
@@ -451,10 +530,14 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if changed or failures else 0
     if not failures and not args.only:
         doc["checked_at"] = now_pacific()  # the last time every package was checked
-    if args.file.read_bytes() != before:
+    if not path.is_file() or path.read_bytes() != before:
         print(f"error: {args.file} was changed while this ran, so nothing was written; run it again", file=sys.stderr)
         return 2
-    dump_file(args.file, doc)
+    try:
+        dump_file(path, doc)
+    except OSError as exc:
+        print(f"error: cannot write {args.file}, so it is as it was: {exc}", file=sys.stderr)
+        return 2
     return 1 if failures else 0
 
 

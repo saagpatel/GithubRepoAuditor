@@ -54,14 +54,30 @@ class RenderTests(unittest.TestCase):
         page = render_packages.render_html({"checked_at": None, "packages": rows})
         self.assertEqual((page.count(">none<"), page.count(">not checked<")), (1, 2))
         self.assertIn("1 without a git tag", page)
-        self.assertIn("last checked never", page)
+        self.assertIn("Not all of them have been checked.", page)
+        self.assertNotIn("checked.", render_packages.render_html({"packages": []}))
+        for n, row in enumerate(rows):
+            row["last_checked"] = f"2026-01-0{3 - n}T00:00:00-08:00"
+        self.assertIn("The oldest check is from 2026-01-01T00:00:00-08:00 (Pacific).", render_packages.render_html({"checked_at": None, "packages": rows}))
+
+    def test_the_oldest_date_is_by_time_and_not_by_text(self):
+        rows = [{"name": "a", "last_checked": "2026-11-01T01:10:00-08:00"}, {"name": "b", "last_checked": "2026-11-01T01:50:00-07:00"}]
+        self.assertIn("is from 2026-11-01T01:50:00-07:00", render_packages.render_html({"packages": rows}))
+
+    def test_notes_on_a_package(self):
+        row = {"name": "a", "found_by": "search", "deprecated": True, "successor": "b-new"}
+        page = render_packages.render_html({"packages": [row]})
+        self.assertIn("use b-new", page)
+        self.assertIn("1 found by search", page)
+        self.assertNotEqual(page, render_packages.render_html({"packages": [{**row, "found_by": "listed"}]}))
 
     def test_the_page_is_written_beside_its_table(self):
         folder = new_folder()
         (folder / "packages.json").write_text('{"packages": []}')
         with unittest.mock.patch("builtins.print"):
             render_packages.main(["--packages", str(folder / "packages.json")])
-        self.assertTrue((folder / "packages.html").is_file())
+            render_packages.main(["--packages", str(folder / "packages.json"), "--out", str(folder / "other.html")])
+        self.assertEqual({p.name for p in folder.iterdir()}, {"packages.json", "packages.html", "other.html"})
 
     def test_the_shipped_page_is_current(self):
         self.assertEqual((TOOL / "packages.html").read_text().strip(), render_packages.render_html(self.doc).strip())
