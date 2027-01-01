@@ -58,12 +58,14 @@ class Finds:
             return
         if note:
             marks = re.match(r"[\s#/*]*", text).end()
-            text, pos = text[marks:], pos + marks
+            text, pos = text[marks:].removesuffix("*/"), pos + marks
         inner = Finds(self.page)
         self.page(text, inner, depth + 1)
         if not note:
             self.sure.extend((pos + at if exact else pos, words) for at, words in inner.sure)
-        self.bare.extend((pos + at if exact else pos, words) for at, words in inner.bare if at not in inner.used)
+        self.bare.extend((pos + at if exact else pos, words) for at, words in inner.bare if at not in inner.used and not (note and at in inner.vague))
+        if exact:
+            self.vague.update(pos + at for at in inner.vague)
 
     def settle(self, found: Dict[str, Tuple[int, Value]], yaml: bool = False) -> None:
         """One object is complete: does it hold a command? Kubernetes and MCP settings have `command` and `args`, and
@@ -129,10 +131,10 @@ _TOKENS = {
         r"""(?P<word>(?:[^\s,\[\]{}:\#"']|:(?=[^\s,\[\]{}])|(?<=\S)\#)(?:[^\s,\[\]{}:\#]|:(?=[^\s,\[\]{}])|(?<=\S)\#|\s++(?=[^\s,\[\]{}:\#]|:(?=[^\s,\[\]{}])))*+)""",  # with the lines on which it goes on,
     ),
 }
-_TOKEN = {kind: re.compile("|".join((*parts, r"(?P<odd>[\s\S])")), re.M) for kind, parts in _TOKENS.items()}
+_TOKEN = {kind: re.compile("|".join((*parts, r"(?P<odd>[\s\S])")), re.M | (0 if kind == "json" else re.ASCII)) for kind, parts in _TOKENS.items()}
 
 _ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|u\{([0-9a-fA-F]{1,6})\}|(\n[ \t]*)|([\s\S]))")
-_JOINED = re.compile(r"(?<!\\)((?:\\\\)*)\\[ \t]*\n\s*")  # how TOML writes one line on several
+_JOINED = re.compile(r"(?<!\\)((?:\\\\)*)\\[ \t]*\n[ \t\n]*")  # how TOML writes one line on several
 _LETTERS = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "0": "\0", '"': '"', "'": "'", "\\": "\\", "`": "`"}
 _MORE_LETTERS = {"/": "/", " ": " ", "e": "\x1b"}  # of JSON, YAML and TOML
 _YAML_LETTERS = {"a": "\a", "v": "\v", "\t": "\t", "_": "\xa0", "N": "\x85", "L": "\u2028", "P": "\u2029"}
@@ -163,7 +165,7 @@ def _fold(body: str, escapes: bool = False) -> str:
         part = m.group(0)
         return part if "\n" not in part else "\n" * (part.count("\n") - 1) or ("" if part[0] == "\\" else " ")
 
-    return re.sub(r"[ \t\r]++(?:\n\s*+)?|\n\s*+" + (r"|\\\n\s*+|\\[\s\S]" if escapes else ""), one, body)
+    return re.sub(r"[ \t\r]++(?:\n\s*+)?|\n\s*+" + (r"|\\\n\s*+|\\[\s\S]" if escapes else ""), one, body, flags=re.ASCII)
 
 
 def _inside(raw: str, kind: str) -> Tuple[int, int]:
@@ -327,6 +329,8 @@ class _Reader:
         if group.mark == "[":
             group.items.append(parts[0] if kinds == ["text"] or (kinds == ["word"] and parts[0].value not in _NULL.get(self.kind, ())) else None)
             return
+        if group.mark == "{" and group.stretch and at < 0:  # KEY: {% if a %} [...] {% else %} [...]
+            self.finds.used.update(part.pos for part in parts if isinstance(part, _Group))
         if at < 1 or kinds[at - 1] not in ("text", "word") or group.mark == "(":
             return
         key, mark, found, name = parts[at - 1], kinds[at], group.found, parts[at - 1].value

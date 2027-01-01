@@ -26,14 +26,12 @@ def _open_quote(before: str) -> Optional[str]:
     return is_open
 
 
-_DOUBLE = re.compile(r'"(?:[^"\\]|\\[\s\S])*+"')
+_CLOSED = {'"': re.compile(r'"(?:[^"\\\n]|\\[^\n])*+"'), "'": re.compile(r"'[^'\n]*+'"), "`": re.compile(r"`[^`\n]*+`")}
 
 
 def _closing(s: str, start: int) -> int:
-    """Where the quote that opens at `start` is closed, or -1. In double quotes \\" is a letter."""
-    if s[start] != '"':
-        return s.find(s[start], start + 1, start + 4000)
-    m = _DOUBLE.match(s, start, start + 4000)
+    """Where the quote that opens at `start` is closed on its line, or -1. In double quotes \\" is a letter."""
+    m = _CLOSED[s[start]].match(s, start, start + 4000)
     return m.end() - 1 if m else -1
 
 

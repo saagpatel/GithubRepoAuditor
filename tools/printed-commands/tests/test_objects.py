@@ -128,6 +128,32 @@ class ObjectTests(ToolTestCase):
             self.assertEqual(self.words("a.json", '{"command":"uvx",' + note + '"args":["live"]}'), [["uvx", "live"]], note)
         self.assertEqual(self.words("a.json", '{"command":"uvx","args":["{# a #}"]}'), [["uvx", "{# a #}"]])
 
+    def test_lists_that_a_template_chooses_from(self):
+        two = '{% if x %}["uvx","bogus"]{% else %}["npx","fake"]{% endif %}'
+        for text in ('{"command":"echo","args":' + two + "}", '{"args":' + two + ',"command":"echo"}', '{"command":' + two + "}", '{{% if y %}"command":"echo","args":' + two + "{% endif %}}"):
+            finds = read("a.json", text)
+            self.assertEqual((finds.sure, [words for pos, words in finds.bare if pos not in finds.used]), ([], []), text)
+        finds = read("a.json", two)
+        self.assertEqual([words for pos, words in finds.bare if pos not in finds.used], [["uvx", "bogus"], ["npx", "fake"]])
+
+    def test_lists_in_a_comment_that_are_not_whole(self):
+        def page(text, found, depth):
+            read_tokens(text, "json", found, depth)
+
+        for note, want in (('["uvx", "a"]', [["uvx", "a"]]), ('["uvx", "a"][1:]', []), ('["uvx", "a"].concat(more)', []), ('["uvx", "a"] + b', [])):
+            finds = Finds(page)
+            read_tokens(f"// {note}\n/* {note} */\n1", "json", finds)
+            self.assertEqual([words for _, words in finds.bare], want * 2, note)
+
+    def test_blanks_that_are_letters(self):
+        """A no-break space is a letter to TOML and YAML."""
+        for blank in "\u00a0\u2003\u3000":
+            self.assertEqual(self.words("a.toml", f'command = "uvx"\nargs = ["""foo\\\n  {blank}bar"""]'), [["uvx", f"foo{blank}bar"]])
+            for raw, want in ((f"[a\n  {blank}b]", f"a {blank}b"), (f"['a\n  {blank}b']", f"a {blank}b"), (f"[a{blank}b]", f"a{blank}b"), (f"[a{blank}#b]", f"a{blank}#b")):
+                finds = Finds(lambda *_: None)
+                read_flow("{command: uvx, args: " + raw + "}", 0, finds, 0, lambda _: True)
+                self.assertEqual([words for _, words in finds.sure], [["uvx", want]], raw)
+
     def test_plain_words_of_yaml(self):
         for text, want in (
             ("{command: uvx, args: [hello\n  world]}", ["uvx", "hello world"]), ("{command: uvx, args: [hello\n\n  world]}", ["uvx", "hello\nworld"]), ("{command: uvx, args: [a\n\n \n  b\n  c]}", ["uvx", "a\n\nb c"]),
