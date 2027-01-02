@@ -55,6 +55,8 @@ def read_extras(info: dict) -> Extras:
         rest = _ABOUT_EXTRA.sub(lambda m: asked.add(m.group(1) or m.group(2)) or " ", marker)
         if re.search(r"\bextra\b", rest):
             raise Odd(f"a requirement speaks of an extra in a way that is not read: {marker.strip()[:80]!r}")
+    if "provides_extra" not in info:
+        raise Odd("PyPI sent no 'provides_extra'")
     listed = info["provides_extra"]
     return Extras(extra_names(listed) if listed is not None else None if asked else [], _plain(asked))
 
@@ -89,8 +91,8 @@ def read_wheels(files: list[dict], name: str, version: str, fetch: Fetch) -> lis
     return found
 
 
-# module:function, with the extras it needs; an entry without one starts nothing
-_ENTRY_POINT = re.compile(r"([\w.]+)[ \t]*:[ \t]*([\w.]+)[ \t]*(?:\[([^\[\]]*)\])?")
+# module:function, with the extras it needs, as installers write it into a launcher; an entry without one starts nothing
+_ENTRY_POINT = re.compile(r"([\w.]+):([\w.]+)[ \t]*(?:\[[ \t]*([\w-]+(?:,[ \t]*\w+)*)[ \t]*\])?")
 
 
 def extras_of(target: str) -> list[str] | None:
@@ -191,11 +193,14 @@ def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
                 raise Odd(f"{wheel['filename']} names no function for the command {command!r}")
             extras.asked.update(_plain(asked))
         scripts = {name for name, _ in entries.get("console_scripts", [])}
-        made = scripts | {name for name, _ in entries.get("gui_scripts", [])}
+        silent = set(command_names([name for name, _ in entries.get("gui_scripts", [])], "the wheel"))  # they start without a terminal
+        if not {name.casefold() for name in silent}.isdisjoint(name.casefold() for name in scripts):
+            raise Odd(f"{wheel['filename']} gives one name to a command for a terminal and to one without")
+        made = scripts | silent
         for member in archive.infolist():
             if m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", member.filename):
                 script = re.sub(r"(?i)(?:\.exe|-script\.py|\.pya)$", "", m.group(1))
-                if script != m.group(1) and script in made:  # tool-script.py and tool.exe only start the entry called tool
+                if script in made or m.group(1) in made:  # tool-script.py and tool.exe only start the entry called tool
                     continue
                 if not windows and not can_run(member):
                     raise Odd(f"{wheel['filename']} holds the script {m.group(1)!r} as a file that cannot be run")

@@ -104,7 +104,7 @@ class WheelTests(ToolTestCase):
         self.assertEqual(world.read()["commands"], ["demo"])
 
     def test_extras_that_a_command_needs(self):
-        for asked, good in (("", True), (" [x]", True), ("[b,x]", True), (" [ b , X ]", True), ("[missing]", False), ("[x, missing]", False), ("[bad name]", False), ("[,]", False), ("[x,]", False), ("[]", False), ("[x][b]", False), ("[x] b", False)):
+        for asked, good in (("", True), (" [x]", True), ("[b,x]", True), ("[b, x]", True), (" [ b,x ]", True), (" [ b , X ]", False), ("[b ,x]", False), ("[missing]", False), ("[x, missing]", False), ("[bad name]", False), ("[,]", False), ("[x,]", False), ("[]", False), ("[x][b]", False), ("[x] b", False)):
             world = Release()
             world.hold(wheel(f"[console_scripts]\ntool = demo:main{asked}\n"))
             with self.subTest(asked):
@@ -304,7 +304,7 @@ class RefusalTests(ToolTestCase):
         """The reason matters where another check could be what stops the answer."""
         self.assert_refused(
             ("cannot be the name of one", lambda w: w.info.update(provides_extra=["-a"])), ("license that is not text", lambda w: w.info.update(license=5)), ("does not match the digest", lambda w: w.files[0][1].update(digests={"sha256": "0" * 64})),
-            *(("names no function", lambda w, bad=bad: w.hold(wheel(f"[console_scripts]\na = {bad}\n"))) for bad in ("", "demo", ":main", "demo:", "1:2", "a b:c", "demo:run.123", "demo.1:run", "demo..a:run", "demo:class", "demo.import.x:run", "a:b:c")), ("cannot be a command name", lambda w: w.hold(wheel("[console_scripts]\n../x = a:b\n"))),
+            *(("names no function", lambda w, bad=bad: w.hold(wheel(f"[console_scripts]\na = {bad}\n"))) for bad in ("", "demo", ":main", "demo:", "1:2", "a b:c", "demo:run.123", "demo.1:run", "demo..a:run", "demo : main", "demo: main", "demo :main", "demo:main [x,a-b]", "demo:class", "demo.import.x:run", "a:b:c")), ("cannot be a command name", lambda w: w.hold(wheel("[console_scripts]\n../x = a:b\n"))), ("cannot be a command name", lambda w: w.hold(wheel("[console_scripts]\nx = a:b\n[gui_scripts]\n../bad = a:b\n"))),
             ("holds other-1.0.dist-info", lambda w: w.hold(wheel(info="other-1.0.dist-info"))), ("holds demo-0.9.dist-info", lambda w: w.hold(wheel(info="demo-0.9.dist-info"))), ("holds aaa-1.dist-info", lambda w: w.hold(wheel(**{"aaa-1.dist-info/x": ""}))),
             ("holds other-9.0.data", lambda w: w.hold(wheel(**{"other-9.0.data/scripts/x": ""}))), ("which package it holds", lambda w: w.hold(wheel(info="demo"))), ("cannot be read", lambda w: w.hold(b"hello")), ("cannot be read", lambda w: w.hold(wheel("no section\n"))), ("cannot be read", lambda w: w.hold(wheel().replace(b"tool = demo", b"evil = demo"))),
             *(("METADATA", lambda w, a=ABOUT.replace(*change): w.hold(wheel(about=a))) for change in (
@@ -341,7 +341,7 @@ class RefusalTests(ToolTestCase):
         """An installer leaves it as it is, so there is no such command. On Windows that makes no difference."""
         entry = "[console_scripts]\ntool = demo:main\n"
         for mode, runs in ((0o100755, True), (0o100744, True), (0o100644, False), (0, False), (0o755, False), (0o120777, False), (0o040755, False)):
-            for system, scripts, name, good in (("any", None, "run", runs), ("linux_x86_64", None, "run", runs), ("win_amd64", None, "run.exe", True), ("any", entry, "tool-script.py", True), ("any", entry, "tool", runs)):
+            for system, scripts, name, good in (("any", None, "run", runs), ("linux_x86_64", None, "run", runs), ("win_amd64", None, "run.exe", True), ("any", entry, "tool-script.py", True), ("any", entry, "tool", True)):
                 data = wheel(scripts, mode=mode, **{f"demo-1.0.data/scripts/{name}": ""})
                 world = Release()
                 world.release((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")))
@@ -351,9 +351,25 @@ class RefusalTests(ToolTestCase):
                     else:
                         self.assertRaisesRegex(answers.Odd, "cannot be run", world.read)
 
+    def test_a_name_that_a_terminal_and_a_window_share(self):
+        for names in (("tool", "tool"), ("tool", "Tool")):
+            shared, plain = wheel("[console_scripts]\n{} = a:b\n[gui_scripts]\n{} = a:c\n".format(*names)), wheel("[console_scripts]\ntool = a:b\n")
+            world = Release()
+            world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in ((plain, "any"), (shared, "win32"))))
+            self.assertRaisesRegex(answers.Odd, "one name", world.read)
+        for name in ("tool", "tool.exe", "tool-script.pyw"):  # a launcher that is there already is made anew
+            world = Release()
+            world.hold(wheel("[gui_scripts]\ntool = demo:gui\n", **{f"demo-1.0.data/scripts/{name}": ""}))
+            self.assertEqual(world.read()["commands"], [] if name != "tool-script.pyw" else ["tool-script.pyw"], name)
+
+    def test_an_answer_without_the_extras(self):
+        world = Release()
+        del world.info["provides_extra"]
+        self.assertRaisesRegex(answers.Odd, "sent no 'provides_extra'", world.read)
+
     def test_entries_that_open_a_window(self):
         """They are no commands for a terminal, and a wrong one stops the install all the same."""
-        for target, good in (("demo:main", True), ("demo:main [x]", True), ("demo", False), ("demo:main [missing]", False)):
+        for target, good in (("demo:main", True), ("demo:main [x]", True), ("demo", False), ("demo:main [missing]", False), ("demo : main", False)):
             world = Release()
             world.hold(wheel(f"[console_scripts]\ntool = demo:main\n[gui_scripts]\nwindow = {target}\n"))
             with self.subTest(target):
