@@ -44,36 +44,48 @@ _SECRET_NAME = re.compile(
 _COPY = re.compile(r"(?:\.(?:bak|old|orig|save|sw[a-p]|backup|tmp|copy|\d{1,3})\d*|\.?~\d*~?|[ _-]+copy(?:[ _-]?\d+)?|\s*\(\d+\)| \d{1,3}|#)$", re.IGNORECASE)
 
 
-def may_hold_secrets(path: Path) -> bool:
-    """By its name alone, since such a file is not opened. An example such as .env.example is an ordinary page. A private
-    allowlist names private repos, which a finding in it would show. A copy of such a file, as editors and people make them
-    ("x copy.json", "x (1).json", "x.json~"), is one too."""
-    todo, seen = [path.name], set()
+def _originals(name: str) -> Iterator[str]:
+    """This name, and those it may be a copy of, as editors and people make them: "x copy.json", "x (1).json", "x.json~"."""
+    todo, seen = [name], {""}
     while todo:
         name = todo.pop()
-        if name in seen or not name:
+        if name in seen:
             continue
         seen.add(name)
-        if name.casefold().endswith(".private.json") or any(name.casefold().endswith(suffix) for suffix in SECRET_SUFFIXES) or _SECRET_NAME.fullmatch(name):
-            return True
+        yield name
         stem, dot, ending = name.rpartition(".")
         todo.extend((_COPY.sub("", name), _COPY.sub("", stem) + dot + ending))
         if name.casefold().startswith("copy of "):
             todo.append(name[8:])
         if name[0] in ".#":  # .id_rsa.swp and #id_rsa#
             todo.append(name[1:])
-    return False
+
+
+def is_secret_folder(name: str) -> bool:
+    return any(one.casefold() in SECRET_DIRS for one in _originals(name))
+
+
+def may_hold_secrets(path: Path) -> bool:
+    """By its name alone, since such a file is not opened. An example such as .env.example is an ordinary page. A private
+    allowlist names private repos, which a finding in it would show."""
+    return any(
+        name.casefold().endswith((".private.json", *SECRET_SUFFIXES)) or _SECRET_NAME.fullmatch(name) for name in _originals(path.name)
+    )
 
 
 def admit(root: Path) -> Tuple[Optional[Path], str]:
     """(where it really is, "") for a file or folder that a person names, or (None, why it is not to be read). The real
     place is found once and then checked, so nothing can be swapped in between."""
-    place, real = Path(os.path.abspath(root)), root.resolve()
-    repo = next((part for part in reversed(place.parents) if (part / ".git").exists()), None)
-    if repo and real != repo.resolve() / place.relative_to(repo):
-        return None, "is reached by a link in a repo, which is not followed"
+    place = Path(os.path.abspath(root))
+    try:
+        real = root.resolve()
+        repo = next((part for part in reversed(place.parents) if (part / ".git").exists()), None)
+        if repo and real != repo.resolve() / place.relative_to(repo):
+            return None, "is reached by a link in a repo, which is not followed"
+    except (OSError, RuntimeError) as exc:  # a link that leads to itself is a RuntimeError in Python 3.12
+        return None, f"cannot be reached: {getattr(exc, 'strerror', None) or 'a link leads to itself'}"
     for one in (place, real):
-        if any(part.casefold() in SECRET_DIRS for part in one.parts) or (may_hold_secrets(one) and not one.is_dir()):
+        if any(is_secret_folder(part) for part in one.parts) or (may_hold_secrets(one) and not one.is_dir()):
             return None, "may hold secrets, so it is not opened"
     return real, ""
 
@@ -90,7 +102,7 @@ def iter_files(root: Path, skip_dirs: set, unread: Optional[list] = None) -> Ite
         yield real
         return
     for dirpath, dirnames, filenames in os.walk(real, onerror=lambda exc: unread.append((exc.filename, exc.strerror)) if unread is not None else None):
-        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and d.casefold() not in SECRET_DIRS)
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not is_secret_folder(d))
         for name in sorted(filenames):
             p = Path(dirpath) / name
             if name in SKIP_NAMES or p.suffix.lower() in SKIP_SUFFIXES or name.endswith(".min.js") or may_hold_secrets(p):

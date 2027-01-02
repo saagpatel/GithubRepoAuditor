@@ -54,6 +54,27 @@ class WalkTests(ToolTestCase):
         self.assertEqual([p.name for p in iter_files(home / "link/b.md", SKIP_DIRS)], ["b.md"])
         self.assertIsNone(read_text(repo / "alias/in") or read_text(home / "link"))
 
+    def test_copies_of_secret_folders(self):
+        root = new_folder()
+        secret = (".docker.bak", ".ssh.old", ".aws copy", "Copy of .kube", "secrets (1)", ".SSH~", "secrets-copy")
+        for name in (*secret, "docker", "docs", "secretary", ".github"):
+            (root / name).mkdir()
+            (root / name / "config.json").write_text("uvx a")
+        self.assertEqual({p.parent.name for p in iter_files(root, SKIP_DIRS)}, {"docker", "docs", "secretary", ".github"})
+        for name in secret:
+            unread: list = []
+            self.assertEqual((list(iter_files(root / name / "config.json", SKIP_DIRS, unread)), len(unread)), ([], 1), name)
+
+    def test_what_cannot_be_reached(self):
+        root = new_folder()
+        (root / "loop").symlink_to("loop")
+        (root / "shut").mkdir()
+        for path in (root / "loop/a.md", root / "loop"):
+            unread: list = []
+            self.assertEqual(([t for p in iter_files(path, SKIP_DIRS, unread) if (t := read_text(p, unread))], len(unread)), ([], 1), path)
+        with unittest.mock.patch.object(Path, "resolve", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(admit(root / "shut/a"), (None, "cannot be reached: Permission denied"))
+
     def test_a_path_that_goes_up(self):
         repo = new_folder() / "repo"
         for folder in (".git", "docs"):
