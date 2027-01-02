@@ -661,13 +661,25 @@ def test_registry_schema_version_pins_the_published_shape():
     # retired static page-id map.
     registry = build_project_registry(SNAPSHOT, overrides_config_path=None)
     assert registry["schema_version"] == "1.1"
+    assert set(registry["sources"]) == {
+        "settings",
+        "bridge_db",
+        "memory_dir",
+        "notion_snapshot",
+        "notion_scoring",
+    }
     assert set(registry["unmatched"]) == {
         "bridge",
         "memory",
         "notion_local",
         "notion_local_ambiguous",
     }
-    assert set(registry["warnings"]) == {"normalized_key_collisions"}
+    # Added keys do not move the version: a 1.1 reader keeps working.
+    assert set(registry["warnings"]) == {
+        "normalized_key_collisions",
+        "cant_tell",
+        "partial_counts",
+    }
 
 
 def test_a_promoted_project_owns_its_notion_row_under_the_shipped_config(
