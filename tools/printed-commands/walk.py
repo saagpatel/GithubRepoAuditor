@@ -30,8 +30,13 @@ SKIP_NAMES = {
 
 SECRET_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "secrets", ".secrets"}
 SECRET_SUFFIXES = {".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".keystore", ".ppk", ".asc", ".gpg", ".kdbx", ".age"}
+_EXAMPLE = r"(?!(?:example|sample|template|dist)$)"
 _SECRET_NAME = re.compile(
-    r"\.env|\.env\.(?!(?:example|sample|template|dist)$).*|.*\.env|\.envrc|\.(?:npmrc|pypirc|netrc|git-credentials|htpasswd|pgpass)|_netrc|id_(?:rsa|dsa|ecdsa|ed25519)(?:[_.-].*)?|auth\.json|\.yarnrc(?:\.ya?ml)?|\.(?:dockercfg|boto|s3cfg|terraformrc|vault-token|my\.cnf)|.*\.tfvars(?:\.json)?|.*\.tfstate|rclone\.conf|.*firebase-adminsdk.*\.json|.*\.ovpn|kubeconfig|(?:.*[._-])?(?:credentials?|secrets?|service[._-]?account|api[._-]?keys?|(?:access|auth)?[._-]?tokens?|passwords?|private[._-]?keys?)(?:[._-].*)?\.(?:json|ya?ml|toml|ini|txt|env|cfg|conf)|credentials|secrets?",
+    rf".*\.env|\.env[._-]{_EXAMPLE}.*|\.envrc|\.dev\.vars(?:\.{_EXAMPLE}.*)?"
+    rf"|\.(?:npmrc|pypirc|netrc|git-credentials|htpasswd|pgpass|dockercfg|boto|s3cfg|terraformrc|vault-token|my\.cnf|yarnrc)(?:\.{_EXAMPLE}.*)?"
+    r"|_netrc|id_(?:rsa|dsa|ecdsa|ed25519)(?:[_.-].*)?|auth\.json|.*\.tfvars(?:\.json)?|.*\.tfstate|rclone\.conf|.*firebase-adminsdk.*\.json|.*\.ovpn|kubeconfig"
+    r"|(?:.*[._-])?(?:credentials?|secrets?|service[._-]?account|api[._-]?keys?|(?:access|auth)?[._-]?tokens?|passwords?|private[._-]?keys?)"
+    r"(?:(?:[._-].*)?\.(?:json[c5]?|ya?ml|toml|ini|txt|env|cfg|conf|csv|tsv|xml|plist|properties|local))?",
     re.IGNORECASE,
 )
 
@@ -53,6 +58,8 @@ def may_hold_secrets(path: Path) -> bool:
             return True
         stem, dot, ending = name.rpartition(".")
         todo.extend((_COPY.sub("", name), _COPY.sub("", stem) + dot + ending))
+        if name.casefold().startswith("copy of "):
+            todo.append(name[8:])
         if name[0] in ".#":  # .id_rsa.swp and #id_rsa#
             todo.append(name[1:])
     return False
@@ -61,7 +68,7 @@ def may_hold_secrets(path: Path) -> bool:
 def admit(root: Path) -> Tuple[Optional[Path], str]:
     """(where it really is, "") for a file or folder that a person names, or (None, why it is not to be read). The real
     place is found once and then checked, so nothing can be swapped in between."""
-    place, real = root.absolute(), root.resolve()
+    place, real = Path(os.path.abspath(root)), root.resolve()
     repo = next((part for part in reversed(place.parents) if (part / ".git").exists()), None)
     if repo and real != repo.resolve() / place.relative_to(repo):
         return None, "is reached by a link in a repo, which is not followed"

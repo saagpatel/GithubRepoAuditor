@@ -15,9 +15,9 @@ class WalkTests(ToolTestCase):
     def test_files_that_may_hold_secrets_are_never_opened(self):
         root = new_folder()
         secret = (
-            ".env", ".env.local", ".ENV", "prod.env", ".envrc", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519_work", "server.pem", "a.KEY", "credentials.json", "google-credentials.json", "client_secret.json", "secrets.yaml", "service-account.json", "service_account.prod.json", "credentials", ".git-credentials", "auth.json", ".yarnrc.yml", ".yarnrc", "id_ed25519.bak", "id_rsa.old", "a.pem.bak", ".env.bak", "x.key.old", "api_key.txt", "access-token.json", "passwords.txt", "x-firebase-adminsdk-1.json", "a.ovpn", "prod.tfvars", "terraform.tfvars.json", "prod.auto.tfvars.json", "a.tfvars.json.bak", "terraform.tfstate", "kubeconfig", ".ssh/config", ".aws/x.txt", "secrets/a.md",
+            ".dev.vars", ".dev.vars.staging", ".env-local", ".env_local", "Copy of credentials.json", "copy of .env", ".npmrc.local", "aws_credentials", "secrets.properties", "secrets.jsonc", "credentials.csv", ".token", ".env", ".env.local", ".ENV", "prod.env", ".envrc", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519_work", "server.pem", "a.KEY", "credentials.json", "google-credentials.json", "client_secret.json", "secrets.yaml", "service-account.json", "service_account.prod.json", "credentials", ".git-credentials", "auth.json", ".yarnrc.yml", ".yarnrc", "id_ed25519.bak", "id_rsa.old", "a.pem.bak", ".env.bak", "x.key.old", "api_key.txt", "access-token.json", "passwords.txt", "x-firebase-adminsdk-1.json", "a.ovpn", "prod.tfvars", "terraform.tfvars.json", "prod.auto.tfvars.json", "a.tfvars.json.bak", "terraform.tfstate", "kubeconfig", ".ssh/config", ".aws/x.txt", "secrets/a.md",
         )
-        plain = (".env.example", ".env.sample", ".env.dist", "tokens.md", "api-keys.md", "tokenizer.json", "environment.md", "secret-scanning.md", "credentials.md", "keys.md", "src/credentials.py", "secretary.json", "README.md", "README.md.bak", "author.json", "id_card.md")
+        plain = (".dev.vars.example", ".env-sample", "env", "tokens.py", "secret_santa.py", "Copy of README.md", ".env.example", ".env.sample", ".env.dist", "tokens.md", "api-keys.md", "tokenizer.json", "environment.md", "secret-scanning.md", "credentials.md", "keys.md", "src/credentials.py", "secretary.json", "README.md", "README.md.bak", "author.json", "id_card.md")
         for name in (*secret, *plain):
             (root / name).parent.mkdir(exist_ok=True)
             (root / name).write_text("uvx a")
@@ -53,6 +53,14 @@ class WalkTests(ToolTestCase):
         self.assertEqual(admit(home / "link"), (repo, ""))  # a repo may be named by a link to it
         self.assertEqual([p.name for p in iter_files(home / "link/b.md", SKIP_DIRS)], ["b.md"])
         self.assertIsNone(read_text(repo / "alias/in") or read_text(home / "link"))
+
+    def test_a_path_that_goes_up(self):
+        repo = new_folder() / "repo"
+        for folder in (".git", "docs"):
+            (repo / folder).mkdir(parents=True)
+        (repo / "b.md").write_text("uvx a")
+        for path in (repo / "docs/..", repo / "docs/../b.md"):
+            self.assertEqual(([p.name for p in iter_files(path, SKIP_DIRS) if p.suffix], admit(path)[1]), (["b.md"], ""), path)
 
     def test_wide_encodings(self):
         path = new_folder() / "a.md"
