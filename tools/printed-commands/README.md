@@ -85,6 +85,7 @@ Use the allowlist for dated history, recorded samples and frozen files. A comman
 - `.gitignore` is not consulted, so files that Git ignores are read too. Images are not read, SVG included.
 - A code block in a page follows the rules of a shell. Comments between continued lines of a Dockerfile, its `ENTRYPOINT` with `CMD`, and folded YAML texts are only understood in files of their own.
 - In source code other than Python, and in a page outside of a block that names its language, `{command: ..., args: [...]}` is only read when the whole object is plain: no `...base`, call, condition or sum anywhere in it.
+- A hook that gives `entry: mcp-audit` and its `args:` on separate lines, as in `.pre-commit-hooks.yaml`, is not read as one command.
 - HTML attributes are not read, so a command in `<Code code="...">` or `data-copy` is not seen.
 - A YAML value that wraps onto the next line without `|` or `>` is read line by line, and a list with an unpaired quote in a plain word (`[a, don't]`) is not read.
 - In JSON, a plain string that starts with `mcp-audit` and an unknown word is taken for a sentence. A `command` and `args` pair is always a command.
