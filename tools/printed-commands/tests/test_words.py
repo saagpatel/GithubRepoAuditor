@@ -36,6 +36,18 @@ class WordTests(ToolTestCase):
         ):
             self.assertEqual(tokenize(text)[0], want, text)
 
+    def test_what_follows_a_quoted_text(self):
+        for command, want in (('pip install foo">=9.0"', ["pip", "install", "foo>=9.0"]), ('uvx foo --d ","', ["uvx", "foo", "--d", ","]), ('uvx foo --d=" "', ["uvx", "foo", "--d= "]), ("npm i a@'1.2'", ["npm", "i", "a@1.2"])):
+            for after in ("", ". Then continue", ", then", "`", "`.", "</code>", "</code>, then", " > out", ">out", ") and", "; x", "!", "]"):
+                words, end = tokenize(command + after)
+                self.assertEqual((words, command[end:].strip("\"'")), (want, ""), command + after)
+
+    def test_folders_at_the_end_of_a_phrase(self):
+        for word in (".", "..", "--target=.", "--target=..", "./.", "a/.."):
+            for after in (",", ":", "!", "?"):
+                self.assertEqual(tokenize(f"pip install {word}{after} then continue")[0], ["pip", "install", word], word + after)
+        self.assertEqual(tokenize("pip install foo ?! x")[0], ["pip", "install", "foo"])
+
     def test_every_kind_of_line_end(self):
         for end in ("\r", "\n", "\r\n"):
             for text in ('uvx foo --msg="first{}second" --flag', "uvx foo 'a{}b'", "uvx foo `a{}b`", "uvx foo ${{{{ a{}b }}}} c", "uvx foo $(a{}b) c", 'uvx foo>="1{}2"', "uvx foo <a{}b>"):

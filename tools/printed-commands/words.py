@@ -10,7 +10,8 @@ _PLACEHOLDER_AT = re.compile(r"<[^<>\s/][^<>\s]*>")  # <PATH>, not a closing tag
 
 
 # NAME">=1" and NAME@"1.2": a quoted rest of the word, and not the end of a quoted text
-_GLUED = re.compile(r"""(["'])[<>=~!^\w.\[][^"'\r\n]{0,200}\1(?=[\s;&|)]|$)""")
+_GLUED = re.compile(r"""(["'])[<>=~!^\w.\[][^"'\r\n]{0,200}\1""")
+_AFTER_QUOTE = re.compile(r"[\s;&|)\]`<>]|[.,:!?]+(?:[\s`<]|$)|$")  # what may follow a quoted text: also the end of a sentence, or a tag
 
 
 _QUOTE = re.compile(r"""\\.|(?<=\w)'(?=\w)|(["'`])""")
@@ -98,8 +99,8 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                 if opener and nxt in ("", " ", "\t", ",", ")", "]", ";", "\r", "\n"):
                     # "," is an argument when every quote before it is closed; otherwise this one closes the text around the command
                     close = _closing(s, j)
-                    opener = close > 0 and s[close + 1 : close + 2] in ("", " ", "\t", ";", "&", "|", ")", "\r", "\n") and ch != around
-                if not opener and j > i and _GLUED.match(s, j):
+                    opener = close > 0 and ch != around and _AFTER_QUOTE.match(s, close + 1) is not None
+                if not opener and j > i and (glued := _GLUED.match(s, j)) and _AFTER_QUOTE.match(s, glued.end()):
                     opener = True
                 if opener and _closing(s, j) != -1:
                     q = ch
@@ -153,7 +154,11 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
         held, tail = "".join(buf[:solid]), "".join(buf[solid:])
         ends = tail[-1:] in tuple(",.:!?") and (held or len(tail) > 1)
         if ends and not (held == "" and set(tail) <= {"."}) and not tail.endswith(("/.", "..", "=.")) and not re.fullmatch(r"(?:--[\w-]+=)?:\w+:", tok):
-            toks.append(held + tail.rstrip(",.:!?"))  # the word ends a phrase or sentence, also after a version: 4.2.0. Then ...
+            # the word ends a phrase or sentence, also after a version: 4.2.0. Then ... The folders . and .. stay
+            kept = tail.rstrip(",:!?")
+            folder = re.fullmatch(r".*[/=]\.\.?" if held else r"(?:.*[/=])?\.\.?", kept)
+            word = held + (kept if folder else tail.rstrip(",.:!?"))
+            toks.extend([word] if word or quoted else [])
             break
         if tok or quoted:  # '' is a word as well
             toks.append(tok)
@@ -163,7 +168,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
 
 
 def shellish(parts: Sequence[str]) -> str:
-    """One command line; a word with a space or a shell character is quoted, so it stays one word."""
+    """The words as one line, to be shown and to be split again by tokenize(). It is not safe to run: $(...) stays as it is."""
     return " ".join('"' + re.sub(r'(["\\])', r"\\\1", p) + '"' if not re.fullmatch(r"[\w@%+=:,./~^*$-]+", p) else p for p in parts)
 
 
