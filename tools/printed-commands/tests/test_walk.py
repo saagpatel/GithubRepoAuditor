@@ -119,6 +119,8 @@ class WalkTests(ToolTestCase):
             self.assertEqual(([t for p in iter_files(path, SKIP_DIRS, unread) if (t := read_text(p, unread))], len(unread)), ([], 1), path)
         with unittest.mock.patch.object(Path, "resolve", side_effect=PermissionError(13, "Permission denied")):
             self.assertEqual(admit(root / "shut/a"), (None, "cannot be reached: Permission denied"))
+        with unittest.mock.patch.object(Path, "is_dir", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(admit(root / "shut/.env"), (None, "cannot be reached: Permission denied"))
 
     def test_a_path_that_goes_up(self):
         repo = new_folder() / "repo"
