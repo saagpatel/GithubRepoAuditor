@@ -122,6 +122,23 @@ class SpecTests(ToolTestCase):
         self.assertTrue(done)
         self.assertTrue(json.loads(out)["root"]["commands"]["lab"]["passthrough"])
 
+    def test_what_would_be_lost_or_mixed(self):
+        """Each of these once gave a spec without an option, or with one that is not there."""
+        pin, check = HELP[("pin", "--help")], HELP[("check", "--help")]
+        row = "  --add TEXT  Key\n"
+        for why, changed in (
+            ("a row under a description", pin.replace(row, "").replace(END, END + " " * 10 + "--add TEXT  Key\n")), ("the same without its description", pin.replace(row, "").replace(END, END + " " * 10 + "--add TEXT\n")), ("two commands", pin + "\n" + check), ("an indented usage line", pin + "\n  " + check),
+            ("an option twice", pin.replace(row, row + "  --add  Other\n")), *((choices, pin.replace("TEXT", choices)) for choices in ("[alpha|beta", "alpha|beta]", "[alpha|]", "[|beta]", "[a||b]", "[a|[b]", "alpha|beta", "A[B", "[]")),
+        ):
+            self.assertEqual(self.generate(changed={("pin", "--help"): changed}), (False, "old"), why)
+        for text in ("--connect-all.", "--add; one more", "--add).", "waits.  [default: 10]"):
+            self.assertTrue(self.generate(changed={("pin", "--help"): pin.replace(END, END + " " * 10 + text + "\n")})[0], text)
+        for good in ("[alpha|beta]", "NAME[@PROFILE]", "INTEGER RANGE", "HOST:PORT"):
+            self.assertTrue(self.generate(changed={("pin", "--help"): pin.replace("TEXT", good)})[0], good)
+
+    def test_a_command_line_that_ignores_what_it_does_not_know(self):
+        self.assertEqual(self.generate(hidden={gen_cli_spec.NO_OPTION: (0, HELP[("check", "--help")], "")}), (False, "old"))
+
     def test_shapes_nobody_read_keep_the_old_file(self):
         pin = HELP[("pin", "--help")]
         for old, new in (

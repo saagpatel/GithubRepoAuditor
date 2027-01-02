@@ -36,6 +36,7 @@ PASSTHROUGH = {("lab",), ("safeforge",)}
 
 # Options the 3.0 migration guide documents but `--help` hides. Each is probed by adding `--help` to it.
 HIDDEN_PROBES = {"check": ["--skip-connect", "--config-only", "--scan-compatible-sources"]}
+NO_OPTION = "--surely-no-option-has-this-name"
 
 
 def live_version() -> str:
@@ -58,7 +59,7 @@ class NotUnderstood(Exception):
     """Help text of a shape this script does not read. A partial spec would call good commands wrong, so none is written."""
 
 
-_METAVAR = re.compile(r"(?!\S*\.\.\.$)\S+(?: RANGE)?|\[[^\[\]]+\]")  # one value: NAME, HOST:PORT, INTEGER RANGE or [one|two]
+_METAVAR = re.compile(r"(?!\S*\.\.\.$)[^\s\[\]|]+(?:\[[^\s\[\]|]+\])*(?: RANGE)?|\[[^\[\]|]+(?:\|[^\[\]|]+)*\]")  # one value: NAME, NAME[@PROFILE], INTEGER RANGE or [one|two]
 _OPT_LINE = re.compile(r"  (?P<names>-[^\s,]+(?:,\s*-[^\s,]+)*(?:\s+/\s+--[\w-]+)?)(?:(?P<gap>\s+)(?P<rest>\S.*))?")
 _COMMAND_LINE = re.compile(r"  ([a-z][\w-]*(?: [a-z][\w-]*)*)(?:\s{2,}.*)?")
 _IS_OPTIONS = re.compile(r"(?:.*\s)?options:", re.I)  # also a group such as `Output options:`
@@ -72,7 +73,8 @@ def read_rows(help_text: str) -> Iterator[Tuple[str, str]]:
     def check() -> None:
         places = {len(line) - len(line.lstrip(" ")) for line in below}
         apart = not places <= columns if columns else len(places) > 1 or any(line.lstrip().startswith("-") for line in below)
-        if apart or any(place < 5 for place in places):
+        # a row may have slipped to where a description stands; that only has a gap before a note such as [default: 10]
+        if apart or any(place < 5 for place in places) or any(re.match(r"\s*--?\w[\w-]*(?:[\s,/]|$)|\s*\S.*?\s{2,}[^\s\[]", line) for line in below):
             raise NotUnderstood(f"a line out of place under {heading!r}")
 
     for line in help_text.splitlines():
@@ -120,6 +122,8 @@ def parse_options(help_text: str) -> Dict[str, dict]:
         if metavar and metavar.startswith("[") and "|" in metavar and "%" not in metavar:  # [%Y-%m-%d|...] are date formats
             entry["choices"] = metavar.strip("[]").split("|")
         for name in names:
+            if name in options:
+                raise NotUnderstood(f"the option {name} is there twice")
             options[name] = dict(entry)
     return options
 
@@ -127,6 +131,8 @@ def parse_options(help_text: str) -> Dict[str, dict]:
 def parse_usage_args(help_text: str, path: List[str]) -> Tuple[List[dict], bool]:
     """The arguments of the command at `path`, and whether commands follow: then the line ends in COMMAND [ARGS]..."""
     usage = re.search(r"^Usage:.*(?:\n[ \t]+\S.*)*", help_text, re.M)
+    if len(re.findall(r"^\s*Usage:", help_text, re.M)) > 1:
+        raise NotUnderstood("help with more than one usage line")
     command, found, tail = " ".join(usage.group(0).split()).partition("[OPTIONS]") if usage else ("", "", "")
     if not found:
         raise NotUnderstood("a usage line without [OPTIONS]")
@@ -199,13 +205,18 @@ def build(version: str) -> dict:
         for node in _walk(root):
             if node.get("commands") == {} and not node.get("passthrough"):
                 raise NotUnderstood("a command that takes other commands, and none of them is listed")
+        def knows(cmd_name: str, flag: str) -> bool:
+            status, out, said = run_mcp_audit(version, tmp, [cmd_name, "--help", flag])  # in this order --help is never the value of the flag
+            known = status == 0 and out == helps[cmd_name]  # the same help as without it
+            if not known and not (status == 2 and re.search(rf"No such option:? '?{re.escape(flag)}(?![\w-])", said)):
+                raise SystemExit(f"error: asking {cmd_name} about {flag} gave no clear answer (status {status}); nothing was written")
+            return known
+
         for cmd_name, flags in HIDDEN_PROBES.items():
+            if knows(cmd_name, NO_OPTION):
+                raise NotUnderstood(f"{cmd_name} takes an option that does not exist, so its answers about hidden ones say nothing")
             for flag in flags:
-                status, out, said = run_mcp_audit(version, tmp, [cmd_name, "--help", flag])  # in this order --help is never the value of the flag
-                known = status == 0 and out == helps[cmd_name]  # the same help as without it
-                if not known and not (status == 2 and re.search(rf"No such option:? '?{re.escape(flag)}(?![\w-])", said)):
-                    raise SystemExit(f"error: asking {cmd_name} about {flag} gave no clear answer (status {status}); nothing was written")
-                if known:
+                if knows(cmd_name, flag):
                     root["commands"][cmd_name]["options"].setdefault(flag, {"takes": False, "hidden": True})
                 else:
                     print(f"note: hidden option {flag} is not accepted by {cmd_name} in {version}", file=sys.stderr)
