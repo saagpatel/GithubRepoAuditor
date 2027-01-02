@@ -51,5 +51,5 @@ def dump_file(path, value: Any) -> None:
             shutil.copymode(path, part)
         os.replace(part, path)
     except BaseException:
-        os.unlink(part)
+        Path(part).unlink(missing_ok=True)  # it is gone when the swap was done
         raise
