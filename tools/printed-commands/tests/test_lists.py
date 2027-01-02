@@ -181,6 +181,17 @@ class ListTests(ToolTestCase):
         for text in ("x:\n  cmd: [uvx, foo]\n", "healthcheck:\n  test: [CMD, uvx, foo]", "args: [uvx, foo]"):
             self.assertEqual(self.words("a.yml", text), [["uvx", "foo"]], text)
 
+    def test_a_key_that_is_said_twice(self):
+        for text in ("command: [uvx, old]\ncommand: [npx, new]", "command:\n  - uvx\n  - old\ncommand: [npx, new]", "a:\n  command: [uvx, old]\n  x: 1\n  command: [npx, new]", "args: [uvx, old]\ncommand: [npx, new]\nargs: []"):
+            self.assertEqual(self.words("a.yml", text), [["npx", "new"]], text)
+
+    def test_a_long_list_that_stands_below_its_key(self):
+        many = [f"foo{i}" for i in range(60)]
+        for pad in ("", "  "):
+            text = "command: uvx\nargs: [\n" + "".join(f"{pad}{word},\n" for word in many) + "]\nx: 1"
+            self.assertEqual(self.words("a.yml", text), [["uvx", *many]], pad)
+        self.assertEqual(self.words("a.yml", "a: [\n" + "b,\n" * 30 + "command: uvx\nargs: [foo]"), [["uvx", "foo"]])
+
     def test_a_blank_before_the_colon(self):
         self.assertEqual(self.words("a.yml", "command : uvx\nargs  : [foo]\n'command' : npx\n"), [["npx", "foo"]])  # the last one counts
         self.assertEqual(self.words("a.yml", "command : uvx\nargs  : [foo]"), [["uvx", "foo"]])

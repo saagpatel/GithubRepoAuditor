@@ -94,7 +94,7 @@ class _Lines:
 
     def flow(self, i: int, pos: int, col: int) -> Tuple[Value, int]:
         """What begins with [ or { at `pos`, and where it ends. Its lines stand further in than the key; but many write
-        the closing bracket below the key, or the next few lines no further in."""
+        the closing bracket below the key, or the lines in it no further in. After 20 lines, a key there is the next one."""
         last, read = i, 0
 
         def inside(at: int) -> bool:
@@ -105,7 +105,8 @@ class _Lines:
                 line = self.lines[last]
                 if not line.strip():
                     continue
-                if self.indent(last) < col or END.match(line) or (self.indent(last) == col and last > i + 20 and line.lstrip()[0] not in "]}"):
+                place = self.starts[last] + self.indent(last)
+                if self.indent(last) < col or END.match(line) or (self.indent(last) == col and last > i + 20 and _KEY.match(self.text, place, self.stop(last))):
                     return False
             return last == i or self.lost < MAX_LOST  # a file full of brackets that nothing closes is not read again and again
 
@@ -154,8 +155,9 @@ class _Lines:
             self.open.append(_Mapping(col))
         mapping = self.open[-1]
         self.fill(mapping)
-        if key in mapping.found and self.whole:
-            del mapping.found[key]  # of two equal keys the last one counts
+        if key in mapping.found and self.whole:  # of two equal keys the last one counts
+            if (before := mapping.found.pop(key)[1].pos) >= 0:
+                self.finds.used.add(before)
         elif key in mapping.found:
             self.settle(mapping)
         mapping.key = key or " "
@@ -326,7 +328,7 @@ def _guess(text: str) -> Optional[str]:
         if "=" in text and not _HEADING_LINE.search(text) and tomllib.loads(text):  # a heading is a comment in TOML
             return "toml"
     except (ValueError, RecursionError):
-        pass
+        return None  # it is not TOML
     return None
 
 
