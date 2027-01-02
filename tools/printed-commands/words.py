@@ -4,14 +4,13 @@ from __future__ import annotations
 import re
 from typing import List, Optional, Sequence, Tuple
 
-_ANGLE = re.compile(r"<[^<>\s]+>")
 _OPEN_PLACEHOLDER = re.compile(r"^<[^<>\s]+>$")
-_FILLED_IN = re.compile(r"\$?\{\{[^{}\n]{0,200}\}\}|\$\([^()\n]{0,200}\)")  # ${{ env.V }}, {{ version }}, $(git describe)
+_FILLED_IN = re.compile(r"\$?\{\{[^{}\r\n]{0,200}\}\}|\$\([^()\r\n]{0,200}\)")  # ${{ env.V }}, {{ version }}, $(git describe)
 _PLACEHOLDER_AT = re.compile(r"<[^<>\s/][^<>\s]*>")  # <PATH>, not a closing tag
 
 
 # NAME">=1" and NAME@"1.2": a quoted rest of the word, and not the end of a quoted text
-_GLUED = re.compile(r"""(["'])[<>=~!^\w.\[][^"'\n]{0,200}\1(?=[\s;&|)]|$)""")
+_GLUED = re.compile(r"""(["'])[<>=~!^\w.\[][^"'\r\n]{0,200}\1(?=[\s;&|)]|$)""")
 
 
 _QUOTE = re.compile(r"""\\.|(?<=\w)'(?=\w)|(["'`])""")
@@ -27,7 +26,7 @@ def _open_quote(before: str) -> Optional[str]:
 
 
 _QUOTE_IN_QUOTES = re.compile(r"""'(?:\\'|"'")'""")  # how a shell writes a quote inside single quotes: 'it'\''s' or 'it'"'"'s'
-_CLOSED = {'"': re.compile(r'"(?:[^"\\\n]|\\[^\n])*+"'), "'": re.compile(r"'[^'\n]*+'"), "`": re.compile(r"`[^`\n]*+`")}
+_CLOSED = {'"': re.compile(r'"(?:[^"\\\r\n]|\\[^\r\n])*+"'), "'": re.compile(r"'[^'\r\n]*+'"), "`": re.compile(r"`[^`\r\n]*+`")}
 
 
 def _closing(s: str, start: int) -> int:
@@ -40,7 +39,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
     """Split shell-like words from s[i:], stopping at an operator, an unmatched
     closing quote or parenthesis, a comment, or the end of the line."""
     toks: List[str] = []
-    before = s[max(0, i - 4000) : i].rpartition("\n")[2]  # on this line
+    before = re.split(r"[\r\n]", s[max(0, i - 4000) : i])[-1]  # on this line
     around = _open_quote(before)  # the quote that this command stands in
     n = len(s)
     first = True
@@ -61,10 +60,11 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
             or s.startswith(("...", "…", "\\u", "*/"), i)  # an ellipsis, or an escaped non-ASCII mark in source
             or (not c.isascii() and not c.isalnum())
             or (c.isdigit() and s[i + 1 : i + 2] == ">")
-            or (c == "<" and not _ANGLE.match(s, i))
+            or (c == "<" and not _PLACEHOLDER_AT.match(s, i))
         ):
             break
         buf: List[str] = []
+        solid = 0  # so much of the word stood in quotes or was escaped, or stands before something that did
         j = i
         q: Optional[str] = None
         depth = 0
@@ -76,6 +76,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                 again = _QUOTE_IN_QUOTES.match(s, j) if q == "'" else None
                 if again and _closing(s, again.end() - 1) != -1:
                     buf.append("'")
+                    solid = len(buf)
                     j = again.end()
                     continue
                 if ch == q:
@@ -86,6 +87,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                 else:
                     buf.append(ch)
                     square = square or ch == "["
+                solid = len(buf)
                 j += 1
                 continue
             if ch in " \t\r\n":
@@ -114,6 +116,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
             whole = whole or (_FILLED_IN.match(s, j) if ch in "${" else None)
             if whole:
                 buf.append("$()" if whole.group(0)[:2] == "$(" else whole.group(0))
+                solid = len(buf)
                 j = whole.end()
                 continue
             if ch in ";|&>" or (ch == "<" and j > i):
@@ -139,6 +142,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
             elif ch == "\\" and j + 1 < n and s[j + 1] in " <>&|;()#$*![]\"'":  # escaped, so it is a letter like any other
                 buf.append(s[j + 1])
                 square = square or s[j + 1] == "["
+                solid = len(buf)
                 j += 2
                 continue
             buf.append(ch)
@@ -146,8 +150,10 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
             j += 1
         tok = "".join(buf)
         i = j
-        if len(tok) > 1 and tok[-1] in ",.:!?" and s[i - 1] == tok[-1] and not q and not set(tok) <= {"."} and not tok.endswith(("/.", "..")) and not re.fullmatch(r"(?:--[\w-]+=)?:\w+:", tok):
-            toks.append(tok.rstrip(",.:!?"))  # the word ends a phrase or sentence, also after a version: 4.2.0. Then ...
+        held, tail = "".join(buf[:solid]), "".join(buf[solid:])
+        ends = tail[-1:] in tuple(",.:!?") and (held or len(tail) > 1)
+        if ends and not (held == "" and set(tail) <= {"."}) and not tail.endswith(("/.", "..", "=.")) and not re.fullmatch(r"(?:--[\w-]+=)?:\w+:", tok):
+            toks.append(held + tail.rstrip(",.:!?"))  # the word ends a phrase or sentence, also after a version: 4.2.0. Then ...
             break
         if tok or quoted:  # '' is a word as well
             toks.append(tok)

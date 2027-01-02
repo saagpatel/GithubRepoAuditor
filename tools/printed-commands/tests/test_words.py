@@ -29,6 +29,27 @@ class WordTests(ToolTestCase):
             text = before + 'uvx foo "," --help'
             self.assertEqual(tokenize(text, len(before))[0], ["uvx", "foo", ",", "--help"], text)
 
+    def test_the_end_of_a_sentence(self):
+        for text, want in (
+            ("pip install --target=. pkg==1.2.3", ["pip", "install", "--target=.", "pkg==1.2.3"]), ("pip install --target . pkg==1.2.3", ["pip", "install", "--target", ".", "pkg==1.2.3"]), ("pip install .. ./. x", ["pip", "install", "..", "./.", "x"]), ("uvx foo@4.2.0. Then bar", ["uvx", "foo@4.2.0"]),
+            ('uvx foo --msg="Wait!", then continue', ["uvx", "foo", "--msg=Wait!"]), ('uvx foo --root ".". Then run bar', ["uvx", "foo", "--root", "."]), ('uvx foo "a." b', ["uvx", "foo", "a.", "b"]), ("uvx foo a\\!, then", ["uvx", "foo", "a!"]), ("uvx foo <NAME>, then", ["uvx", "foo", "<NAME>"]), ("uvx foo 'a'., then", ["uvx", "foo", "a"]),
+        ):
+            self.assertEqual(tokenize(text)[0], want, text)
+
+    def test_every_kind_of_line_end(self):
+        for end in ("\r", "\n", "\r\n"):
+            for text in ('uvx foo --msg="first{}second" --flag', "uvx foo 'a{}b'", "uvx foo `a{}b`", "uvx foo ${{{{ a{}b }}}} c", "uvx foo $(a{}b) c", 'uvx foo>="1{}2"', "uvx foo <a{}b>"):
+                text = text.format(end)
+                words, at = tokenize(text)
+                self.assertLessEqual(at, text.index(end), repr(text))
+                self.assertNotIn("b", "".join(words[2:]), repr(text))
+            self.assertEqual(tokenize(f'6" wide{end}uvx foo "," --help', 7 + len(end))[0], ["uvx", "foo", ",", "--help"])
+
+    def test_a_closing_tag_is_no_word(self):
+        for text in ("uvx foo --help </code>", "uvx foo --help</code>"):
+            self.assertEqual(tokenize(text), (["uvx", "foo", "--help"], text.index("</")), text)
+        self.assertEqual(tokenize("uvx foo <NAME> x")[0], ["uvx", "foo", "<NAME>", "x"])
+
     def test_a_quoted_text_with_quotes_of_its_own(self):
         for text, want in (
             (r'uvx foo --message=" say \"hi\"" --ok', ["uvx", "foo", '--message= say "hi"', "--ok"]), (r'uvx foo ", \"a\"" b', ["uvx", "foo", ', "a"', "b"]), (r'uvx foo " a\\" b', ["uvx", "foo", " a\\", "b"]), ('uvx foo --msg="abc\\"\nnext line', ["uvx", "foo", "--msg="]), (r'uvx foo "a \"b\" c" d', ["uvx", "foo", 'a "b" c', "d"]), ("uvx foo --m=' a' b", ["uvx", "foo", "--m= a", "b"]),
