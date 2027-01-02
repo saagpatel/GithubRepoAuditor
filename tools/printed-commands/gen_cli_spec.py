@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import re
 import shutil
@@ -225,7 +226,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         raise SystemExit("error: --version needs a version; nothing was written")
     try:
         version = args.version or live_version()
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
         raise SystemExit(f"error: PyPI did not say which version is live ({exc}); nothing was written") from exc
     try:
         spec = build(version)

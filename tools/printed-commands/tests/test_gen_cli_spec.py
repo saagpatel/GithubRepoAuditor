@@ -141,7 +141,7 @@ class SpecTests(ToolTestCase):
 
     def test_errors_on_the_way_end_in_one_line(self):
         for argv, patch in (
-            (["--version", ""], {}), ([], {"live_version": OSError("down")}), (["--version", "1"], {"run_mcp_audit": gen_cli_spec.subprocess.TimeoutExpired("uvx", 120)}),
+            (["--version", ""], {}), ([], {"live_version": OSError("down")}), ([], {"live_version": gen_cli_spec.http.client.IncompleteRead(b"x")}), ([], {"live_version": TypeError("null")}), (["--version", "1"], {"run_mcp_audit": gen_cli_spec.subprocess.TimeoutExpired("uvx", 120)}),
         ):
             with contextlib.ExitStack() as stack:
                 for name, error in patch.items():
