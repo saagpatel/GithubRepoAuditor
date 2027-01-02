@@ -15,9 +15,9 @@ class WalkTests(ToolTestCase):
     def test_files_that_may_hold_secrets_are_never_opened(self):
         root = new_folder()
         secret = (
-            ".dev.vars", ".dev.vars.staging", ".env-local", ".env_local", "Copy of credentials.json", "copy of .env", ".npmrc.local", "aws_credentials", "secrets.properties", "secrets.jsonc", "credentials.csv", ".token", ".env", ".env.local", ".ENV", "prod.env", ".envrc", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519_work", "server.pem", "a.KEY", "credentials.json", "google-credentials.json", "client_secret.json", "secrets.yaml", "service-account.json", "service_account.prod.json", "credentials", ".git-credentials", "auth.json", ".yarnrc.yml", ".yarnrc", "id_ed25519.bak", "id_rsa.old", "a.pem.bak", ".env.bak", "x.key.old", "api_key.txt", "access-token.json", "passwords.txt", "x-firebase-adminsdk-1.json", "a.ovpn", "prod.tfvars", "terraform.tfvars.json", "prod.auto.tfvars.json", "a.tfvars.json.bak", "terraform.tfstate", "kubeconfig", ".ssh/config", ".aws/x.txt", "secrets/a.md",
+            ".envrc.local", "secrets.sh", "prod.env.local", "app.env.production", ".dev.vars", ".dev.vars.staging", ".env-local", ".env_local", "Copy of credentials.json", "copy of .env", ".npmrc.local", "aws_credentials", "secrets.properties", "secrets.jsonc", "credentials.csv", ".token", ".env", ".env.local", ".ENV", "prod.env", ".envrc", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519_work", "server.pem", "a.KEY", "credentials.json", "google-credentials.json", "client_secret.json", "secrets.yaml", "service-account.json", "service_account.prod.json", "credentials", ".git-credentials", "auth.json", ".yarnrc.yml", ".yarnrc", "id_ed25519.bak", "id_rsa.old", "a.pem.bak", ".env.bak", "x.key.old", "api_key.txt", "access-token.json", "passwords.txt", "x-firebase-adminsdk-1.json", "a.ovpn", "prod.tfvars", "terraform.tfvars.json", "prod.auto.tfvars.json", "a.tfvars.json.bak", "terraform.tfstate", "kubeconfig", ".ssh/config", ".aws/x.txt", "secrets/a.md",
         )
-        plain = (".dev.vars.example", ".env-sample", "env", "tokens.py", "secret_santa.py", "Copy of README.md", ".env.example", ".env.sample", ".env.dist", "tokens.md", "api-keys.md", "tokenizer.json", "environment.md", "secret-scanning.md", "credentials.md", "keys.md", "src/credentials.py", "secretary.json", "README.md", "README.md.bak", "author.json", "id_card.md")
+        plain = (".envrc.example", "vite.env.ts", "app.env.example", ".dev.vars.example", ".env-sample", "env", "tokens.py", "secret_santa.py", "Copy of README.md", ".env.example", ".env.sample", ".env.dist", "tokens.md", "api-keys.md", "tokenizer.json", "environment.md", "secret-scanning.md", "credentials.md", "keys.md", "src/credentials.py", "secretary.json", "README.md", "README.md.bak", "author.json", "id_card.md")
         for name in (*secret, *plain):
             (root / name).parent.mkdir(exist_ok=True)
             (root / name).write_text("uvx a")
@@ -133,6 +133,11 @@ class WalkTests(ToolTestCase):
         for codec in ("utf-16", "utf-16-le", "utf-16-be", "utf-32"):
             path.write_bytes("pip install mcp-audit\n".encode(codec))
             self.assertEqual(read_text(path), "pip install mcp-audit\n", codec)
+        for codec in ("utf-16-le", "utf-16-be"):  # no mark at the start, and a dash that is no ASCII letter
+            path.write_bytes("pip install x \u2014 now\n".encode(codec))
+            self.assertEqual(read_text(path), "pip install x \u2014 now\n", codec)
+        path.write_bytes(bytes(range(256)) * 20)
+        self.assertIsNone(read_text(path))
 
     def test_a_byte_order_mark_is_not_text(self):
         path = new_folder() / "a.md"

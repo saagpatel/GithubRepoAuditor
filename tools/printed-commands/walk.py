@@ -33,11 +33,11 @@ SECRET_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "secrets"
 SECRET_SUFFIXES = {".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".keystore", ".ppk", ".asc", ".gpg", ".kdbx", ".age"}
 _EXAMPLE = r"(?!(?:example|sample|template|dist)$)"
 _SECRET_NAME = re.compile(
-    rf".*\.env|\.env[._-]{_EXAMPLE}.*|\.envrc|\.dev\.vars(?:\.{_EXAMPLE}.*)?"
+    rf".*\.env(?:\.(?:local|ci|test|live|dev\w*|prod\w*|stag\w*))?|\.env[._-]{_EXAMPLE}.*|\.envrc(?:\.{_EXAMPLE}.*)?|\.dev\.vars(?:\.{_EXAMPLE}.*)?"
     rf"|\.(?:npmrc|pypirc|netrc|git-credentials|htpasswd|pgpass|dockercfg|boto|s3cfg|terraformrc|vault-token|my\.cnf|yarnrc)(?:\.{_EXAMPLE}.*)?"
     r"|_netrc|id_(?:rsa|dsa|ecdsa|ed25519)(?:[_.-].*)?|auth\.json|.*\.tfvars(?:\.json)?|.*\.tfstate|rclone\.conf|.*firebase-adminsdk.*\.json|.*\.ovpn|kubeconfig"
     r"|(?:.*[._-])?(?:credentials?|secrets?|service[._-]?account|api[._-]?keys?|(?:access|auth)?[._-]?tokens?|passwords?|private[._-]?keys?)"
-    r"(?:(?:[._-].*)?\.(?:json[c5]?|ya?ml|toml|ini|txt|env|cfg|conf|csv|tsv|xml|plist|properties|local))?",
+    r"(?:(?:[._-].*)?\.(?:json[c5]?|ya?ml|toml|ini|txt|env|cfg|conf|csv|tsv|xml|plist|properties|local|sh))?",
     re.IGNORECASE,
 )
 
@@ -219,9 +219,9 @@ def read_text(p: Path, unread: Optional[list] = None) -> Optional[str]:
         return data.decode("utf-32", "replace")
     if data[:2] in (b"\xff\xfe", b"\xfe\xff"):  # as PowerShell writes its files
         return data.decode("utf-16", "replace")
-    for first, codec in ((0, "utf-16-be"), (1, "utf-16-le")):  # no byte order mark, but every second byte is zero
+    for first, codec in ((0, "utf-16-be"), (1, "utf-16-le")):  # no byte order mark, but most of every second byte is zero
         head = data[:4096]
-        if len(head) > 7 and not any(head[first::2]) and 0 not in head[1 - first :: 2]:
+        if len(head) > 7 and head[first::2].count(0) > len(head) * 0.35 and 0 not in head[1 - first :: 2]:
             return data.decode(codec, "replace")
     if b"\0" in data[:4096]:
         return None
