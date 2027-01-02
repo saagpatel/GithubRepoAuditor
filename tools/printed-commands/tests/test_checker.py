@@ -531,6 +531,10 @@ class OddInputTests(ToolTestCase):
         self.assertEqual(code, 2)
         self.assertIn("a.md", err)
 
+    def test_a_tool_whose_name_is_in_two_pieces(self):
+        for name, text in (("a.py", 'print("mcp-" "audit scan")'), ("b.py", 'x = ("mcp-"\n     "audit scan")'), ("a.js", 'x = "mcp-" +\n "audit scan"'), ("a.html", "<code>mcp-<wbr>audit scan</code>")):
+            self.assertEqual([f.code for f in run_checker(write_tree({name: text}))[0]], ["mcp-audit-scan-refused"], name)
+
     def test_sentences_around_a_command(self):
         for text, codes in (
             ("It reads files only; mcp-audit is safe to run.", []), ("No server starts; mcp-audit check reads files only.", []), ("`cd x; mcp-audit chekc`", ["mcp-audit-unknown-command"]), ("```sh\ncd x; mcp-audit chekc\n```", ["mcp-audit-unknown-command"]),

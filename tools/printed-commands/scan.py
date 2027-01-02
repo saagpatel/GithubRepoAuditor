@@ -20,6 +20,9 @@ _WARNED = re.compile(  # "this starts every server on the machine"
 )
 
 
+_BETWEEN = re.compile(r"""<[^<>]{0,200}>|[\s"'`+\\]+""")
+
+
 class Found(NamedTuple):
     path: str
     line: int
@@ -132,8 +135,8 @@ def run(roots: Sequence[Path], table: PackageTable, cli_spec: Optional[dict], al
                 continue
             st.files += 1
             path = f"{base.name}/{p.relative_to(base).as_posix()}"
-            if not TRIGGER_RE.search(text):
-                continue
+            if not (TRIGGER_RE.search(text) or TRIGGER_RE.search(_BETWEEN.sub("", text))):
+                continue  # no tool is named, also not in pieces: "mcp-" "audit", mcp-<wbr>audit
             had = False
             try:
                 found = list(scan_text(path, text, table, cli_spec))
