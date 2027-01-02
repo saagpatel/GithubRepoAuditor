@@ -22,6 +22,8 @@ from github_repo_auditor.excel_repo_data_helpers import (
     _arc_f_detail_cols,
     repo_detail_rows,
 )
+import pytest
+
 from github_repo_auditor.excel_security_sheet_helpers import (
     SECURITY_HEADERS,
     build_security_sheet_rows,
@@ -210,8 +212,7 @@ class TestSecuritySheetGhasAndOssf:
         assert row[10] == 1
         assert row[12] == 2
 
-    def test_ghas_unavailable_shows_zeros_not_dashes(self) -> None:
-        """When available=False, counts should be 0 (not raw API values)."""
+    def test_ghas_unavailable_shows_unknown_not_zero(self) -> None:
         audit = _make_audit_with_arc_f()
         ghas = {
             "repo-alpha": _make_ghas_entry(
@@ -221,10 +222,14 @@ class TestSecuritySheetGhasAndOssf:
                 ss_available=False,
             )
         }
-        rows = build_security_sheet_rows([audit], ghas_lookup=ghas)
-        row = rows[0]
-        assert row[8] == 0  # dep_critical zeroed because available=False
-        assert row[10] == 0  # cs_critical
+        row = build_security_sheet_rows([audit], ghas_lookup=ghas)[0]
+        assert row[8:13] == ["unknown"] * 5
+
+    def test_ghas_partial_read_keeps_known_zeros(self) -> None:
+        audit = _make_audit_with_arc_f()
+        ghas = {"repo-alpha": _make_ghas_entry(cs_available=False)}
+        row = build_security_sheet_rows([audit], ghas_lookup=ghas)[0]
+        assert row[8:13] == [0, 0, "unknown", "unknown", 0]
 
     def test_missing_ghas_lookup_shows_dashes(self) -> None:
         audit = _make_audit_with_arc_f()
@@ -514,6 +519,23 @@ class TestControlCenterArcFLanes:
         assert arc_f_items
         assert arc_f_items[0]["lane"] == "blocked"
 
+    def test_ghas_item_names_unread_categories(self, tmp_path: Path) -> None:
+        report = _make_report_data(
+            [_make_audit_with_arc_f(name="part-repo")],
+            ghas_alerts={
+                "part-repo": _make_ghas_entry(
+                    dep_critical=5, cs_critical=9, cs_available=False
+                )
+            },
+        )
+        queue = self._snapshot(report, tmp_path)["operator_queue"]
+        item = next(
+            i for i in queue if "arc-f:ghas-critical:part-repo" in i.get("item_id", "")
+        )
+        assert item["summary"] == (
+            "Open security alerts: 5 Dependabot critical. Unknown (not read): CodeQL."
+        )
+
     def test_ghas_zero_criticals_does_not_add_blocked_item(
         self, tmp_path: Path
     ) -> None:
@@ -530,6 +552,26 @@ class TestControlCenterArcFLanes:
             i for i in queue if "arc-f:ghas-critical" in i.get("item_id", "")
         ]
         assert not arc_f_items
+
+    @pytest.mark.parametrize(
+        "stale",
+        [
+            {"dep_critical": 3, "dep_available": False},
+            {"cs_critical": 3, "cs_available": False},
+            {"ss_open": 3, "ss_available": False},
+        ],
+        ids=["dependabot", "code_scanning", "secret_scanning"],
+    )
+    def test_ghas_unread_category_alone_does_not_add_blocked_item(
+        self, tmp_path: Path, stale: dict
+    ) -> None:
+        """A count left on a category that was not read is not a finding."""
+        report = _make_report_data(
+            [_make_audit_with_arc_f(name="unread-repo")],
+            ghas_alerts={"unread-repo": _make_ghas_entry(**stale)},
+        )
+        queue = self._snapshot(report, tmp_path)["operator_queue"]
+        assert not [i for i in queue if "arc-f:ghas-critical" in i.get("item_id", "")]
 
     def test_ossf_low_score_lands_in_ready_lane(self, tmp_path: Path) -> None:
         audit = _make_audit_with_arc_f(

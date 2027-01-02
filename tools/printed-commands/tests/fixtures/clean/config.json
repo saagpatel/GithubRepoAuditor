@@ -1,0 +1,14 @@
+{
+  "run": "uvx --from mcp-audits mcp-audit check --include-discovered",
+  "mcpServers": {
+    "audit": {
+      "command": "uvx",
+      "args": ["--from", "mcp-audits", "mcp-audit", "serve"]
+    },
+    "kit": {
+      "command": "npx",
+      "args": ["-y", "--package", "saagar-mcp-kit@0.2.0", "mcp-kit-smoke"]
+    }
+  },
+  "steps": ["uv tool install mcp-audits", "mcp-audit check --json"]
+}

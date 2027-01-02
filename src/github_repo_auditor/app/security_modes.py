@@ -7,6 +7,7 @@ from typing import Any
 
 from github_repo_auditor.cli_output import print_info
 from github_repo_auditor.portfolio_security_gate import build_security_gate_report
+from github_repo_auditor.portfolio_truth_status import ghas_alerts_files
 from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
 from github_repo_auditor.security_burndown import (
     build_security_burndown,
@@ -176,13 +177,10 @@ def run_security_burndown_mode(args: Any) -> None:
     """Dispatch for `audit security-burndown <username>`."""
     output_dir = Path(args.output_dir)
     username = args.username
-    ghas_files = sorted(
-        output_dir.glob(f"ghas-alerts-{username}-*.json"),
-        key=lambda p: p.stat().st_mtime,
-    )
+    ghas_files = ghas_alerts_files(output_dir=output_dir, username=username)
     if not ghas_files:
         print_info(
-            f"No ghas-alerts-{username}-*.json found in {output_dir}. "
+            f"No ghas-alerts-{username}-<date>.json found in {output_dir}. "
             "Run `audit report <username> --ghas-alerts` first."
         )
         raise SystemExit(1)

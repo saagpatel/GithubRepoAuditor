@@ -13,7 +13,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
-- Add an offline private input reader and compare audit identities against an independently supplied repository set. No application entry point selects it yet.
+- Require the reviewed report and answer content when withdrawing a decision. Older `undo` commands now refuse to change the answer file.
+
+- Accept 64 character (SHA-256) Git object names where producer commits and branch heads are checked, beside the 40 character names used today.
+
+- Build private migration lookups from the selected registry and reserve unavailable alias targets. Match metadata-only notes using the same policy spelling rules.
+
+- Keep verified page IDs paired with their titles, enforce one owner across registry page sources, and discard incomplete scoring responses.
+
+- Add an offline private input reader and compare audit identities against an independently supplied repository set. Registry publication and identity lint can now opt in. Qualified ownership survives serialization and ambiguous names require a decision.
 
 - An incomplete Notion event sync skips dependent Notion operations. The audit retains local reports and exits unsuccessfully. Watch mode reports the failed cycle and continues.
 

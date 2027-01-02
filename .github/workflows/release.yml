@@ -12,6 +12,8 @@ jobs:
   build-and-release:
     name: Build dist artifacts and create GitHub Release
     runs-on: ubuntu-latest
+    # The `release` environment's settings on GitHub decide who must approve a run.
+    environment: release
     permissions:
       contents: write  # required for softprops/action-gh-release
 

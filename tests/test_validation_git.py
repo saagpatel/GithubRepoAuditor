@@ -819,3 +819,11 @@ def test_legacy_directory_identity(tmp_path, monkeypatch, change):
         monkeypatch.setattr(transport, "_inspect_transports", create)
     with pytest.raises(ValueError, match="legacy|Legacy"):
         observe_remote_transports(root)
+
+
+def test_ref_check_accepts_sha256_object_names():
+    oid = "a" * 64
+    run, _calls = response_runner(
+        {"ref": "refs/heads/main", "object": {"type": "commit", "sha": oid}}
+    )
+    require_github_ref("fixture/example", "main", oid, Path("."), run)

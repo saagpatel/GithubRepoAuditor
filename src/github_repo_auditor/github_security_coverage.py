@@ -113,7 +113,7 @@ REMOTE_REPOSITORY_STATES = frozenset(
 DEFAULT_BASE_REQUEST_LIMIT = 48
 DEFAULT_TOTAL_REQUEST_LIMIT = 75
 DEFAULT_QUOTA_RESERVE = 100
-_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _RECEIPT_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -124,6 +124,7 @@ _PROVIDER_NOT_REQUESTED_REASONS = frozenset(
         "base_request_limit",
         "collection_halted",
         "fixture_not_requested",
+        "full_page_without_pagination_link",
         "quota_reserve",
         "quota_reserve_before_pagination_complete",
         "rate_limited",
@@ -219,6 +220,8 @@ _COUNT_KEYS = {
     "secret_scanning": ("open",),
 }
 _ALERTS_PER_PAGE = 100
+# Dependabot pages by cursor only; these endpoints also accept a page number.
+_NUMBERED_PAGE_PROVIDERS = ("code_scanning", "secret_scanning")
 # The severities whose alerts are listed one by one in ``open_alerts``.
 _BLOCKING_SEVERITIES = {
     "dependabot": ("critical", "high"),
@@ -601,6 +604,11 @@ def _validate_provider_reason_domain(
                 and conditional_result == "invalid_prior"
             )
             or (
+                http_status == 304
+                and reason == "unexpected_not_modified"
+                and conditional_result == "malformed"
+            )
+            or (
                 http_status is not None
                 and http_status < 500
                 and http_status not in {200, 304, 401, 403, 404, 410, 429}
@@ -628,6 +636,8 @@ def _validate_provider_conditional_domain(
         valid = (
             http_status == 200 and result == ("modified" if requested else "not_used")
         ) or (http_status == 304 and requested and result == "not_modified")
+    elif state == "not_requested" and reason == "full_page_without_pagination_link":
+        valid = result == "incomplete"
     elif state == "not_requested":
         incomplete_reasons = {
             "base_request_limit",
@@ -647,6 +657,7 @@ def _validate_provider_conditional_domain(
         valid = (
             (http_status == 200 and result == "malformed")
             or (http_status == 304 and requested and result == "invalid_prior")
+            or (http_status == 304 and result == "malformed")
             or (
                 reason is not None
                 and reason.startswith("unexpected_http_")
@@ -908,6 +919,13 @@ def validate_normalized_security_provider(
             raise SecurityCoverageError(f"{provider}.observed_at is future-dated")
     elif state != "not_requested":
         raise SecurityCoverageError(f"{provider}.observed_at is required for {state}")
+    # Only an answered request can show a full page.
+    if value.get("reason") == "full_page_without_pagination_link" and (
+        observed_at is None
+    ):
+        raise SecurityCoverageError(
+            f"{provider}.observed_at is required for a full page without a link"
+        )
 
     if max_age_hours is not None:
         if max_age_hours <= 0:
@@ -1478,7 +1496,9 @@ def _fetch_provider(
     prior: dict[str, Any],
 ) -> tuple[dict[str, Any], bool]:
     endpoint = _ENDPOINTS[provider]
-    next_url: str | None = f"{api_base_url}/repos/{repo_full_name}/{endpoint}"
+    first_url = f"{api_base_url}/repos/{repo_full_name}/{endpoint}"
+    next_url: str | None = first_url
+    page_number = 1
     params: dict[str, str] = {"state": "open", "per_page": str(_ALERTS_PER_PAGE)}
     headers: dict[str, str] = {}
     # "Not modified" would only repeat what the prior receipt knows, so a receipt
@@ -1507,7 +1527,7 @@ def _fetch_provider(
         try:
             response = session.get(
                 next_url,
-                params=params if first_response else None,
+                params=params or None,
                 headers=headers if first_response else None,
                 timeout=30,
             )
@@ -1537,6 +1557,23 @@ def _fetch_provider(
             if reserve_reached:
                 budget.stop_reason = "quota_reserve"
             prior_counts = prior.get("counts")
+            # Only the first request carries the prior tag, so only its "not
+            # modified" speaks for the prior receipt.
+            if not first_response or not prior_etag:
+                # No request asked for a conditional answer here: a later page never
+                # carries the tag, and a first request without a prior tag sent none.
+                return (
+                    _provider_result(
+                        provider,
+                        state="malformed",
+                        http_status=304,
+                        reason="unexpected_not_modified",
+                        observed_at=now_iso,
+                        conditional_request=bool(prior_etag),
+                        conditional_result="malformed",
+                    ),
+                    False,
+                )
             if prior.get("state") != "observed" or not isinstance(prior_counts, dict):
                 return (
                     _provider_result(
@@ -1616,11 +1653,24 @@ def _fetch_provider(
                 False,
             )
         next_url = response.links.get("next", {}).get("url")
+        page_number += 1
+        next_params: dict[str, str] = {}
         if next_url:
             several_pages = True
-        elif len(page) >= _ALERTS_PER_PAGE and not response.links:
-            # A full page without any link does not say whether it was the last.
-            listed.append({"number": None, "severity": None})
+        elif (
+            len(page) >= _ALERTS_PER_PAGE
+            and not response.links
+            and provider in _NUMBERED_PAGE_PROVIDERS
+            and not reserve_reached
+            and budget.total_requests < budget.total_limit
+        ):
+            next_url = first_url
+            next_params = {
+                "state": "open",
+                "per_page": str(_ALERTS_PER_PAGE),
+                "page": str(page_number),
+            }
+            several_pages = True
         if reserve_reached:
             budget.stop_reason = "quota_reserve"
             if next_url:
@@ -1635,8 +1685,22 @@ def _fetch_provider(
                     ),
                     True,
                 )
+        if not next_url and len(page) >= _ALERTS_PER_PAGE and not response.links:
+            # A full page without any link does not prove it was the last, and
+            # the next one could not be asked for by number.
+            return (
+                _provider_result(
+                    provider,
+                    state="not_requested",
+                    observed_at=now_iso,
+                    reason="full_page_without_pagination_link",
+                    conditional_request=bool(prior_etag),
+                    conditional_result="incomplete",
+                ),
+                reserve_reached,
+            )
         first_response = False
-        params = {}
+        params = next_params
         headers = {}
 
     result = _provider_result(

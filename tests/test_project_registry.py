@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -450,6 +451,30 @@ def test_build_project_registry_takes_no_static_page_id_map():
     assert "notion_project_map_path" not in params
 
 
+@pytest.mark.parametrize("age_hours, bound", [(1, "MCP Audit"), (31, None)])
+def test_an_expired_snapshot_names_no_project(
+    tmp_path: Path, age_hours: int, bound: str | None
+):
+    snap = tmp_path / "snapshot.json"
+    written = datetime.now(timezone.utc) - timedelta(hours=age_hours)
+    snap.write_text(
+        json.dumps(
+            {
+                "schema_version": "2.0.0",
+                "generated_at": written.isoformat(),
+                "projects": [{"title": "MCP Audit"}],
+            }
+        )
+    )
+
+    registry = build_project_registry(
+        SNAPSHOT, notion_snapshot_path=snap, overrides_config_path=None
+    )
+
+    by_key = {e["canonical_key"]: e for e in registry["entries"]}
+    assert by_key["MCPAudit"]["notion_local_title"] == bound
+
+
 # --- Ambiguous Notion bindings are refused, not resolved by entry order -----
 
 
@@ -636,13 +661,25 @@ def test_registry_schema_version_pins_the_published_shape():
     # retired static page-id map.
     registry = build_project_registry(SNAPSHOT, overrides_config_path=None)
     assert registry["schema_version"] == "1.1"
+    assert set(registry["sources"]) == {
+        "settings",
+        "bridge_db",
+        "memory_dir",
+        "notion_snapshot",
+        "notion_scoring",
+    }
     assert set(registry["unmatched"]) == {
         "bridge",
         "memory",
         "notion_local",
         "notion_local_ambiguous",
     }
-    assert set(registry["warnings"]) == {"normalized_key_collisions"}
+    # Added keys do not move the version: a 1.1 reader keeps working.
+    assert set(registry["warnings"]) == {
+        "normalized_key_collisions",
+        "cant_tell",
+        "partial_counts",
+    }
 
 
 def test_a_promoted_project_owns_its_notion_row_under_the_shipped_config(
