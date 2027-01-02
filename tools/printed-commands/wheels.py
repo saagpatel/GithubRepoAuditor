@@ -1,7 +1,7 @@
 """What the wheels of a release say of it, next to what PyPI says: its commands, extras and license. Nothing is installed or run.
 
-Made for packages such as those in the table: with a few wheels, and the same commands on every system. Some large or very
-old packages are refused, for instance one with a command for Windows only."""
+Made for packages such as those in the table: with a few wheels, and commands that are all entry points and the same on every
+system. Others are refused, for instance one that brings a finished program for each system."""
 from __future__ import annotations
 
 import email.message
@@ -10,7 +10,6 @@ import hashlib
 import io
 import keyword
 import re
-import stat
 import struct
 import zipfile
 import zlib
@@ -22,7 +21,6 @@ from licenses import Stated, agreed_license, read_license
 from table import normalize_name
 
 MAX_MEMBER = 5_000_000  # of one text file in a wheel, unpacked
-MAX_SCRIPT = 300_000_000  # of one command, which may be a whole program
 
 
 _ABOUT_EXTRA = re.compile(r"""\bextra\s*={2,3}\s*["']([^"']+)["']|["']([^"']+)["']\s*={2,3}\s*extra\b""")
@@ -134,21 +132,6 @@ def read_member(archive: zipfile.ZipFile, name: str) -> str:
     return data.decode("utf-8")
 
 
-def check_script(archive: zipfile.ZipFile, name: str) -> None:
-    """Read it to its end, where its checksum is compared; an installer does not get past a broken one."""
-    left = MAX_SCRIPT
-    with archive.open(name) as member:
-        while part := member.read(1_000_000):
-            left -= len(part)
-            if left < 0:
-                raise Odd(f"{name} in the wheel is too large to be real")
-
-
-def on_windows(name: str) -> str:
-    """The launcher that Windows gets for a command: tool, tool.py and Tool.exe all become tool.exe there."""
-    return re.sub(r"\.(?:exe|py[^.]*)$", "", name.casefold())
-
-
 def read_headers(archive: zipfile.ZipFile, name: str, once: tuple[str, ...]) -> email.message.Message:
     """A file of headers, as in a mail. Those in `once` say one thing, so they may not be there twice."""
     found = email.parser.Parser().parsestr(read_member(archive, name), headersonly=True)
@@ -157,10 +140,14 @@ def read_headers(archive: zipfile.ZipFile, name: str, once: tuple[str, ...]) -> 
     return found
 
 
-def can_run(member: zipfile.ZipInfo) -> bool:
-    """Installers keep a script as a file that can be run only when the wheel has it as one."""
-    mode = member.external_attr >> 16
-    return stat.S_ISREG(mode) and mode & 0o111 != 0
+def launchers(entries: dict[str, list[tuple[str, str]]]) -> list[str]:
+    """The commands for a terminal among the entries. Those of gui_scripts start without one, but may not be in their way."""
+    shown, silent = ({name for name, _ in entries.get(section, [])} for section in ("console_scripts", "gui_scripts"))
+    command_names(silent, "the wheel")
+    made = [name.casefold() for name in (*shown, *silent)]  # many disks do not tell capitals apart
+    if len(set(made)) < len(made) or any(re.search(r"\.(?:exe|py[^.]*)$", name) for name in made):  # Windows makes tool.exe of tool.py
+        raise Odd("the wheel has two commands that are one file, or one with another name on Windows")
+    return command_names(shown, "the wheel")
 
 
 def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
@@ -174,18 +161,19 @@ def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
         members = archive.namelist()
         if odd := [n for n in members if "\\" in n or not {"", ".", ".."}.isdisjoint(n.removesuffix("/").split("/"))]:
             raise Odd(f"{wheel['filename']} holds {odd[0]}, which an installer writes to another place")
-        places = [re.sub(r"^[^/]+\.data/(?:purelib|platlib)/", "", n).casefold() for n in members if not n.endswith("/")]
-        if len(set(places)) < len(places):  # many disks do not tell capitals apart
+        places = [n.casefold() for n in members if not n.endswith("/")]  # many disks do not tell capitals apart
+        folders = {n.casefold()[: m.start()] for n in members for m in re.finditer("/", n)}
+        if len(set(places)) < len(places) or not folders.isdisjoint(places):
             raise Odd(f"{wheel['filename']} holds two files for the same place")
-        if odd := [n for n in members if re.match(r"[^/]+\.data/(?:.*/)?[^/]+\.(?:dist|egg)-info(?:/|$)", n, re.IGNORECASE)]:
-            raise Odd(f"{wheel['filename']} holds {odd[0]}, which describes a package from a second place")
+        if odd := [n for n in members if re.match(r"[^/]+\.data/(?!$|data/(?:$|share/))", n, re.IGNORECASE)]:
+            raise Odd(f"{wheel['filename']} holds {odd[0]}, which goes to a place that is not read")  # such as commands that are files
         tops = {n.split("/")[0] for n in members}  # a file with such a name as well
         infos = [t for t in tops if t.endswith(".dist-info")]
         for top in [*infos, *(t for t in tops if t.endswith(".data"))]:
             owner = top.rsplit(".", 1)[0].rsplit("-", 1)
             if len(owner) != 2 or normalize_name("pypi", owner[0]) != normalize_name("pypi", name) or not same("pypi", owner[1], version):
                 raise Odd(f"{wheel['filename']} holds {top}, which is not {name} {version}")
-        if len(infos) != 1 or infos[0] in members:
+        if len(infos) != 1:
             raise Odd(f"{wheel['filename']} does not say which package it holds")
         if f"{infos[0]}/RECORD" not in members:
             raise Odd(f"{wheel['filename']} has no RECORD, and is not installed without one")
@@ -198,38 +186,14 @@ def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
         agrees = normalize_name("pypi", about.get("Name", "")) == normalize_name("pypi", name) and same("pypi", about.get("Version", ""), version)
         if not agrees:
             raise Odd(f"the METADATA in {wheel['filename']} does not agree with what PyPI says")
-        windows = re.search(r"-win(?:32|_\w+)(?:\.win(?:32|_\w+))*\.whl$", wheel["filename"]) is not None
-        if any(re.fullmatch(r"(?i)[^/]+\.data/data/(?:bin|scripts)/[^/]+", n) for n in members):
-            raise Odd(f"{wheel['filename']} brings commands as plain data, which are not read")
-        if odd := [n for n in members if re.match(r"[^/]+\.data/(?!(?:purelib|platlib|headers|scripts|data)/|$)", n)]:
-            raise Odd(f"{wheel['filename']} holds {odd[0]}, which is for no place that installers know")
         entries = entry_points(read_member(archive, f"{infos[0]}/entry_points.txt")) if f"{infos[0]}/entry_points.txt" in members else {}
         for command, target in entries.get("console_scripts", []) + entries.get("gui_scripts", []):
             asked = extras_of(target)
             if asked is None:
                 raise Odd(f"{wheel['filename']} names no function for the command {command!r}")
             extras.asked.update(_plain(asked))
-        scripts = {name for name, _ in entries.get("console_scripts", [])}
-        silent = set(command_names([name for name, _ in entries.get("gui_scripts", [])], "the wheel"))  # they start without a terminal
-        made = scripts | silent
-        launchers = [*map(on_windows, scripts), *map(on_windows, silent)]
-        for member in archive.infolist():
-            if m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", member.filename):
-                script = re.sub(r"(?i)(?:\.exe|-script\.py|\.pya)$", "", m.group(1))
-                check_script(archive, member.filename)
-                if script in made or m.group(1) in made:  # tool-script.py and tool.exe only start the entry called tool
-                    continue
-                if windows and not m.group(1).casefold().endswith(".exe"):
-                    raise Odd(f"{wheel['filename']} holds the script {m.group(1)!r}, which Windows does not start by its name")
-                if not windows and not can_run(member):
-                    raise Odd(f"{wheel['filename']} holds the script {m.group(1)!r} as a file that cannot be run")
-                # a compiled command has .exe at its end in a wheel for Windows, and is called without it
-                scripts.add(re.sub(r"(?i)\.exe$", "", m.group(1)) if windows else m.group(1))
-                launchers.append(on_windows(m.group(1)))
-        if len(set(launchers)) < len(launchers):
-            raise Odd(f"{wheel['filename']} has two commands that are one file on Windows")
     stated = read_license({"license_expression": about.get("License-Expression"), "license": about.get("License"), "classifiers": about.get_all("Classifier")})
-    return Wheel(command_names(scripts, "the wheel"), extras, stated)
+    return Wheel(launchers(entries), extras, stated)
 
 
 def read_release(info: dict, files: list[dict], name: str, version: str, fetch: Fetch) -> dict:

@@ -11,8 +11,8 @@ ABOUT = "Metadata-Version: 2.4\nName: demo\nVersion: 1.0\nProvides-Extra: b\nPro
 LAYOUT = "Wheel-Version: 1.0\nGenerator: made up\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
 
 
-def wheel(scripts: str | None = "[console_scripts]\ntool = demo:main\nother = demo:main\n", info: str = "demo-1.0.dist-info", about: str = ABOUT, layout: str = LAYOUT, mode: int = 0o100755, **more: str) -> bytes:
-    """A wheel with these texts in it; its scripts have `mode`."""
+def wheel(scripts: str | None = "[console_scripts]\ntool = demo:main\nother = demo:main\n", info: str = "demo-1.0.dist-info", about: str = ABOUT, layout: str = LAYOUT, **more: str) -> bytes:
+    """A wheel with these texts in it."""
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as archive:
         archive.writestr("demo/__init__.py", "")
@@ -22,9 +22,7 @@ def wheel(scripts: str | None = "[console_scripts]\ntool = demo:main\nother = de
         if scripts is not None:
             archive.writestr(f"{info}/entry_points.txt", scripts)
         for name, body in more.items():
-            member = zipfile.ZipInfo(name)
-            member.external_attr = (mode if ".data/scripts/" in name else 0o100644) << 16
-            archive.writestr(member, body)
+            archive.writestr(name, body)
     return data.getvalue()
 
 

@@ -12,27 +12,37 @@ from wheel_files import ABOUT, LAYOUT, Release, listed, wheel
 
 
 class WheelTests(ToolTestCase):
-    def test_scripts_of_every_kind(self):
+    def test_which_entries_are_commands(self):
         world = Release()
-        world.hold(wheel("[DEFAULT]\nno = x:y\n[console_scripts]\nDemo = a:b\nDemo = a:c [x]\n[gui_scripts]\nno2 = a:b\n", **{
-            "demo-1.0.data/scripts/demo-run": "#!python", "demo/_vendor/other-2.dist-info/entry_points.txt": "[console_scripts]\nwrong = x:y\n",
+        world.hold(wheel("[DEFAULT]\nno = x:y\n[console_scripts]\nDemo = a:b\nDemo = a:c [x]\nb.run = a:b\n[gui_scripts]\nno2 = a:b\n", **{
+            "demo/_vendor/other-2.dist-info/entry_points.txt": "[console_scripts]\nwrong = x:y\n", "demo-1.0.data/data/share/man/man1/demo.1": "",
         }))
-        self.assertEqual(world.read()["commands"], ["Demo", "demo-run"])
+        self.assertEqual(world.read()["commands"], ["Demo", "b.run"])
+
+    def test_files_that_go_to_another_place(self):
+        """An installer may make commands of them, each system in its own way. No package of the table does that."""
+        for name in (
+            "scripts/tool", "scripts/tool.exe", "scripts/tool-script.py", "scripts/a/b", "Scripts/tool", "data/bin/tool", "data/Scripts/tool.exe", "data/x", "data/share", "data/shared/x", "purelib/demo/more.py", "platlib/x.py", "purelib/other-2.0.dist-info/METADATA",
+            "data/lib/python3.12/site-packages/demo-1.0.dist-info/METADATA", "headers/x.h", "other/tool", "tool",
+        ):
+            for entries in (None, "[console_scripts]\ntool = a:b\n"):
+                world = Release()
+                world.hold(wheel(entries, **{f"demo-1.0.data/{name}": ""}))
+                with self.subTest(name), self.assertRaisesRegex(answers.Odd, "a place that is not read"):
+                    world.read()
+        world = Release()
+        world.hold(wheel(**{"demo-1.0.data/": "", "demo-1.0.data/data/": "", "demo-1.0.data/data/share/": "", "demo-1.0.data/data/share/doc/x": ""}))
+        self.assertEqual(world.read()["commands"], ["other", "tool"])
 
     def test_one_wheel_for_each_system(self):
-        linux = wheel(None, **{"demo-1.0.data/scripts/tool": ""})
-        windows = wheel(None, **{"demo-1.0.data/scripts/tool.exe": ""})
-        for files, want in (
-            ((linux, "linux_x86_64", windows, "win_amd64"), ["tool"]), ((windows, "win32", linux, "any"), ["tool"]), ((windows, "manylinux_2_17_x86_64", windows, "macosx_11_0_arm64"), ["tool.exe"]),
-            ((linux, "any", windows, "linux_x86_64"), None), ((linux, "any", wheel(), "win32"), None),
-        ):
+        one, other = (wheel(f"[console_scripts]\n{names}\n") for names in ("tool = a:b\nx = a:c", "x = a:d\ntool = a:b"))
+        for second, good in ((other, True), (wheel(), False), (wheel(None), False)):
             world = Release()
-            world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in (files[:2], files[2:])))
-            if want:
-                self.assertEqual(world.read()["commands"], want)
+            world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in ((one, "linux_x86_64"), (second, "win_amd64"))))
+            if good:
+                self.assertEqual(world.read()["commands"], ["tool", "x"])
             else:
-                with self.assertRaisesRegex(answers.Odd, "the same commands"):
-                    world.read()
+                self.assertRaisesRegex(answers.Odd, "the same commands", world.read)
 
     def test_licenses_of_two_wheels(self):
         for store, first, second, good in ((None, "MIT", "GPL-3.0", False), (None, "MIT", "MIT", True), ("MIT", "MIT", "GPL-3.0", False), (None, None, "MIT", True)):
@@ -65,20 +75,6 @@ class WheelTests(ToolTestCase):
                 with self.subTest(text), self.assertRaisesRegex(answers.Odd, "cannot be read"):
                     world.read()
 
-    def test_files_that_only_start_an_entry(self):
-        for entries, files, want in (
-            ("[console_scripts]\ntool = demo:main\n", ("tool-script.py", "tool.exe", "tool.pya", "tool"), ["tool"]), ("[console_scripts]\ntool = demo:main\n", ("Tool-script.py", "other-script.py"), ["Tool-script.py", "other-script.py", "tool"]), ("[gui_scripts]\nwin = demo:main\n", ("win-script.py", "win.exe", "x"), ["x"]),
-            (None, ("tool-script.py",), ["tool-script.py"]),
-        ):
-            world = Release()
-            world.hold(wheel(entries, **{f"demo-1.0.data/scripts/{name}": "" for name in files}))
-            with self.subTest(files):
-                self.assertEqual(sorted(world.read()["commands"]), sorted(want))
-        plain, wrapped = wheel("[console_scripts]\ntool = demo:main\n"), wheel("[console_scripts]\ntool = demo:main\n", **{"demo-1.0.data/scripts/tool-script.py": ""})
-        world = Release()
-        world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in ((plain, "any"), (wrapped, "win32"))))
-        self.assertEqual(world.read()["commands"], ["tool"])
-
     def test_a_wheel_that_asks_for_an_extra_it_does_not_list(self):
         bare = wheel(about="Metadata-Version: 2.4\nName: demo\nVersion: 1.0\nRequires-Dist: abc; extra == 'b'\n")
         for wheels in ([bare], [wheel(), bare], [bare, wheel()]):
@@ -90,18 +86,14 @@ class WheelTests(ToolTestCase):
                     world.read()
 
     def test_two_files_for_one_place(self):
-        other = ABOUT.replace("Version: 1.0\n", "Version: 1.0\nLicense-Expression: GPL-3.0-only\n")
-        for name, body in (
-            ("demo-1.0.data/purelib/demo-1.0.dist-info/METADATA", other), ("demo-1.0.data/platlib/demo-1.0.dist-info/METADATA", other), ("demo-1.0.data/purelib/demo-1.0.dist-info/entry_points.txt", "[console_scripts]\nx = a:b\n"), ("demo-1.0.data/platlib/demo-1.0.dist-info/entry_points.txt", ""),
-            ("demo-1.0.data/purelib/other-2.0.dist-info/METADATA", other), ("demo-1.0.data/purelib/demo.egg-info/PKG-INFO", other), ("demo-1.0.data/data/lib/python3.12/site-packages/demo-1.0.dist-info/METADATA", other), ("demo-1.0.data/purelib/demo/__init__.py", "x"), ("demo-1.0.dist-info/metadata", other), ("Demo/__init__.py", ""),
-        ):
+        for name in ("demo-1.0.dist-info/metadata", "Demo/__init__.py", "demo", "Demo", "demo-1.0.dist-info", "demo/__init__.py/x", "Demo/__INIT__.py/"):
             world = Release()
-            world.hold(wheel(None, **{name: body}))
-            with self.subTest(name), self.assertRaises(answers.Odd):
+            world.hold(wheel(None, **{name: ""}))
+            with self.subTest(name), self.assertRaisesRegex(answers.Odd, "same place|which is not demo"):
                 world.read()
         world = Release()
-        world.hold(wheel(None, **{"demo-1.0.data/purelib/demo/more.py": "", "demo-1.0.data/scripts/demo": ""}))
-        self.assertEqual(world.read()["commands"], ["demo"])
+        world.hold(wheel(**{"demo/": "", "demo/a/": "", "demo/a/b": "", "demo/b": ""}))
+        self.assertEqual(world.read()["commands"], ["other", "tool"])
 
     def test_extras_that_a_command_needs(self):
         for asked, good in (("", True), (" [x]", True), ("[b,x]", True), ("[b, x]", True), (" [ b,x ]", True), (" [ b , X ]", False), ("[b ,x]", False), ("[missing]", False), ("[x, missing]", False), ("[bad name]", False), ("[,]", False), ("[x,]", False), ("[]", False), ("[x][b]", False), ("[x] b", False)):
@@ -112,18 +104,6 @@ class WheelTests(ToolTestCase):
                     self.assertEqual(world.read()["commands"], ["tool"])
                 else:
                     self.assertRaises(answers.Odd, world.read)
-
-    def test_commands_of_a_wheel_for_windows(self):
-        for name in ("tool.exe", "tool.EXE", "tool.Exe"):
-            plain, built = wheel(None, **{"demo-1.0.data/scripts/tool": ""}), wheel(None, **{f"demo-1.0.data/scripts/{name}": ""})
-            world = Release()
-            world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in ((plain, "any"), (built, "win_amd64"))))
-            self.assertEqual(world.read()["commands"], ["tool"], name)
-        for member in ("data/scripts/tool.exe", "data/Scripts/tool", "data/SCRIPTS/tool.exe", "data/Bin/tool", "Scripts/tool", "other/tool", "tool"):
-            world = Release()
-            world.hold(wheel(None, **{f"demo-1.0.data/{member}": ""}))
-            with self.subTest(member), self.assertRaises(answers.Odd):
-                world.read()
 
     def test_lines_that_begin_with_a_semicolon(self):
         for text in ("[console_scripts]\n; comment\ntool=demo:main\n", "[console_scripts]\n;tool=demo:main\n", "; x\n[console_scripts]\ntool=demo:main\n", "[a]\n;b=c\n"):
@@ -211,20 +191,12 @@ class WheelTests(ToolTestCase):
             world.hold(wheel(about=ABOUT.replace("Version: 1.0", f"Version: 1.0\nContent-Type: {kind}") + "\n--x\n" * 1000))
             self.assertEqual(world.read()["commands"], ["other", "tool"])
 
-    def test_a_wheel_for_two_kinds_of_windows(self):
-        world, data = Release(), wheel(None, **{"demo-1.0.data/scripts/tool.exe": ""})
-        world.release((data, listed(data, filename="demo-1.0-py3-none-win32.win_amd64.whl")))
-        self.assertEqual(world.read()["commands"], ["tool"])
-
     def test_places_that_an_installer_changes(self):
-        for name in ("demo-1.0.data/scripts/./tool", "demo-1.0.data/scripts//tool", "demo-1.0.data/./scripts/tool", "demo-1.0.data/data/./bin/tool", "./demo-1.0.data/scripts/tool", "/x", "demo/../x", "demo-1.0.data\\scripts\\tool"):
+        for name in ("demo-1.0.data/./scripts/tool", "demo-1.0.data//scripts/tool", "demo-1.0.data/data/share/../bin/tool", "./demo-1.0.data/scripts/tool", "/x", "demo/../x", "demo-1.0.data\\scripts\\tool"):
             world = Release()
             world.hold(wheel(None, **{name: ""}))
             with self.subTest(name), self.assertRaisesRegex(answers.Odd, "writes to another place"):
                 world.read()
-        world = Release()
-        world.hold(wheel(None, **{"demo/": "", "demo-1.0.data/scripts/": "", "demo-1.0.data/scripts/tool": ""}))
-        self.assertEqual(world.read()["commands"], ["tool"])
 
     def test_the_list_of_commands(self):
         for entries, want in (
@@ -311,7 +283,7 @@ class RefusalTests(ToolTestCase):
                 ("demo", "other"), ("1.0", "9"), *((f"{h}: {v}", f"{h}: {v}\n{h}: x") for h, v in (("Name", "demo"), ("Version", "1.0"))), ("Extra: b", "Extra: b\nLicense: MIT\nLicense: GPL"), ("Extra: b", "Extra: b\nLicense-Expression: MIT\nLicense-Expression: GPL"), ("Name: demo", "Name: demo\nno header"), (ABOUT, ""),
             )),
             *(("packed in a way", lambda w, m=method, d=damage: w.hold(repacked(m, d))) for method in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA) for damage in (False, True)), ("cannot be read", lambda w: w.hold(repacked(zipfile.ZIP_DEFLATED, True))),
-            ("two licenses", lambda w: w.info.update(license_expression="MIT", license="GPL-3.0")), *(("commands as plain data", lambda w, n=name: w.hold(wheel(None, **{f"demo-1.0.data/data/{n}": ""}))) for name in ("bin/hidden", "Scripts/hidden.exe")),
+            ("two licenses", lambda w: w.info.update(license_expression="MIT", license="GPL-3.0")), 
             *(("two files for the same place", lambda w, n=name: w.hold(twice(n))) for name in ("METADATA", "entry_points.txt")),
         )
 
@@ -337,57 +309,24 @@ class RefusalTests(ToolTestCase):
                         new.writestr(member, old.read(member))
             self.assert_refused((missing, lambda w: w.hold(data.getvalue())))
 
-    def test_a_script_that_cannot_be_run(self):
-        """An installer leaves it as it is, so there is no such command. On Windows that makes no difference."""
-        entry = "[console_scripts]\ntool = demo:main\n"
-        for mode, runs in ((0o100755, True), (0o100744, True), (0o100644, False), (0, False), (0o755, False), (0o120777, False), (0o040755, False)):
-            for system, scripts, name, good in (("any", None, "run", runs), ("linux_x86_64", None, "run", runs), ("win_amd64", None, "run.exe", True), ("any", entry, "tool-script.py", True), ("any", entry, "tool", True)):
-                data = wheel(scripts, mode=mode, **{f"demo-1.0.data/scripts/{name}": ""})
-                world = Release()
-                world.release((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")))
-                with self.subTest(mode=oct(mode), system=system, name=name):
-                    if good:
-                        self.assertEqual(world.read()["commands"], ["tool" if scripts else "run"])
-                    else:
-                        self.assertRaisesRegex(answers.Odd, "cannot be run", world.read)
-
-    def test_a_name_that_a_terminal_and_a_window_share(self):
-        for names in (("tool", "tool"), ("tool", "Tool"), ("tool", "tool.py"), ("tool.exe", "tool"), ("tool", "tool.pyw")):
-            shared, plain = wheel("[console_scripts]\n{} = a:b\n[gui_scripts]\n{} = a:c\n".format(*names)), wheel("[console_scripts]\ntool = a:b\n")
+    def test_names_that_are_one_file_or_another_on_windows(self):
+        for shown, silent in (("tool", "tool"), ("tool", "Tool"), ("tool\nTool", ""), ("tool.py", ""), ("tool.pyw", ""), ("tool.EXE", ""), ("x", "tool.py"), ("x", "a\nA")):
+            sections = ("".join(f"{name} = a:b\n" for name in names.split()) for names in (shown, silent))
             world = Release()
-            world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in ((plain, "any"), (shared, "win32"))))
-            self.assertRaisesRegex(answers.Odd, "one file on Windows", world.read)
-        for name in ("tool", "tool.exe", "tool-script.pyw"):  # a launcher that is there already is made anew
-            world = Release()
-            world.hold(wheel("[gui_scripts]\ntool = demo:gui\n", **{f"demo-1.0.data/scripts/{name}": ""}))
-            self.assertEqual(world.read()["commands"], [] if name != "tool-script.pyw" else ["tool-script.pyw"], name)
-
-    def test_scripts_that_take_the_place_of_a_launcher(self):
-        for entries, scripts, system in (("[gui_scripts]\nTool = a:b\n", ("tool.exe",), "win32"), ("[console_scripts]\ntool = a:b\nTOOL = a:c\n", (), "any"), (None, ("tool.exe", "Tool.py"), "any"), ("[console_scripts]\nTool = a:b\n", ("tool",), "any")):
-            data = wheel(entries, **{f"demo-1.0.data/scripts/{name}": "" for name in scripts})
-            world = Release()
-            world.release((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")))
-            with self.subTest(entries=entries, scripts=scripts):
-                self.assertRaisesRegex(answers.Odd, "one file on Windows|same place", world.read)
-
-    def test_what_windows_does_not_start(self):
-        linux = wheel(None, **{"demo-1.0.data/scripts/tool": "#!python"})
-        for name in ("tool", "tool.py", "tool.sh"):
-            windows = wheel(None, **{f"demo-1.0.data/scripts/{name}": "#!python"})
-            world = Release()
-            world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in ((linux, "any"), (windows, "win_amd64"))))
-            self.assertRaisesRegex(answers.Odd, "does not start", world.read)
+            world.hold(wheel("[console_scripts]\n{}[gui_scripts]\n{}".format(*sections)))
+            with self.subTest(shown=shown, silent=silent):
+                self.assertRaisesRegex(answers.Odd, "one file, or one with another name", world.read)
 
     def test_a_broken_file_in_a_good_wheel(self):
         """The digest of the wheel is right, and the checksum of one file in it is not."""
-        for name, text in (("RECORD", b"this is the record"), ("tool", b"this is the script")):
+        for name, text in (("RECORD", b"this is the record"), ("WHEEL", b"Wheel-Version: 1.0")):
             good = io.BytesIO()
-            with zipfile.ZipFile(io.BytesIO(wheel(None, **{"demo-1.0.data/scripts/tool": "this is the script"}))) as old, zipfile.ZipFile(good, "w") as new:
+            with zipfile.ZipFile(io.BytesIO(wheel())) as old, zipfile.ZipFile(good, "w") as new:
                 for member in old.infolist():
                     new.writestr(member, text if member.filename.endswith("RECORD") and name == "RECORD" else old.read(member))
             world = Release()
             world.hold(good.getvalue())
-            self.assertEqual(world.read()["commands"], ["tool"])
+            self.assertEqual(world.read()["commands"], ["other", "tool"])
             world.hold(good.getvalue().replace(text, text.upper()))
             self.assertRaisesRegex(answers.Odd, "cannot be read", world.read)
 
