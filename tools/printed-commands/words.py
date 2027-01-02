@@ -1,0 +1,196 @@
+"""Split a shell-like line into words, and tell placeholders from real values."""
+from __future__ import annotations
+
+import re
+from typing import List, Optional, Sequence, Tuple
+
+_ANGLE = re.compile(r"<[^<>\s]+>")
+_OPEN_PLACEHOLDER = re.compile(r"^<[^<>\s]+>$")
+_FILLED_IN = re.compile(r"\$?\{\{[^{}\n]{0,200}\}\}|\$\([^()\n]{0,200}\)")  # ${{ env.V }}, {{ version }}, $(git describe)
+_PLACEHOLDER_AT = re.compile(r"<[^<>\s/][^<>\s]*>")  # <PATH>, not a closing tag
+
+
+# NAME">=1" and NAME@"1.2": a quoted rest of the word, and not the end of a quoted text
+_GLUED = re.compile(r"""(["'])[<>=~!^\w.\[][^"'\n]{0,200}\1(?=[\s;&|)]|$)""")
+
+
+_QUOTE = re.compile(r"""\\.|(?<=\w)'(?=\w)|(["'`])""")
+
+
+def _open_quote(before: str) -> Optional[str]:
+    """The quote that is open at the end of this text. One in a word, as in don't, or inside other quotes is a letter."""
+    is_open: Optional[str] = None
+    for m in _QUOTE.finditer(before):
+        if m.group(1) and is_open in (None, m.group(1)):
+            is_open = None if is_open else m.group(1)
+    return is_open
+
+
+_QUOTE_IN_QUOTES = re.compile(r"""'(?:\\'|"'")'""")  # how a shell writes a quote inside single quotes: 'it'\''s' or 'it'"'"'s'
+_CLOSED = {'"': re.compile(r'"(?:[^"\\\n]|\\[^\n])*+"'), "'": re.compile(r"'[^'\n]*+'"), "`": re.compile(r"`[^`\n]*+`")}
+
+
+def _closing(s: str, start: int) -> int:
+    """Where the quote that opens at `start` is closed on its line, or -1. In double quotes \\" is a letter."""
+    m = _CLOSED[s[start]].match(s, start, start + 4000)
+    return m.end() - 1 if m else -1
+
+
+def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
+    """Split shell-like words from s[i:], stopping at an operator, an unmatched
+    closing quote or parenthesis, a comment, or the end of the line."""
+    toks: List[str] = []
+    before = s[max(0, i - 4000) : i].rpartition("\n")[2]  # on this line
+    around = _open_quote(before)  # the quote that this command stands in
+    n = len(s)
+    first = True
+    while i < n:
+        start = i
+        while i < n and s[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        c = s[i]
+        if first and i == start and not (c.isalnum() or c in "-/.~$%{"):
+            break  # the launcher is glued to a quote or punctuation: the mention ends here
+        first = False
+        if (
+            c in "\r\n#[(&>;|`)"  # an operator, comment, redirect or bracket ends the command
+            or (c == "}" and s[i + 1 : i + 2] in ("", " ", "\t", ";"))  # the end of a block
+            or (c == "=" and not s.startswith("==", i))
+            or s.startswith(("...", "…", "\\u", "*/"), i)  # an ellipsis, or an escaped non-ASCII mark in source
+            or (not c.isascii() and not c.isalnum())
+            or (c.isdigit() and s[i + 1 : i + 2] == ">")
+            or (c == "<" and not _ANGLE.match(s, i))
+        ):
+            break
+        buf: List[str] = []
+        j = i
+        q: Optional[str] = None
+        depth = 0
+        square = False  # a [ is in this word
+        stop_after = quoted = False
+        while j < n:
+            ch = s[j]
+            if q:
+                again = _QUOTE_IN_QUOTES.match(s, j) if q == "'" else None
+                if again and _closing(s, again.end() - 1) != -1:
+                    buf.append("'")
+                    j = again.end()
+                    continue
+                if ch == q:
+                    q = None
+                elif ch == "\\" and q == '"' and s[j + 1 : j + 2] in ('"', "\\", "$", "`"):
+                    buf.append(s[j + 1])
+                    j += 1
+                else:
+                    buf.append(ch)
+                    square = square or ch == "["
+                j += 1
+                continue
+            if ch in " \t\r\n":
+                break
+            if ch in "\"'`":
+                nxt = s[j + 1 : j + 2]
+                opener = j == i or s[j - 1] in "=:"
+                if opener and nxt in ("", " ", "\t", ",", ")", "]", ";", "\r", "\n"):
+                    # "," is an argument when every quote before it is closed; otherwise this one closes the text around the command
+                    close = _closing(s, j)
+                    opener = close > 0 and s[close + 1 : close + 2] in ("", " ", "\t", ";", "&", "|", ")", "\r", "\n") and ch != around
+                if not opener and j > i and _GLUED.match(s, j):
+                    opener = True
+                if opener and _closing(s, j) != -1:
+                    q = ch
+                    quoted = True
+                    j += 1
+                    continue
+                if j == i and ch == nxt and s[j + 2 : j + 3] in ("", " ", "\t"):
+                    quoted = True
+                    j += 2
+                    break
+                stop_after = True
+                break
+            whole = _PLACEHOLDER_AT.match(s, j) if ch == "<" and (j == i or s[j - 1] in "=/:@,") else None
+            whole = whole or (_FILLED_IN.match(s, j) if ch in "${" else None)
+            if whole:
+                buf.append("$()" if whole.group(0)[:2] == "$(" else whole.group(0))
+                j = whole.end()
+                continue
+            if ch in ";|&>" or (ch == "<" and j > i):
+                stop_after = True
+                break
+            if ch == "]" and (s.startswith("](", j) or not square):
+                stop_after = True  # the end of a Markdown link text
+                break
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    stop_after = True
+                    break
+                depth -= 1
+            elif ch == "\\" and s[j + 1 : j + 2] == "\\" and s[j + 2 : j + 3] in ("", " ", "\t"):
+                buf.append(ch)
+                j += 2
+                continue
+            elif ch == "\\" and s[j + 1 : j + 2] in ("'", '"') and before.count(s[j : j + 2]) % 2:
+                stop_after = True  # \"uvx foo\" in a text that has quotes of its own
+                break
+            elif ch == "\\" and j + 1 < n and s[j + 1] in " <>&|;()#$*![]\"'":  # escaped, so it is a letter like any other
+                buf.append(s[j + 1])
+                square = square or s[j + 1] == "["
+                j += 2
+                continue
+            buf.append(ch)
+            square = square or ch == "["
+            j += 1
+        tok = "".join(buf)
+        i = j
+        if len(tok) > 1 and tok[-1] in ",.:!?" and s[i - 1] == tok[-1] and not q and not set(tok) <= {"."} and not tok.endswith(("/.", "..")) and not re.fullmatch(r"(?:--[\w-]+=)?:\w+:", tok):
+            toks.append(tok.rstrip(",.:!?"))  # the word ends a phrase or sentence, also after a version: 4.2.0. Then ...
+            break
+        if tok or quoted:  # '' is a word as well
+            toks.append(tok)
+        if stop_after:
+            break
+    return toks, i
+
+
+def shellish(parts: Sequence[str]) -> str:
+    """One command line; a word with a space or a shell character is quoted, so it stays one word."""
+    return " ".join('"' + re.sub(r'(["\\])', r"\\\1", p) + '"' if not re.fullmatch(r"[\w@%+=:,./~^*$-]+", p) else p for p in parts)
+
+
+_WORD = re.compile(r"""(?:[^\s"'\\]|\\.|"(?:[^"\\]|\\.)*+"|'[^']*+')+""")
+_QUOTED_PART = re.compile(r""""((?:[^"\\]|\\.)*+)"|'([^']*+)'|\\(.)""")
+
+
+def split_words(s: str) -> List[str]:
+    """Every word of a text that is a command and nothing else, without its quotes."""
+    def plain(m: re.Match) -> str:
+        return re.sub(r'\\(["\\$`])', r"\1", m.group(1)) if m.group(1) is not None else m.group(2) if m.group(2) is not None else m.group(3)
+
+    return [_QUOTED_PART.sub(plain, word) for word in _WORD.findall(s)]
+
+
+def strip_trailing_punct(tok: str) -> str:
+    if len(tok) > 2 and tok.endswith("**"):
+        tok = tok[:-2]  # bold text in Markdown
+    elif re.fullmatch(r"[^*/]*[\w\]]\*", tok):
+        tok = tok[:-1]  # the end of *emphasis*; `1.*` and `@*` are versions
+    if len(tok) > 1 and not set(tok) <= {"."}:
+        return tok.rstrip(".,;:!?”’»")
+    return tok
+
+
+def is_placeholder(tok: str) -> bool:
+    return bool(
+        tok.startswith(("$", "%", "{"))
+        or re.match(r"<[A-Za-z]", tok)
+        or "${" in tok
+        or "$(" in tok
+        or "{{" in tok
+        or tok in ("...", "…")
+        or _OPEN_PLACEHOLDER.match(tok)
+        or re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", tok)
+    )
