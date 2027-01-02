@@ -128,7 +128,9 @@ class _Python:
                 if any(isinstance(target, ast.Name) and target.id in KEYS for target in (node.targets if isinstance(node, ast.Assign) else [node.target])):
                     self.value(node.value)  # of command = ["a", "b"][1:] the list is no command
             elif isinstance(node, ast.Call):
-                self.settle((keyword.arg, self.place(keyword), keyword.value) for keyword in node.keywords if keyword.arg)
+                given = {keyword.arg for keyword in node.keywords}
+                if None not in given or {"command", "args"} <= given:  # **more may bring the other one, and can repeat none
+                    self.settle((keyword.arg, self.place(keyword), keyword.value) for keyword in node.keywords if keyword.arg)
             elif isinstance(node, ast.List):
                 words = launched([self.item(item) for item in node.elts[:3]]) if node.elts else None
                 words = launched([self.item(item) for item in node.elts]) if words or len(node.elts) > 3 else words

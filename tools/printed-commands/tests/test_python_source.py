@@ -87,6 +87,12 @@ class PythonTests(ToolTestCase):
         for item in ("+".join(['"b"'] * 2000), "0x" + "f" * 5000):
             self.assertEqual(self.words(f'x = [1, {item}]\nrun(command="uvx", args=["foo"])'), [["uvx", "foo"]])
 
+    def test_a_call_that_unpacks_more(self):
+        for text in ('dict(command=["uvx", "old"], **{"args": ["new"]})', 'run(command=["uvx", "old"], **more)', 'run(**more, args=["a"])', 'run(command="uvx", **more)'):
+            self.assertEqual(self.words(text), [], text)
+        self.assertEqual([words for _, words in read('run(command=["uvx", "foo"], **more)').bare], [["uvx", "foo"]])
+        self.assertEqual(self.words('run(command="uvx", args=["foo"], **more)'), [["uvx", "foo"]])
+
     def test_two_objects_put_together(self):
         self.assertEqual(self.words('x = {"command": "uvx", "args": ["old"]} | {"args": ["new"]}'), [])
         self.assertEqual(self.words('x = a | {"command": "uvx", "args": ["old"]} | b'), [])
