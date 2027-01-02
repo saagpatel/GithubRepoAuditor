@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
 from github_repo_auditor.github_security_coverage import (
     DEFAULT_BASE_REQUEST_LIMIT,
@@ -31,6 +32,7 @@ from github_repo_auditor.github_security_coverage import (
     write_security_coverage_receipt,
 )
 from github_repo_auditor.portfolio_truth_reconcile import _select_security_entry
+from github_repo_auditor.security_provider_validation import validate_security_provider
 from github_repo_auditor.portfolio_truth_status import (
     load_security_coverage_by_full_name,
 )
@@ -255,6 +257,28 @@ def test_normalized_provider_state_fixture_matches_production_constructor(
             "malformed",
             {
                 "observed_at": NOW.isoformat(),
+                "http_status": 304,
+                "reason": "unexpected_not_modified",
+                "conditional_request": False,
+                "conditional_result": "malformed",
+            },
+        ),
+        (
+            "dependabot",
+            "malformed",
+            {
+                "observed_at": NOW.isoformat(),
+                "http_status": 304,
+                "reason": "unexpected_not_modified",
+                "conditional_request": True,
+                "conditional_result": "malformed",
+            },
+        ),
+        (
+            "dependabot",
+            "malformed",
+            {
+                "observed_at": NOW.isoformat(),
                 "http_status": 418,
                 "reason": "unexpected_http_418",
                 "conditional_result": "failed",
@@ -415,6 +439,28 @@ def test_provider_rejects_coherently_fabricated_failure_reason() -> None:
             "malformed",
             {
                 "observed_at": NOW.isoformat(),
+                "http_status": 304,
+                "reason": "unexpected_not_modified",
+                "conditional_request": False,
+                "conditional_result": "malformed",
+            },
+        ),
+        (
+            "dependabot",
+            "malformed",
+            {
+                "observed_at": NOW.isoformat(),
+                "http_status": 304,
+                "reason": "unexpected_not_modified",
+                "conditional_request": True,
+                "conditional_result": "malformed",
+            },
+        ),
+        (
+            "dependabot",
+            "malformed",
+            {
+                "observed_at": NOW.isoformat(),
                 "http_status": 418,
                 "reason": "unexpected_http_418",
                 "conditional_result": "failed",
@@ -490,6 +536,33 @@ def test_normalized_provider_state_machine_rejects_impossible_envelopes(
 
     with pytest.raises(SecurityCoverageError, match=message):
         validate_normalized_security_provider("dependabot", tampered)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    (
+        (lambda value: value.update(observed_at=None), "observed_at is required"),
+        (
+            lambda value: value["conditional"].update(result="not_used"),
+            "conditional metadata",
+        ),
+    ),
+)
+def test_full_page_reason_requires_an_answered_request(
+    mutation: Any, message: str
+) -> None:
+    provider = _provider_result(
+        "dependabot",
+        state="not_requested",
+        observed_at=NOW.isoformat(),
+        reason="full_page_without_pagination_link",
+        conditional_result="incomplete",
+    )
+    assert validate_normalized_security_provider("dependabot", provider) == provider
+    mutation(provider)
+
+    with pytest.raises(SecurityCoverageError, match=message):
+        validate_normalized_security_provider("dependabot", provider)
 
 
 def test_normalized_provider_freshness_honors_configured_window() -> None:
@@ -764,7 +837,7 @@ def test_default_attention_cohort_is_exact_and_fail_closed() -> None:
     truth["projects"].append(
         {
             "identity": {
-                "project_key": "supp:personal-ops",
+                "project_key": "supp:example-ops",
                 "repo_full_name": "",
             },
             "derived": {"attention_state": "active-infra"},
@@ -1423,6 +1496,384 @@ def test_malformed_provider_payload_has_exact_fail_closed_reason_code() -> None:
     assert provider["zero_findings"] is None
 
 
+def _dependabot(number: object, severity: str) -> dict[str, Any]:
+    return {"number": number, "security_advisory": {"severity": severity}}
+
+
+def _one_repository(*responses: _Response, prior: dict | None = None) -> dict[str, Any]:
+    """The providers of a single repository, after a round trip through the loader."""
+    session = _Session([*responses, _remote_graphql_response(1)])
+    receipt = _collect(session=session, cohort_count=1, prior=prior)
+    loaded = validate_security_coverage_receipt(
+        receipt, expected_cohort_count=1, now=NOW
+    )
+    kept = loaded.entries_by_full_name["owner/repo-00"]["providers"]
+    assert kept == _providers(receipt)
+    return receipt
+
+
+def _providers(receipt: dict[str, Any]) -> dict[str, Any]:
+    return receipt["repositories"]["owner/repo-00"]["providers"]
+
+
+def test_receipt_names_each_blocking_alert_by_number_and_severity_only() -> None:
+    receipt = _one_repository(
+        _Response(
+            200,
+            [
+                _dependabot(9, "high"),
+                _dependabot(8, "medium"),
+                _dependabot(3, "critical"),
+            ],
+        ),
+        _Response(
+            200,
+            [
+                {"number": 5, "rule": {"severity": "error"}},
+                {"number": 6, "rule": {"severity": "warning"}},
+            ],
+        ),
+        _Response(200, [{"number": 2, "secret": "made-up", "secret_type": "x"}]),
+    )
+
+    assert {name: p["open_alerts"] for name, p in _providers(receipt).items()} == {
+        "dependabot": [
+            {"number": 3, "severity": "critical"},
+            {"number": 9, "severity": "high"},
+        ],
+        "code_scanning": [{"number": 5, "severity": "high"}],
+        "secret_scanning": [{"number": 2, "severity": "open"}],
+    }
+    assert "made-up" not in json.dumps(receipt)
+
+
+@pytest.mark.parametrize("numbers", [(None, 4), ("4", 5), (True, 5), (4, 4), (0, 1)])
+def test_alert_without_a_number_of_its_own_counts_but_leaves_the_list_unknown(
+    numbers: tuple,
+) -> None:
+    page = [_dependabot(number, "high") for number in numbers]
+    receipt = _one_repository(_Response(200, page), _Response(), _Response())
+
+    dependabot = _providers(receipt)["dependabot"]
+    assert dependabot["counts"]["high"] == 2
+    assert "open_alerts" not in dependabot
+
+
+@pytest.mark.parametrize(
+    ("provider", "alert", "known"),
+    [
+        ("dependabot", _dependabot(7, "severe"), False),
+        ("dependabot", {"number": 7}, False),
+        ("code_scanning", {"number": 7, "rule": {"severity": None}}, False),
+        ("code_scanning", {"number": 7, "rule": {"severity": "none"}}, True),
+        ("code_scanning", {"number": 7, "rule": {"severity": "note"}}, True),
+    ],
+)
+def test_alert_of_unreadable_severity_leaves_the_list_unknown(
+    provider: str, alert: dict, known: bool
+) -> None:
+    pages = {name: _Response() for name in ("dependabot", "code_scanning", "secrets")}
+    pages[provider] = _Response(200, [alert])
+    observed = _providers(_one_repository(*pages.values()))[provider]
+    assert observed["state"] == "observed"
+    assert observed.get("open_alerts") == ([] if known else None)
+
+
+@pytest.mark.parametrize(
+    ("count", "links", "complete"),
+    [(99, {}, True), (100, {}, False), (100, {"first": {"url": "x"}}, True)],
+)
+def test_a_full_page_without_any_link_is_not_complete(
+    count: int, links: dict, complete: bool
+) -> None:
+    page = _Response(200, [_dependabot(n, "high") for n in range(1, count + 1)])
+    page.links = links
+    checked = _providers(_one_repository(page, _Response(), _Response()))["dependabot"]
+    assert checked["pagination_complete"] is complete
+    if complete:
+        assert checked["counts"]["high"] == count
+        assert len(checked["open_alerts"]) == count
+    else:
+        assert checked["state"] == "not_requested"
+        assert checked["reason"] == "full_page_without_pagination_link"
+        assert checked["counts"] is None
+        assert "open_alerts" not in checked
+
+
+def _numbered_alerts(provider: str, numbers: range) -> list[dict[str, Any]]:
+    if provider == "code_scanning":
+        return [{"number": n, "rule": {"severity": "error"}} for n in numbers]
+    return [{"number": n} for n in numbers]
+
+
+@pytest.mark.parametrize("provider", ["code_scanning", "secret_scanning"])
+@pytest.mark.parametrize("beyond", [0, 1])
+def test_a_full_page_without_any_link_is_followed_by_page_number(
+    provider: str, beyond: int
+) -> None:
+    full = _Response(
+        200,
+        _numbered_alerts(provider, range(1, 101)),
+        headers={"ETag": '"page"'},
+    )
+    rest = _Response(200, _numbered_alerts(provider, range(101, 101 + beyond)))
+    pages = [_Response(), _Response(), _Response()]
+    position = ("dependabot", "code_scanning", "secret_scanning").index(provider)
+    pages[position : position + 1] = [full, rest]
+    session = _Session([*pages, _remote_graphql_response(1)])
+
+    observed = _providers(_collect(session=session, cohort_count=1))[provider]
+
+    assert session.calls[position + 1][0] == session.calls[position][0]
+    assert session.calls[position + 1][1]["params"] == {
+        "state": "open",
+        "per_page": "100",
+        "page": "2",
+    }
+    assert len(observed["open_alerts"]) == 100 + beyond
+    assert observed["etag"] is None
+
+
+@pytest.mark.parametrize("provider", ["code_scanning", "secret_scanning"])
+@pytest.mark.parametrize(
+    ("answer", "state"),
+    [
+        (_Response(404), "not_found"),
+        (_Response(500), "transient_error"),
+        (_Response(200, {"message": "not a list"}), "malformed"),
+        (requests.ConnectionError("made up"), "transient_error"),
+    ],
+)
+def test_a_failed_next_page_request_never_completes_the_check(
+    provider: str, answer: _Response | Exception, state: str
+) -> None:
+    full = _Response(200, _numbered_alerts(provider, range(1, 101)))
+    pages: list[Any] = [_Response(), _Response(), _Response()]
+    position = ("dependabot", "code_scanning", "secret_scanning").index(provider)
+    pages[position : position + 1] = [full, answer]
+
+    class _FailingSession(_Session):
+        def get(self, url: str, **kwargs: Any) -> _Response:
+            response = super().get(url, **kwargs)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+    session = _FailingSession([*pages, _remote_graphql_response(1)])
+
+    checked = _providers(_collect(session=session, cohort_count=1))[provider]
+
+    assert session.calls[position + 1][1]["params"]["page"] == "2"
+    assert checked["state"] == state
+    assert checked["completed"] is False
+    assert checked["pagination_complete"] is False
+    assert checked["counts"] is None
+    assert checked["zero_findings"] is None
+    assert "open_alerts" not in checked
+
+
+@pytest.mark.parametrize("provider", ["code_scanning", "secret_scanning"])
+@pytest.mark.parametrize("next_url", [None, "https://x.test/2"])
+def test_not_modified_on_a_later_page_does_not_repeat_the_prior_counts(
+    provider: str, next_url: str | None
+) -> None:
+    position = ("dependabot", "code_scanning", "secret_scanning").index(provider)
+    tagged = {"ETag": '"stable"'}
+    empty = [_Response(), _Response(), _Response()]
+    empty[position] = _Response(headers=tagged)
+    prior = _one_repository(*empty)
+    assert _providers(prior)[provider]["etag"] == '"stable"'
+
+    full = _Response(
+        200,
+        _numbered_alerts(provider, range(1, 101)),
+        headers=tagged,
+        next_url=next_url,
+    )
+    pages = [_Response(), _Response(), _Response()]
+    pages[position : position + 1] = [full, _Response(304)]
+
+    checked = _providers(_one_repository(*pages, prior=prior))[provider]
+
+    assert checked["state"] == "malformed"
+    assert checked["completed"] is False
+    assert checked["pagination_complete"] is False
+    assert checked["counts"] is None
+    assert checked["zero_findings"] is None
+    assert checked["etag"] is None
+    assert "open_alerts" not in checked
+
+
+def test_an_unexpected_not_modified_has_its_own_reason_and_records_what_was_sent() -> (
+    None
+):
+    # A first request with no prior tag asked for no conditional answer.
+    untagged = _providers(_one_repository(_Response(304), _Response(), _Response()))[
+        "dependabot"
+    ]
+    assert untagged["state"] == "malformed"
+    assert untagged["reason"] == "unexpected_not_modified"
+    assert untagged["conditional"] == {"requested": False, "result": "malformed"}
+
+    # A later page never carries the tag, but the first request did.
+    tagged = {"ETag": '"stable"'}
+    prior = _one_repository(_Response(headers=tagged), _Response(), _Response())
+    full = _Response(
+        200,
+        _numbered_alerts("dependabot", range(1, 101)),
+        headers=tagged,
+        next_url="https://x.test/2",
+    )
+    later = _providers(
+        _one_repository(full, _Response(304), _Response(), _Response(), prior=prior)
+    )["dependabot"]
+    assert later["reason"] == "unexpected_not_modified"
+    assert later["conditional"] == {"requested": True, "result": "malformed"}
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [{"base_request_limit": 2, "total_request_limit": 2}, {"quota_reserve": 4000}],
+)
+def test_page_probe_that_cannot_be_afforded_leaves_the_check_incomplete(
+    limits: dict[str, int],
+) -> None:
+    full = _Response(200, _numbered_alerts("code_scanning", range(1, 101)))
+    responses = [full] if "quota_reserve" in limits else [_Response(), full]
+    if "quota_reserve" in limits:
+        # Dependabot has its own quota headroom, so code scanning is still read.
+        responses.insert(0, _Response(headers={"X-RateLimit-Remaining": "5000"}))
+    session = _Session(responses)
+
+    receipt = collect_security_coverage(
+        _truth(1),
+        token="opaque-test-token",
+        expected_cohort_count=1,
+        session=session,
+        now=NOW,
+        producer_commit="a" * 40,
+        api_base_url="https://api.example.test",
+        **limits,
+    )
+
+    observed = _providers(receipt)["code_scanning"]
+    assert observed["state"] == "not_requested"
+    assert observed["reason"] == "full_page_without_pagination_link"
+    assert observed["counts"] is None
+    assert not any("page" in (call[1].get("params") or {}) for call in session.calls)
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        lambda p: p.update(observed_at=None),
+        lambda p: p["conditional"].update(result="not_used"),
+    ],
+)
+def test_receipt_rejects_unproducible_full_page_without_link(tamper: Any) -> None:
+    page = _Response(200, [_dependabot(n, "high") for n in range(1, 101)])
+    page.links = {}
+    receipt = _one_repository(page, _Response(), _Response())
+    tamper(_providers(receipt)["dependabot"])
+    with pytest.raises(SecurityCoverageError):
+        validate_security_coverage_receipt(receipt, expected_cohort_count=1, now=NOW)
+
+
+def test_alerts_on_several_pages_are_read_in_full_every_time() -> None:
+    tagged = {"ETag": '"page"'}
+    receipt = _one_repository(
+        _Response(
+            200, [_dependabot(4, "high")], headers=tagged, next_url="https://x.test/2"
+        ),
+        _Response(200, [_dependabot(3, "high")]),
+        _Response(200, headers=tagged),
+        _Response(),
+    )
+    providers = _providers(receipt)
+    assert [alert["number"] for alert in providers["dependabot"]["open_alerts"]] == [
+        3,
+        4,
+    ]
+    assert providers["dependabot"]["etag"] is None
+    assert providers["code_scanning"]["etag"] == '"page"'
+
+
+def test_receipt_from_before_the_list_is_read_in_full_once() -> None:
+    page = [_dependabot(4, "high")]
+    tagged = {"ETag": '"stable"'}
+    first = _one_repository(
+        _Response(200, page, headers=tagged), _Response(), _Response()
+    )
+    older = deepcopy(first)
+    _providers(older)["dependabot"].pop("open_alerts")
+    session = _Session(
+        [
+            _Response(200, page, headers=tagged),
+            _Response(),
+            _Response(),
+            _remote_graphql_response(1),
+        ]
+    )
+    again = _collect(session=session, cohort_count=1, prior=older)
+    assert not session.calls[0][1]["headers"]
+    assert _providers(again) == _providers(first)
+
+    session = _Session(
+        [
+            _Response(304, headers=tagged),
+            _Response(),
+            _Response(),
+            _remote_graphql_response(1),
+        ]
+    )
+    unchanged = _collect(session=session, cohort_count=1, prior=first)
+    assert session.calls[0][1]["headers"] == {"If-None-Match": '"stable"'}
+    assert _providers(unchanged)["dependabot"]["open_alerts"] == [
+        {"number": 4, "severity": "high"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [
+        [],
+        [{"number": 4, "severity": "critical"}],
+        [{"number": 4, "severity": "high"}, {"number": 5, "severity": "high"}],
+        [{"number": 4, "severity": "high", "title": "x"}],
+        [{"number": 4.0, "severity": "high"}],
+        {"number": 4, "severity": "high"},
+        None,
+    ],
+)
+def test_a_list_of_alerts_that_the_counts_contradict_is_refused(listed: object) -> None:
+    provider = _provider_result(
+        "dependabot",
+        state="observed",
+        observed_at=NOW.isoformat(),
+        http_status=200,
+        pagination_complete=True,
+        counts={"critical": 0, "high": 1, "medium": 0, "low": 0},
+        open_alerts=[{"number": 4, "severity": "high"}],
+    )
+    assert validate_normalized_security_provider("dependabot", provider) == provider
+    validate_security_provider("dependabot", provider)
+    for check, error in (
+        (validate_normalized_security_provider, SecurityCoverageError),
+        (validate_security_provider, ValueError),
+    ):
+        with pytest.raises(error):
+            check("dependabot", provider | {"open_alerts": listed})
+
+
+def test_a_check_that_saw_nothing_cannot_list_alerts() -> None:
+    provider = _provider_result(
+        "dependabot", state="stale", **NORMALIZED_PROVIDER_STATE_FIXTURES["stale"]
+    )
+    for check in (validate_normalized_security_provider, validate_security_provider):
+        with pytest.raises(ValueError):
+            check("dependabot", provider | {"open_alerts": []})
+
+
 def test_conditional_304_reuses_only_valid_prior_counts() -> None:
     prior = _collect()
     for repository in prior["repositories"].values():
@@ -1819,3 +2270,41 @@ def test_canonical_receipt_join_does_not_fall_back_to_repo_basename() -> None:
         )
         is entry
     )
+
+
+@pytest.mark.parametrize("timestamp", [{}, {"observed_at": None}])
+def test_partial_full_page_row_needs_only_an_incomplete_result(
+    timestamp: dict[str, None],
+) -> None:
+    entry = {
+        "state": "not_requested",
+        "reason": "full_page_without_pagination_link",
+        "conditional": {"requested": False, "result": "incomplete"},
+        **timestamp,
+    }
+    validate_security_provider("dependabot", entry)
+
+    entry["conditional"] = {"requested": False, "result": "not_used"}
+    with pytest.raises(ValueError, match="HTTP evidence"):
+        validate_security_provider("dependabot", entry)
+
+
+def test_receipt_accepts_sha256_producer_commit() -> None:
+    receipt = collect_security_coverage(
+        _truth(16),
+        token="opaque-test-token",
+        expected_cohort_count=16,
+        session=_Session(),
+        prior_receipt=None,
+        now=NOW,
+        producer_commit="a" * 64,
+        api_base_url="https://api.example.test",
+    )
+
+    loaded = validate_security_coverage_receipt(
+        receipt,
+        expected_cohort_count=16,
+        now=NOW,
+    )
+
+    assert loaded.producer_commit == "a" * 64

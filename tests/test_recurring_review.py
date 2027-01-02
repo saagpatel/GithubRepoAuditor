@@ -293,3 +293,35 @@ def test_material_changes_keep_unresolved_security_improvement():
     )
 
     assert [change["change_type"] for change in changes] == ["security-change"]
+
+
+def test_watch_baseline_preserves_demo_report_base(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from github_repo_auditor.analyst_views import load_run_catalog
+    from github_repo_auditor.warehouse import (
+        load_latest_audit_runs,
+        load_latest_operator_state,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    bare = Path("demo-report.json")
+    output = Path("run")
+    report = _write_full_run(output)
+    bare.write_text("other")
+    (output / bare).write_text("expected")
+    write_warehouse_snapshot(report, output, bare, demo_relative=True)
+    plan = choose_watch_plan(output, _make_args(output), scoring_profile="default")
+    assert plan.mode == "incremental"
+    for entry in (
+        plan.latest_trusted_baseline,
+        load_run_catalog(output, "testuser")[0],
+        load_latest_audit_runs(output, "testuser")[0],
+        load_latest_operator_state(output, "testuser"),
+    ):
+        selected = Path(entry["report_path"])
+        assert selected.is_absolute()
+        assert selected.read_text() == "expected"
+    write_warehouse_snapshot(report, output, bare)
+    legacy = choose_watch_plan(output, _make_args(output), scoring_profile="default")
+    assert legacy.latest_trusted_baseline["report_path"] == str(bare)

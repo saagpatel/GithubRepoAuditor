@@ -1324,7 +1324,7 @@ def _build_campaigns(wb: Workbook, data: dict) -> None:
     )
 
 
-def _build_initiative_tracker(wb: Workbook, data: dict) -> None:
+def _build_initiative_tracker(wb: Workbook, data: dict, *, initiatives=None) -> None:
     _build_initiative_tracker_sheet(
         wb,
         data,
@@ -1335,6 +1335,7 @@ def _build_initiative_tracker(wb: Workbook, data: dict) -> None:
         auto_width=auto_width,
         wrap_alignment=WRAP,
         subtitle_font=SUBTITLE_FONT,
+        initiatives=initiatives,
     )
 
 
@@ -1820,6 +1821,7 @@ def _build_excel_workbook(
     risk_lookup: dict[str, str] | None = None,
     reckoning_overlay: ReckoningOverlay | None = None,
     portfolio_truth: dict | None = None,
+    local_initiatives: bool = True,
 ) -> None:
     _build_excel_workbook_runner(
         wb,
@@ -1859,7 +1861,13 @@ def _build_excel_workbook(
             build_supply_chain=_build_supply_chain,
             build_security_debt=_build_security_debt,
             build_campaigns=_build_campaigns,
-            build_initiative_tracker=_build_initiative_tracker,
+            build_initiative_tracker=(
+                _build_initiative_tracker
+                if local_initiatives
+                else lambda workbook, report: _build_initiative_tracker(
+                    workbook, report, initiatives=[]
+                )
+            ),
             build_writeback_audit=_build_writeback_audit,
             build_governance_controls=_build_governance_controls,
             build_governance_audit=_build_governance_audit,

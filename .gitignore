@@ -57,3 +57,18 @@ build/
 
 # Clone-local uv toolchain (see README Prerequisites)
 .uv-tool/
+
+# Keys and signing files never belong in Git
+.env.*
+!.env.example
+*.pem
+*.p12
+*.p8
+*.key
+id_ed25519
+*.mobileprovision
+
+# Local settings and a local catalog can name private repositories
+/audit-config.yaml
+/config/portfolio-catalog.local.yaml
+/tools/printed-commands/*.[pP][rR][iI][vV][aA][tT][eE]*

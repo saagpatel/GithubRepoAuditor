@@ -37,6 +37,10 @@ undo_dismiss = _si_mod.undo_dismiss
 # Relative, so "active" fixtures never age past the 365-day staleness window.
 _RECENT_ACTIVITY = (date.today() - timedelta(days=30)).isoformat()
 
+# Relative, because accept_suggestion refuses a deadline that has passed.
+_FUTURE_DEADLINE = (date.today() + timedelta(days=60)).isoformat()
+_LATER_DEADLINE = (date.today() + timedelta(days=90)).isoformat()
+
 
 def _fresh_cache_ts() -> str:
     return f"{date.today().isoformat()}T00:00:00+00:00"
@@ -192,10 +196,11 @@ class TestNarrowCandidates:
     def test_target_tier_too_far_skipped(self):
         """A Bronze repo with max_missing=1 should be skipped if it needs >1 requirement."""
         repo = _bronze_repo("BronzeB")
-        result = narrow_candidates([repo], max_missing=1)
-        # Bronze repos typically need multiple requirements for Silver; at max_missing=1 many skip
-        # At least verify no crash; may or may not return entries depending on actual gap
-        assert isinstance(result, list)
+        [(_, _, gap)] = narrow_candidates([repo], max_missing=10)
+        missing = len(gap.missing_requirements)
+        assert missing > 1
+        assert narrow_candidates([repo], max_missing=1) == []
+        assert len(narrow_candidates([repo], max_missing=missing)) == 1
 
     def test_already_qualifying_repo_skipped(self):
         """If a repo already qualifies for target, missing_requirements is empty → skip."""
@@ -258,9 +263,10 @@ class TestBuildSuggestPrompt:
         assert "rationale" in prompt
 
     def test_empty_candidates_produces_prompt(self):
-        """build_suggest_prompt with empty list should not crash."""
+        """Without candidates the prompt still carries the instructions."""
         prompt = build_suggest_prompt([])
-        assert isinstance(prompt, str)
+        assert "Return ONLY the JSON array" in prompt
+        assert "repo_name:" not in prompt
 
 
 # ── parse_suggest_response ────────────────────────────────────────────────────
@@ -808,13 +814,13 @@ class TestAcceptSuggestion:
                 repo_name="Wavelength",
                 projects=projects,
                 output_dir=tmp_path,
-                deadline="2026-12-31",
+                deadline=_FUTURE_DEADLINE,
                 target_tier=2,
             )
 
         assert initiative.repo_name == "Wavelength"
         assert initiative.target_tier == 2
-        assert initiative.deadline == "2026-12-31"
+        assert initiative.deadline == _FUTURE_DEADLINE
         assert initiative.closed_at is None
 
         # Verify it was persisted
@@ -860,20 +866,20 @@ class TestAcceptSuggestion:
                 repo_name="DupRepo",
                 projects=projects,
                 output_dir=tmp_path,
-                deadline="2026-12-31",
+                deadline=_FUTURE_DEADLINE,
             )
             second = accept_suggestion(
                 repo_name="DupRepo",
                 projects=projects,
                 output_dir=tmp_path,
-                deadline="2027-01-15",
+                deadline=_LATER_DEADLINE,
             )
 
-        assert second.deadline == "2027-01-15"
+        assert second.deadline == _LATER_DEADLINE
         data = json.loads((tmp_path / "initiatives.json").read_text())
         matching = [i for i in data["initiatives"] if i["repo_name"] == "DupRepo"]
         assert len(matching) == 1
-        assert matching[0]["deadline"] == "2027-01-15"
+        assert matching[0]["deadline"] == _LATER_DEADLINE
 
     def test_override_target_tier_via_re_accept(self, tmp_path):
         """Re-accepting with a different target_tier updates the entry."""
@@ -888,7 +894,7 @@ class TestAcceptSuggestion:
                 repo_name="TierSwap",
                 projects=projects,
                 output_dir=tmp_path,
-                deadline="2026-12-31",
+                deadline=_FUTURE_DEADLINE,
                 target_tier=2,
             )
             # Re-accept with target_tier=3 if current allows it
@@ -900,7 +906,7 @@ class TestAcceptSuggestion:
                     repo_name="TierSwap",
                     projects=projects,
                     output_dir=tmp_path,
-                    deadline="2026-12-31",
+                    deadline=_FUTURE_DEADLINE,
                     target_tier=3,
                 )
                 assert second.target_tier == 3
@@ -912,7 +918,7 @@ class TestAcceptSuggestion:
                 repo_name="NonExistent",
                 projects=[_near_silver_repo("OtherRepo")],
                 output_dir=tmp_path,
-                deadline="2026-12-31",
+                deadline=_FUTURE_DEADLINE,
             )
 
     def test_no_git_repo_raises_value_error(self, tmp_path):
@@ -923,7 +929,7 @@ class TestAcceptSuggestion:
                 repo_name="NoGit",
                 projects=[no_git],
                 output_dir=tmp_path,
-                deadline="2026-12-31",
+                deadline=_FUTURE_DEADLINE,
             )
 
     def test_platinum_repo_raises_value_error(self, tmp_path):
@@ -938,7 +944,7 @@ class TestAcceptSuggestion:
                 repo_name="MaxedOut",
                 projects=[repo],
                 output_dir=tmp_path,
-                deadline="2026-12-31",
+                deadline=_FUTURE_DEADLINE,
             )
 
     def test_target_tier_not_greater_than_current_raises(self, tmp_path):
@@ -952,7 +958,7 @@ class TestAcceptSuggestion:
                 repo_name="LowTarget",
                 projects=[project],
                 output_dir=tmp_path,
-                deadline="2026-12-31",
+                deadline=_FUTURE_DEADLINE,
                 target_tier=current,
             )
 
@@ -964,7 +970,7 @@ class TestAcceptSuggestion:
                 repo_name="TierFive",
                 projects=[project],
                 output_dir=tmp_path,
-                deadline="2026-12-31",
+                deadline=_FUTURE_DEADLINE,
                 target_tier=5,
             )
 
@@ -1026,7 +1032,7 @@ class TestCLIAcceptSuggestion:
         args = argparse.Namespace(
             output_dir=str(tmp_path),
             accept_suggestion="Wavelength",
-            deadline="2026-12-31",
+            deadline=_FUTURE_DEADLINE,
             target_tier=2,
         )
 
@@ -1054,7 +1060,7 @@ class TestCLIAcceptSuggestion:
         args = argparse.Namespace(
             output_dir=str(tmp_path),
             accept_suggestion="NonExistentRepo",
-            deadline="2026-12-31",
+            deadline=_FUTURE_DEADLINE,
             target_tier=None,
         )
 
@@ -1079,7 +1085,7 @@ class TestCLIAcceptSuggestion:
         args = argparse.Namespace(
             output_dir=str(tmp_path),
             accept_suggestion="OverrideRepo",
-            deadline="2026-12-31",
+            deadline=_FUTURE_DEADLINE,
             target_tier=2,
         )
 
@@ -1093,7 +1099,7 @@ class TestCLIAcceptSuggestion:
 
         data = json.loads((tmp_path / "initiatives.json").read_text())
         entry = next(i for i in data["initiatives"] if i["repo_name"] == "OverrideRepo")
-        assert entry["deadline"] == "2026-12-31"
+        assert entry["deadline"] == _FUTURE_DEADLINE
         assert entry["target_tier"] == 2
 
     def test_parser_accept_suggestion_flag_registered(self):
@@ -1863,10 +1869,10 @@ class TestGenerateSuggestionsDismissIntegration:
     def test_no_output_dir_no_dismissed_filtering(self):
         """Without output_dir, dismissed file is not consulted."""
         repos = [self._bronze_repo("AnyRepo")]
-        # Should not raise even if no output_dir
-        suggestions, _ = generate_suggestions(repos, force_deterministic=True)
-        # No assertion on names — just ensure it runs cleanly
-        assert isinstance(suggestions, list)
+        with patch.object(_si_mod, "load_dismissed") as mock_load:
+            suggestions, _ = generate_suggestions(repos, force_deterministic=True)
+        mock_load.assert_not_called()
+        assert [s.repo_name for s in suggestions] == ["AnyRepo"]
 
 
 # ── Arc G Sprint 11.4 — CLI dismiss tests ────────────────────────────────────

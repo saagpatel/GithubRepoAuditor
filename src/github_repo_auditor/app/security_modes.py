@@ -7,6 +7,7 @@ from typing import Any
 
 from github_repo_auditor.cli_output import print_info
 from github_repo_auditor.portfolio_security_gate import build_security_gate_report
+from github_repo_auditor.portfolio_truth_status import ghas_alerts_files
 from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
 from github_repo_auditor.security_burndown import (
     build_security_burndown,
@@ -176,13 +177,10 @@ def run_security_burndown_mode(args: Any) -> None:
     """Dispatch for `audit security-burndown <username>`."""
     output_dir = Path(args.output_dir)
     username = args.username
-    ghas_files = sorted(
-        output_dir.glob(f"ghas-alerts-{username}-*.json"),
-        key=lambda p: p.stat().st_mtime,
-    )
+    ghas_files = ghas_alerts_files(output_dir=output_dir, username=username)
     if not ghas_files:
         print_info(
-            f"No ghas-alerts-{username}-*.json found in {output_dir}. "
+            f"No ghas-alerts-{username}-<date>.json found in {output_dir}. "
             "Run `audit report <username> --ghas-alerts` first."
         )
         raise SystemExit(1)
@@ -197,7 +195,7 @@ def run_security_burndown_mode(args: Any) -> None:
         print_info(f"{ghas_path} is not a name-keyed object — cannot build burndown.")
         raise SystemExit(1)
     has_details = any(
-        isinstance(entry.get("dependabot_details"), list)
+        "dependabot_details" in entry
         for entry in ghas_data.values()
         if isinstance(entry, dict)
     )
@@ -209,14 +207,17 @@ def run_security_burndown_mode(args: Any) -> None:
         )
         raise SystemExit(0)
     report = build_security_burndown(ghas_data)
-    markdown = render_burndown_markdown(report)
+    markdown = render_burndown_markdown(report, source=ghas_path.name)
     print(markdown)
     today = datetime.date.today().isoformat()
     out_path = output_dir / f"security-burndown-{username}-{today}.md"
     out_path.write_text(markdown, encoding="utf-8")
     print_info(f"Burndown written to {out_path}")
     json_path = output_dir / f"security-burndown-{username}-{today}.json"
-    json_path.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+    json_path.write_text(
+        json.dumps({"alerts_file": ghas_path.name, **report.to_dict()}, indent=2),
+        encoding="utf-8",
+    )
     print_info(f"Burndown JSON written to {json_path}")
 
 

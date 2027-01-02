@@ -59,9 +59,9 @@ The public wedge keeps this system deliberately narrow:
 The broader local machine adds other surfaces in private use:
 
 - `bridge-db` for compact cross-agent receipts and state coordination.
-- `personal-ops` for private inbox, planning, approvals, and local operator workflows.
+- A local operator service for private inbox, planning, approvals, and local operator workflows.
 - `notification-hub` for local event routing, review queues, and noise control.
-- `SecondBrain` for private synthesized knowledge and source-grounded lessons.
+- A private knowledge vault for synthesized knowledge and source-grounded lessons.
 - Codex and ChatGPT Pro workflow docs for advisory-only model review.
 
 Those adjacent systems are useful because they prove the operating model under real pressure. They are not required for the public demo.
@@ -76,17 +76,15 @@ The public-safe demo should show the Portfolio Command Center running over fixtu
 4. Trend charts that show whether risk is improving or getting worse.
 5. A weekly digest that gives one headline, one decision, and one next move.
 
-The private local proof package for the 2026-06-07 five-tab demo lives under `docs/demo-proof/2026-06-07/`. It proves the live local demo, but it is not the public publishing package because it may reveal real local portfolio details.
-
-For public sharing, use the fixture-backed package under `docs/demo-proof/public-fixture/`.
+The demo proof package lives under `docs/demo-proof/public-fixture/`. It is built from committed fixture data, so every frame shows synthetic projects.
 
 ## What Stays Private
 
 The product should not expose raw local operating state. These surfaces are private by design:
 
 - Local Codex sessions, memories, reports, hooks, secrets, config, and SQLite state.
-- Gmail, Calendar, Drive, task, approval, and daemon state from `personal-ops`.
-- Raw SecondBrain captures, conversation exports, vault history, and private notes.
+- Gmail, Calendar, Drive, task, approval, and daemon state from the local operator service.
+- Raw knowledge captures, conversation exports, vault history, and private notes.
 - Real Notion databases, project rows, tokens, API traces, and live write receipts.
 - `bridge-db` live SQLite contents, handoffs, snapshots, receipts, recall logs, and activity rows.
 - `notification-hub` events, Slack routing, local queue state, and review logs.
@@ -125,5 +123,4 @@ The first wedge is Portfolio Command Center:
 - [90-second demo plan](DEMO-PLAN.md)
 - [Fixture demo source](fixtures/demo/sample-report.json)
 - [Public fixture proof package](docs/demo-proof/public-fixture/README.md)
-- [Private local demo proof package](docs/demo-proof/2026-06-07/README.md)
 - [Portfolio Command Center](../PortfolioCommandCenter/README.md)

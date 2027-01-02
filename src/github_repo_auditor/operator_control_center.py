@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +14,6 @@ from github_repo_auditor.operator_acknowledgments import (
 from github_repo_auditor.operator_effectiveness import (
     build_operator_effectiveness_bundle,
 )
-from github_repo_auditor.portfolio_truth_types import truth_latest_path
 from github_repo_auditor.recurring_review import build_review_bundle
 from github_repo_auditor.warehouse import (
     load_operator_calibration_history,
@@ -230,7 +228,6 @@ def build_operator_snapshot(
     campaign_summary = report_data.get("campaign_summary") or {}
     writeback_preview = report_data.get("writeback_preview") or {}
     rollback_preview = report_data.get("rollback_preview") or {}
-    cleared_security_repos = _latest_truth_cleared_security_repos(output_dir)
 
     for check in preflight.get("checks") or []:
         status = check.get("status", check.get("severity", "warning"))
@@ -317,10 +314,9 @@ def build_operator_snapshot(
             )
         )
 
+    # A separate truth snapshot cannot clear a warning from this report.
     for change in report_data.get("material_changes") or []:
         if change.get("severity", 0.0) < 0.8:
-            continue
-        if _is_cleared_security_posture_item(change, cleared_security_repos):
             continue
         queue.append(
             _queue_item(
@@ -342,8 +338,6 @@ def build_operator_snapshot(
         )
 
     for target in review_targets:
-        if _is_cleared_security_posture_item(target, cleared_security_repos):
-            continue
         recommended = target.get("recommended_next_step", "")
         safe_to_defer = "safe to defer" in recommended.lower()
         lane = "deferred" if safe_to_defer else "ready"
@@ -468,30 +462,22 @@ def build_operator_snapshot(
         # GHAS critical counts → Blocked (any critical Dependabot, CodeQL, or open Secret scanning)
         ghas_entry = ghas_lookup.get(repo_name, {})
         if ghas_entry:
-            dep_critical = ghas_entry.get("dependabot", {}).get("critical", 0) or 0
-            cs_critical = ghas_entry.get("code_scanning", {}).get("critical", 0) or 0
-            ss_open = ghas_entry.get("secret_scanning", {}).get("open", 0) or 0
-            if (
-                (
-                    ghas_entry.get("dependabot", {}).get("available")
-                    and dep_critical >= 1
-                )
-                or (
-                    ghas_entry.get("code_scanning", {}).get("available")
-                    and cs_critical >= 1
-                )
-                or (
-                    ghas_entry.get("secret_scanning", {}).get("available")
-                    and ss_open >= 1
-                )
+            found: list[str] = []
+            unread: list[str] = []
+            for category, key, label, suffix in (
+                ("dependabot", "critical", "Dependabot", "Dependabot critical"),
+                ("code_scanning", "critical", "CodeQL", "CodeQL critical"),
+                ("secret_scanning", "open", "secret scanning", "secret-scanning open"),
             ):
-                parts = []
-                if dep_critical:
-                    parts.append(f"{dep_critical} Dependabot critical")
-                if cs_critical:
-                    parts.append(f"{cs_critical} CodeQL critical")
-                if ss_open:
-                    parts.append(f"{ss_open} secret-scanning open")
+                counts = ghas_entry.get(category, {})
+                if not counts.get("available"):
+                    unread.append(label)
+                elif counts.get(key):
+                    found.append(f"{counts[key]} {suffix}")
+            if found:
+                summary = f"Open security alerts: {', '.join(found)}."
+                if unread:
+                    summary += f" Unknown (not read): {', '.join(unread)}."
                 queue.append(
                     _queue_item(
                         item_id=f"arc-f:ghas-critical:{repo_name}",
@@ -500,7 +486,7 @@ def build_operator_snapshot(
                         priority=88,
                         repo=repo_name,
                         title=f"{repo_name}: critical GHAS alerts",
-                        summary=f"Open security alerts: {', '.join(parts)}.",
+                        summary=summary,
                         recommended_action="Resolve or dismiss critical GHAS alerts before shipping.",
                         source_run_id=review_summary.get("source_run_id", ""),
                         age_reference=age_reference,
@@ -951,69 +937,6 @@ def _queue_item(
         "age_days": age_days,
         "links": links,
     }
-
-
-def _latest_truth_cleared_security_repos(output_dir: Path) -> set[str]:
-    """Repos whose latest scanned truth overlay has no open high-severity security risk."""
-    truth_path = truth_latest_path(output_dir)
-    if not truth_path.is_file():
-        return set()
-    try:
-        truth = json.loads(truth_path.read_text())
-    except Exception:
-        return set()
-    repos: set[str] = set()
-    for project in truth.get("projects") or []:
-        if not isinstance(project, dict):
-            continue
-        security = project.get("security") or {}
-        if not security.get("alerts_available"):
-            continue
-        if any(
-            int(security.get(key) or 0) > 0
-            for key in (
-                "dependabot_critical",
-                "dependabot_high",
-                "code_scanning_critical",
-                "code_scanning_high",
-                "secret_scanning_open",
-            )
-        ):
-            continue
-        identity = project.get("identity") or {}
-        for name in (
-            identity.get("display_name"),
-            identity.get("project_key"),
-            str(identity.get("repo_full_name") or "").rsplit("/", 1)[-1],
-        ):
-            if name:
-                repos.add(str(name))
-    return repos
-
-
-def _is_cleared_security_posture_item(
-    item: dict, cleared_security_repos: set[str]
-) -> bool:
-    repo = str(item.get("repo_name") or item.get("repo") or "")
-    if not repo or repo not in cleared_security_repos:
-        return False
-    details = item.get("details") or {}
-    text = " ".join(
-        str(value or "")
-        for value in (
-            item.get("change_type"),
-            item.get("title"),
-            item.get("summary"),
-            item.get("reason"),
-            item.get("recommended_next_step"),
-            details.get("lens") if isinstance(details, dict) else "",
-        )
-    ).lower()
-    return (
-        "security-change" in text
-        or "security_posture" in text
-        or "security posture" in text
-    )
 
 
 def _normalize_review_summary(summary: dict) -> dict:

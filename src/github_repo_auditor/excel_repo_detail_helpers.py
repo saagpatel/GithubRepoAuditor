@@ -11,6 +11,8 @@ from github_repo_auditor.excel_detail_helpers import (
     set_internal_hyperlink,
 )
 
+from github_repo_auditor.excel_formula_safety import set_workbook_formula
+
 REPO_DETAIL_DIMENSION_HEADERS = ["Rank", "Dimension", "Score", "Summary"]
 
 
@@ -173,7 +175,9 @@ def write_repo_detail_summary_rows(
             row=item["row"], column=item["label_col"], value=item["label"]
         ).font = subheader_font
         style_data_cell(
-            ws.cell(row=item["row"], column=item["value_col"], value=item["formula"]),
+            set_workbook_formula(
+                ws.cell(row=item["row"], column=item["value_col"]), item["formula"]
+            ),
             "left",
         )
 
@@ -192,7 +196,10 @@ def write_repo_detail_labeled_rows(
             row=row, column=value_column - 1, value=item["label"]
         ).font = subheader_font
         style_data_cell(
-            ws.cell(row=row, column=value_column, value=item["formula"]), "left"
+            set_workbook_formula(
+                ws.cell(row=row, column=value_column), item["formula"]
+            ),
+            "left",
         )
 
 
@@ -210,9 +217,9 @@ def write_repo_detail_dimension_table(
     for item in rows:
         row = item["row"]
         ws.cell(row=row, column=1, value=item["rank"])
-        ws.cell(row=row, column=2, value=item["dimension_formula"])
-        ws.cell(row=row, column=3, value=item["score_formula"])
-        ws.cell(row=row, column=4, value=item["summary_formula"])
+        set_workbook_formula(ws.cell(row=row, column=2), item["dimension_formula"])
+        set_workbook_formula(ws.cell(row=row, column=3), item["score_formula"])
+        set_workbook_formula(ws.cell(row=row, column=4), item["summary_formula"])
         for col in range(1, len(REPO_DETAIL_DIMENSION_HEADERS) + 1):
             style_data_cell(
                 ws.cell(row=row, column=col), "center" if col in {1, 3} else "left"
@@ -437,10 +444,9 @@ def populate_repo_detail_handoff_section(ws, style_data_cell, subheader_font) ->
         row = 25 + offset
         ws.cell(row=row, column=6, value=label).font = subheader_font
         style_data_cell(
-            ws.cell(
-                row=row,
-                column=7,
-                value=repo_detail_lookup_formula(column_index, fallback),
+            set_workbook_formula(
+                ws.cell(row=row, column=7),
+                repo_detail_lookup_formula(column_index, fallback),
             ),
             "left",
         )
@@ -508,6 +514,7 @@ def build_repo_detail_sheet(
     ws["A4"] = "Select Repo"
     ws["A4"].font = subheader_font
     ws["B4"] = default_repo
+    ws["B4"].data_type = "s"
     if content["validation_formula"]:
         dv = DataValidation(
             type="list",
@@ -520,8 +527,9 @@ def build_repo_detail_sheet(
         ws.add_data_validation(dv)
     ws["D4"] = "GitHub"
     ws["D4"].font = subheader_font
-    ws["E4"] = (
-        '=IFERROR(IF(VLOOKUP($B$4,Data_RepoDetail!$A:$BZ,2,FALSE)="","Repo URL unavailable",HYPERLINK(VLOOKUP($B$4,Data_RepoDetail!$A:$BZ,2,FALSE),"Open Repo")),"Repo URL unavailable")'
+    set_workbook_formula(
+        ws["E4"],
+        '=IFERROR(IF(VLOOKUP($B$4,Data_RepoDetail!$A:$BZ,2,FALSE)="","Repo URL unavailable",HYPERLINK(VLOOKUP($B$4,Data_RepoDetail!$A:$BZ,2,FALSE),"Open Repo")),"Repo URL unavailable")',
     )
     ws["E4"].font = Font("Calibri", 10, bold=True, color=teal, underline="single")
 
@@ -535,7 +543,7 @@ def build_repo_detail_sheet(
     ws["A11"] = "Description"
     ws["A11"].font = subheader_font
     ws.merge_cells("B11:H11")
-    ws["B11"] = content["description_formula"]
+    set_workbook_formula(ws["B11"], content["description_formula"])
     ws["B11"].alignment = wrap_alignment
 
     ws["A13"] = "Current State"
@@ -605,10 +613,9 @@ def build_repo_detail_sheet(
         row = 34 + row_offset
         ws.cell(row=row, column=1, value=label).font = subheader_font
         style_data_cell(
-            ws.cell(
-                row=row,
-                column=2,
-                value=repo_detail_lookup_formula(col_idx, fallback, allow_blank=True),
+            set_workbook_formula(
+                ws.cell(row=row, column=2),
+                repo_detail_lookup_formula(col_idx, fallback, allow_blank=True),
             ),
             "left",
         )
@@ -618,10 +625,9 @@ def build_repo_detail_sheet(
     ws["A43"].font = section_font
     ws.cell(row=44, column=1, value="Risk Tier").font = subheader_font
     style_data_cell(
-        ws.cell(
-            row=44,
-            column=2,
-            value=repo_detail_lookup_formula(79, "—", allow_blank=True),
+        set_workbook_formula(
+            ws.cell(row=44, column=2),
+            repo_detail_lookup_formula(79, "—", allow_blank=True),
         ),
         "left",
     )

@@ -585,6 +585,14 @@ def _build_report_subparser(subparsers: argparse._SubParsersAction) -> None:  # 
         ),
     )
     p.add_argument(
+        "--portfolio-truth-no-notion",
+        action="store_true",
+        help=(
+            "Build and publish portfolio truth without any Notion context: none is "
+            "read, fetched or carried forward from an earlier publication"
+        ),
+    )
+    p.add_argument(
         "--portfolio-truth-allow-empty-notion",
         action="store_true",
         help=(
@@ -910,6 +918,14 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Refuse a legacy-shaped security receipt that carries no cohort "
             "transition block; selects bounded cohort-transition mode"
+        ),
+    )
+    parser.add_argument(
+        "--portfolio-truth-no-notion",
+        action="store_true",
+        help=(
+            "Build and publish portfolio truth without any Notion context: none is "
+            "read, fetched or carried forward from an earlier publication"
         ),
     )
     parser.add_argument(

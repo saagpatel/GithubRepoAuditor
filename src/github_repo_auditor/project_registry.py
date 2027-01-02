@@ -11,19 +11,94 @@ secondary natural key. A normalization function bridges the majority of
 spelling differences; a small curated override table (see
 ``config/project-registry-overrides.json``) handles the cases where even
 normalization diverges, plus supplementary entries for operator-OS projects
-the auditor does not track (e.g. ``personal-ops``).
+the auditor does not track.
 
 Every external source is optional: a missing bridge-db / Notion snapshot /
-memory dir degrades to reduced coverage rather than failing the run.
+memory dir degrades to reduced coverage rather than failing the run. Each source
+is judged once, where it is read (``SourceRead``): read completely, read in
+part, not read, or not asked. The registry publishes that under ``sources``, and
+``warnings`` is derived from it and from nothing else, so an empty bucket is
+never taken for "nothing there" unless every source behind it was read whole.
 """
 
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+from github_repo_auditor.private_identity import (
+    IdentityError,
+    binding_form,
+    has_supp_prefix,
+    private_identity,
+)
+from github_repo_auditor.strict_json import load_unique_json
+
+logger = logging.getLogger(__name__)
+
+COMPLETE = "read completely"
+IN_PART = "read in part"
+NOT_READ = "not read"
+NOT_ASKED = "not asked"
+
+# The registry buckets each source fills. Settings say where the others are, so
+# every bucket depends on them.
+_NOTION_COUNTS = (
+    "unmatched.notion_local",
+    "unmatched.notion_local_ambiguous",
+    "projection_only.notion_local",
+)
+_FEEDS: dict[str, tuple[str, ...]] = {
+    "settings": ("unmatched.bridge", "unmatched.memory", *_NOTION_COUNTS),
+    "bridge_db": ("unmatched.bridge",),
+    "memory_dir": ("unmatched.memory",),
+    "notion_snapshot": _NOTION_COUNTS,
+    # Fills a field of each entry, not a bucket.
+    "notion_scoring": (),
+}
+
+
+# What a warning calls each source. A warning never carries a path.
+_NAMES = {
+    "settings": "the registry settings",
+    "bridge_db": "the bridge store",
+    "memory_dir": "the memory folder",
+    "notion_snapshot": "the Notion snapshot",
+    "notion_scoring": "the Notion scoring pages",
+}
+
+# The settings key of each source whose location the file can name.
+_LOCATED = {
+    "bridge_db": "bridge_db",
+    "memory_dir": "memory_dir",
+    "notion_snapshot": "notion_snapshot",
+    "scoring_data_source_id": "notion_scoring",
+}
+
+
+@dataclass(frozen=True)
+class SourceRead:
+    """What one source gave, decided once by the code that read it."""
+
+    state: str = NOT_ASKED
+    value: Any = None
+    path: Path | None = None
+    reason: str = ""
+    error: Exception | None = None
+    # Settings only. ``places`` holds each location the file names: what it
+    # resolves to, or ``None`` when it cannot be used. ``absent`` means there is
+    # no settings file at all.
+    places: dict[str, Any] | None = None
+    absent: bool = False
+
 
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
 # when the static page-id map stopped feeding the registry. A reader gating on
@@ -40,16 +115,11 @@ IDENTITY_ALIAS_MAP: dict[str, str] = {
     "OPERANT": "saagpatel/operant",
     "CryptForge": "saagpatel/CryptForge",
     "Fun:GamePrjs/ CryptForge": "saagpatel/CryptForge",
-    "Devil-s-Advocate": "saagpatel/devils-advocate",
-    "devils-advocate": "saagpatel/devils-advocate",
     "GithubRepoAuditor": "saagpatel/GithubRepoAuditor",
     "github-repo-auditor": "saagpatel/GithubRepoAuditor",
     "MCPAudit": "saagpatel/MCPAudit",
-    "mcpaudit-web": "saagpatel/MCPAudit",
     "Notion": "saagpatel/Notion",
     "notion_os": "saagpatel/Notion",
-    "fable-outputs": "saagpatel/fable-outputs",
-    "fable-second-sprint": "saagpatel/fable-second-sprint",
     "portfolio-mcp": "saagpatel/portfolio-mcp",
     "mcp-trust": "saagpatel/mcp-trust",
     "agent-bridge": "saagpatel/agent-bridge",
@@ -57,21 +127,16 @@ IDENTITY_ALIAS_MAP: dict[str, str] = {
     "cost-tracker": "saagpatel/cost-tracker",
     "notification-hub": "saagpatel/notification-hub",
     "portfolio-code-health": "saagpatel/portfolio-code-health",
-    "portfolio-index": "saagpatel/portfolio-index",
     "AIWorkFlow": "saagpatel/AIWorkFlow",
-    "ApplyKit": "saagpatel/ApplyKit",
     "Signal & Noise": "saagpatel/SignalAndNoise",
     "Signal---Noise": "saagpatel/SignalAndNoise",
     # 2026-07-07 Lane C identity-migration drift: genuine project dialects
-    # (operant lab/run activity, a session-scoped portfolio-index variant, the
-    # public-repo alias, an evals sub-run, and the repo-style spelling of the
-    # repo-less personal-ops). Noise (tmp dirs, prompt fragments, ephemeral run
-    # ids) is deliberately excluded and tracked as emitter hygiene.
+    # (operant lab/run activity, the public-repo alias, and the repo-style
+    # spelling of a repo-less project). Noise (tmp dirs, prompt fragments,
+    # ephemeral run ids) is deliberately excluded and tracked as emitter hygiene.
     "o2-fable-runpack": "saagpatel/operant",
     "operant-public-lab-runs": "saagpatel/operant",
-    "portfolio-index-session24": "saagpatel/portfolio-index",
     "GithubRepoAuditor-public": "saagpatel/GithubRepoAuditor",
-    "evals-agent-eval": "saagpatel/evals",
     "saagpatel/personal-ops": "supp:personal-ops",
 }
 
@@ -160,9 +225,9 @@ DEFAULT_NOTION_TRUTH_SHADOW_ROWS: dict[str, str] = {
 }
 
 # Operator-machine source locations (overridable via the "sources" block of
-# config/project-registry-overrides.json). Every source is optional.
+# config/project-registry-overrides.json). Every source is optional. The bridge_db
+# store is retired and has no default; set it there to read an old copy.
 DEFAULT_SOURCES: dict[str, str] = {
-    "bridge_db": "~/.local/share/bridge-db/bridge.db",
     "notion_snapshot": "~/.local/share/notion-os/project-snapshot.json",
     "memory_dir": "~/.claude/projects/-Users-d/memory",
     "scoring_data_source_id": "35e04e4d-bcd8-45c0-b783-238edef210f7",
@@ -201,9 +266,66 @@ def supp_key_for(project_key: str | None) -> str | None:
     """
     if not project_key:
         return None
-    if project_key.startswith("supp:"):
-        return project_key
+    if has_supp_prefix(project_key):
+        return "supp:" + project_key.strip()[5:]
     return f"supp:{project_key}"
+
+
+def _read_settings(config_path: Path | None) -> SourceRead:
+    """The one read of the settings file; its value is the parsed object or ``{}``."""
+    if config_path is None:
+        return SourceRead(value={})
+    # A file that is there and cannot be honoured names no usable place, and no
+    # built-in one is read instead.
+    nowhere = dict.fromkeys(_LOCATED)
+
+    def not_read(reason: str, error: Exception) -> SourceRead:
+        return SourceRead(NOT_READ, {}, config_path, reason, error, places=nowhere)
+
+    try:
+        # lstat, so that a link that leads nowhere is still there.
+        config_path.lstat()
+    except FileNotFoundError:
+        return SourceRead(NOT_READ, {}, config_path, "not there", absent=True)
+    except OSError as exc:
+        return not_read("cannot be opened", exc)
+    try:
+        data = load_unique_json(config_path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        return not_read("cannot be opened", exc)
+    except ValueError as exc:
+        return not_read("not valid JSON", exc)
+    if not isinstance(data, dict):
+        return not_read(
+            "not a settings object", ValueError("Settings are not a JSON object.")
+        )
+    sources = data.get("sources", {})
+    # With a "sources" of the wrong shape the policy still holds; no location does.
+    places = (
+        {key: _place(key, sources[key]) for key in _LOCATED if key in sources}
+        if isinstance(sources, dict)
+        else nowhere
+    )
+    return SourceRead(COMPLETE, data, config_path, places=places)
+
+
+# A Notion id as written whole: 32 hex digits, plain or hyphenated.
+_NOTION_ID = re.compile(r"[0-9a-f]{32}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+
+
+def _place(key: str, value: object) -> Path | str | None:
+    """What a written location resolves to, or ``None`` when it cannot be used."""
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        return None
+    try:
+        if key == "scoring_data_source_id":
+            # UUID() alone makes an id out of much else. It is sent in one form.
+            return str(UUID(value)) if _NOTION_ID.fullmatch(value) else None
+        path = Path(value).expanduser()
+        os.fsencode(path)  # a name the file system cannot spell is no place
+        return path
+    except (ValueError, RuntimeError):  # no such name, or no such home folder
+        return None
 
 
 def load_overrides_config(
@@ -217,8 +339,27 @@ def load_overrides_config(
     dict[str, str],
     dict[str, str],
 ]:
-    """Load overrides + supplementary + memory-meta, falling back to defaults."""
-    if config_path is None or not config_path.exists():
+    """Read the public policy only. Private consumers select the full policy once."""
+    return _registry_policy(_read_settings(config_path), None)
+
+
+def _registry_policy(settings, selected):
+    if selected is not None:
+        policy = selected["registry"]
+        return tuple(
+            policy[name]
+            for name in (
+                "overrides",
+                "supplementary",
+                "memory_meta",
+                "notion_projection_policy_schema_version",
+                "notion_title_aliases",
+                "notion_projection_only_rows",
+                "notion_truth_shadow_rows",
+            )
+        )
+
+    if settings.path is None or settings.absent:
         return (
             dict(DEFAULT_OVERRIDES),
             [dict(s) for s in DEFAULT_SUPPLEMENTARY],
@@ -228,7 +369,10 @@ def load_overrides_config(
             dict(DEFAULT_NOTION_PROJECTION_ONLY_ROWS),
             dict(DEFAULT_NOTION_TRUTH_SHADOW_ROWS),
         )
-    data = json.loads(config_path.read_text())
+    # A settings file that is there but unusable still stops the public policy.
+    if settings.error is not None:
+        raise settings.error
+    data = settings.value
     overrides = data.get("overrides", DEFAULT_OVERRIDES)
     supplementary = data.get("supplementary", DEFAULT_SUPPLEMENTARY)
     memory_meta = data.get("memory_meta", DEFAULT_MEMORY_META)
@@ -259,44 +403,80 @@ def load_source_paths(config_path: Path | None) -> dict[str, object]:
 
     Returns a dict with ``bridge_db``/``notion_snapshot``/``memory_dir`` as
     expanded ``Path`` objects and ``scoring_data_source_id`` as a string.
+    ``bridge_db`` is ``None`` unless the config names one. ``settings`` is how
+    the config file was read, for the registry to report. A key that is written
+    down replaces the built-in location even when its value cannot be used:
+    the built-in one is a different place.
     """
-    sources = dict(DEFAULT_SOURCES)
-    if config_path is not None and config_path.exists():
-        try:
-            configured = json.loads(config_path.read_text()).get("sources", {})
-            sources.update({k: v for k, v in configured.items() if v})
-        except (json.JSONDecodeError, OSError):
-            # Optional source overrides are best-effort; keep built-in defaults.
-            pass
-    return {
-        "bridge_db": Path(sources["bridge_db"]).expanduser(),
-        "notion_snapshot": Path(sources["notion_snapshot"]).expanduser(),
-        "memory_dir": Path(sources["memory_dir"]).expanduser(),
-        "scoring_data_source_id": sources.get("scoring_data_source_id"),
+    settings = _read_settings(config_path)
+    named = settings.places or {}
+    places: dict[str, object] = {
+        key: value if key == "scoring_data_source_id" else Path(value).expanduser()
+        for key, value in DEFAULT_SOURCES.items()
+        if value and key not in named
     }
+    places.update(named)
+    return {**{key: places.get(key) for key in _LOCATED}, "settings": settings}
 
 
-def _read_bridge_names(bridge_db_path: Path | None) -> list[str]:
-    if bridge_db_path is None or not bridge_db_path.exists():
+def _shown(path: Path) -> str:
+    """The path as written into the registry, without the home directory name."""
+    home = os.path.expanduser("~")
+    text = str(path)
+    return "~" + text[len(home) :] if text.startswith(home + os.sep) else text
+
+
+def _note(
+    reads: dict[str, SourceRead] | None,
+    source: str,
+    state: str,
+    path: Path | None,
+    reason: str = "",
+) -> None:
+    if reads is not None:
+        reads[source] = SourceRead(state, path=path, reason=reason)
+
+
+def _why(error: Exception) -> str:
+    if isinstance(error, FileNotFoundError):
+        return "not there"
+    unopened = isinstance(error, (OSError, UnicodeEncodeError))
+    return "cannot be opened" if unopened else "not valid JSON"
+
+
+def _read_bridge_names(
+    bridge_db_path: Path | None,
+    reads: dict[str, SourceRead] | None = None,
+) -> list[str]:
+    if bridge_db_path is None:
         return []
     try:
-        uri = f"file:{bridge_db_path}?mode=ro"
+        bridge_db_path.stat()  # "not there" and "not a store" are different answers
+        # as_uri() escapes #, ? and %, which SQLite would read as URI syntax.
+        uri = f"{bridge_db_path.absolute().as_uri()}?mode=ro"
         with sqlite3.connect(uri, uri=True) as conn:
             rows = conn.execute(
                 "SELECT DISTINCT project_name FROM activity_log "
                 "UNION SELECT DISTINCT project_name FROM pending_handoffs"
             ).fetchall()
-        return [r[0] for r in rows if r[0]]
-    except sqlite3.Error:
+    except (OSError, UnicodeError, sqlite3.Error) as exc:
+        why = "not a readable store" if isinstance(exc, sqlite3.Error) else _why(exc)
+        _note(reads, "bridge_db", NOT_READ, bridge_db_path, why)
         return []
+    names = [r[0] for r in rows if isinstance(r[0], str) and r[0].strip()]
+    short = "" if len(names) == len(rows) else "rows without a name"
+    state = IN_PART if short else COMPLETE
+    _note(reads, "bridge_db", state, bridge_db_path, short)
+    return names
 
 
 def _read_notion_projects(
     notion_snapshot_path: Path | None,
     *,
     now: datetime | None = None,
+    reads: dict[str, SourceRead] | None = None,
 ) -> list[tuple[str, str | None]]:
-    """Read ``(title, page_id)`` for every row of the live Notion snapshot.
+    """Read ``(title, page_id)`` for every row of a Notion snapshot that is not expired.
 
     ``page_id`` is ``None`` for a snapshot written before the producer emitted
     the field (schema 2.0.0 is additive, so both shapes are valid) and for any
@@ -309,45 +489,113 @@ def _read_notion_projects(
     attention-authority receipts, freshness, and content digest. A page id is a
     Notion *write* target, so a stale or hand-edited snapshot must not be able to
     redirect one; when verification fails the ids are dropped and the static map
-    stays the only source. Titles keep the unverified read they have always had,
-    because a wrong title costs enrichment rather than a misdirected write.
-    """
-    if notion_snapshot_path is None or not notion_snapshot_path.exists():
-        return []
-    from github_repo_auditor.portfolio_truth_sources import verified_notion_snapshot
+    stays the only source. Titles keep an unverified read, because a wrong title
+    costs enrichment rather than a misdirected write, but a snapshot dated past the
+    freshness window gives no row at all.
 
-    verified = verified_notion_snapshot(notion_snapshot_path, now=now)
+    Only a verified snapshot whose every row has a title counts as read
+    completely. Any other list may be short, and is read in part at best.
+    """
+    if notion_snapshot_path is None:
+        return []
+
+    def not_read(reason: str) -> list[tuple[str, str | None]]:
+        _note(reads, "notion_snapshot", NOT_READ, notion_snapshot_path, reason)
+        return []
+
+    try:
+        notion_snapshot_path.stat()
+    except (OSError, UnicodeError) as exc:
+        return not_read(_why(exc))
+    from github_repo_auditor.portfolio_truth_sources import (
+        notion_snapshot_expired,
+        verified_notion_snapshot,
+    )
+
+    try:
+        verified = verified_notion_snapshot(notion_snapshot_path, now=now)
+    except ValueError:
+        # A file cut inside a character does not decode at all.
+        verified = None
     if verified is not None:
         projects, _ = verified
     else:
         try:
             data = json.loads(notion_snapshot_path.read_text())
-        except (ValueError, OSError):
-            return []
+        except (ValueError, OSError) as exc:
+            return not_read(_why(exc))
         if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
-            return []
+            return not_read("no project list")
+        if notion_snapshot_expired(data, now=now):
+            return not_read(f"dated {str(data.get('generated_at'))[:10]}, too old")
         projects = data["projects"]
     rows: list[tuple[str, str | None]] = []
     for project in projects:
         if not isinstance(project, dict):
             continue
         title = project.get("title")
-        if not title:
+        if not isinstance(title, str) or not title.strip():
             continue
         page_id = project.get("page_id") if verified is not None else None
         page_id = (
             page_id.strip() if isinstance(page_id, str) and page_id.strip() else None
         )
         rows.append((title, page_id))
+    if verified is None:
+        short = "could not be verified as the whole list"
+    elif len(rows) < len(projects):
+        short = "rows without a title"
+    else:
+        short = ""
+    state = IN_PART if short else COMPLETE
+    _note(reads, "notion_snapshot", state, notion_snapshot_path, short)
     return rows
 
 
-def _read_memory_slugs(memory_dir: Path | None) -> list[str]:
-    if memory_dir is None or not memory_dir.exists():
+def _read_memory_slugs(
+    memory_dir: Path | None,
+    reads: dict[str, SourceRead] | None = None,
+) -> list[str]:
+    if memory_dir is None:
         return []
+    try:
+        # listdir, not glob: glob returns nothing for a folder it may not open.
+        names = os.listdir(memory_dir)
+    except (OSError, UnicodeError) as exc:
+        _note(reads, "memory_dir", NOT_READ, memory_dir, _why(exc))
+        return []
+    _note(reads, "memory_dir", COMPLETE, memory_dir)
     return sorted(
-        p.name[len("project_") : -len(".md")] for p in memory_dir.glob("project_*.md")
+        n[len("project_") : -len(".md")]
+        for n in names
+        if n.startswith("project_") and n.endswith(".md")
     )
+
+
+def read_scoring_source(data_source_id: object) -> SourceRead:
+    """The Notion scoring pages, as ``{title: page_id}`` in ``value``."""
+    if not data_source_id:
+        return SourceRead(value={})
+
+    def not_read(reason: str) -> SourceRead:
+        return SourceRead(NOT_READ, {}, reason=reason)
+
+    failed: list[str] = []
+    try:
+        from github_repo_auditor.notion_client import get_notion_token
+
+        token = get_notion_token()
+        if not token:
+            return not_read("no Notion token")
+        pages = fetch_scoring_pageids(str(data_source_id), token, failed)
+    except IdentityError:
+        raise
+    except Exception:
+        return not_read("the request failed")
+    if not failed:
+        return SourceRead(COMPLETE, pages)
+    # Pages that did arrive still bind; the rest are not known.
+    return SourceRead(IN_PART if pages else NOT_READ, pages, reason=failed[0])
 
 
 class _Entry:
@@ -372,11 +620,25 @@ class _Entry:
     )
 
     def __init__(
-        self, identity: dict, lifecycle_state: str | None, source: str, note: str | None
+        self,
+        identity: dict,
+        lifecycle_state: str | None,
+        source: str,
+        note: str | None,
     ):
         self.canonical_key = identity["project_key"]
         self.display_name = identity.get("display_name") or self.canonical_key
         self.repo_full_name = identity.get("repo_full_name") or None
+        if self.repo_full_name and has_supp_prefix(self.repo_full_name):
+            raise IdentityError("Reserved supplementary repository name.")
+        if (
+            source == "auditor"
+            and self.repo_full_name
+            and has_supp_prefix(self.canonical_key)
+        ):
+            raise IdentityError(
+                "A checkout with a repository cannot claim a supplementary key."
+            )
         self.group_key = identity.get("group_key")
         self.lifecycle_state = lifecycle_state
         self.source = source
@@ -384,8 +646,8 @@ class _Entry:
         self.matchset = {
             f
             for f in (
-                normalize(self.display_name),
-                normalize(self.canonical_key),
+                _bare(self.display_name),
+                _bare(self.canonical_key),
                 normalize(_repo_base(self.repo_full_name)),
             )
             if f
@@ -447,6 +709,100 @@ class _Entry:
         return out
 
 
+def _page_identity(value, *, strict):
+    """Canonicalize supported Notion UUIDs without coercing malformed input."""
+    if not isinstance(value, str) or not value.strip():
+        raise IdentityError("Invalid page identifier.")
+    value = value.strip()
+    if re.fullmatch(
+        r"[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value
+    ):
+        return str(UUID(value))
+    if strict:
+        raise IdentityError("Invalid verified page identifier.")
+    return value
+
+
+def _bindings(mapping):
+    result = {}
+    for raw, target in mapping.items():
+        key = binding_form(raw)
+        if result.setdefault(key, target) != target:
+            raise IdentityError("Conflicting registry bindings.")
+    return result
+
+
+def identity_key(value: str) -> str:
+    """Ignore outer padding and ASCII case only. Preserve all non-ASCII code points."""
+    return value.strip().translate(
+        str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+    )
+
+
+def _bare(value):
+    return "" if value and identity_key(value).startswith("supp:") else normalize(value)
+
+
+def is_qualified(name: str | None) -> bool:
+    return bool(
+        isinstance(name, str)
+        and ("/" in name or identity_key(name).startswith("supp:"))
+    )
+
+
+def _bind_supplements(entries, supplementary, overrides, *tables):
+    """Coalesce only an exact checkout. Never give its key to another remote."""
+    by_key = {}
+    by_identity = {}
+    for entry in entries:
+        if entry.canonical_key in by_key:
+            raise IdentityError("Duplicate registry key.")
+        by_key[entry.canonical_key] = entry
+        identity = identity_key((entry.repo_full_name or entry._supp_key()))
+        if identity in by_identity:
+            raise IdentityError("Duplicate registry identity.")
+        by_identity[identity] = entry
+    remaining = []
+    keys = set()
+    identities = set()
+    for row in supplementary:
+        key = row["canonical_key"]
+        remote = identity_key(row.get("repo_full_name") or "")
+        effective = remote or identity_key(supp_key_for(key))
+        if has_supp_prefix(remote) or key in keys or effective in identities:
+            raise IdentityError(
+                "Invalid supplementary repository or duplicate binding."
+            )
+        keys.add(key)
+        identities.add(effective)
+        match = by_identity.get(effective)
+        if key in by_key and (
+            by_key[key] is not match or (not remote and match.repo_full_name)
+        ):
+            raise IdentityError("Conflicting registry identity.")
+        if match is None:
+            remaining.append(row)
+        else:
+            for table in (overrides, *tables):
+                for alias, target in table.items():
+                    if target == key:
+                        table[alias] = match.canonical_key
+            if key != match.canonical_key and (leaf := _bare(key)):
+                match.matchset.add(leaf)
+                match.add_alias("supplementary:" + key)
+            if key != match.canonical_key and is_qualified(key):
+                if (
+                    overrides.setdefault(key, match.canonical_key)
+                    != match.canonical_key
+                ):
+                    raise IdentityError("Conflicting supplementary binding.")
+            display = row.get("display_name") or key
+            if form := _bare(display):
+                match.matchset.add(form)
+            match.add_alias("supplementary:" + display)
+    return remaining
+
+
 def build_project_registry(
     snapshot: dict,
     *,
@@ -462,6 +818,48 @@ def build_project_registry(
     ``snapshot`` is the serialized portfolio-truth (``snapshot.to_dict()``).
     All other sources are optional and degrade gracefully.
     """
+    return _build_registry(
+        snapshot,
+        private_identity(),
+        bridge_db_path=bridge_db_path,
+        notion_snapshot_path=notion_snapshot_path,
+        memory_dir=memory_dir,
+        scoring_pageids=scoring_pageids,
+        overrides_config_path=overrides_config_path,
+        generated_at=generated_at,
+    )
+
+
+def _build_registry(
+    snapshot,
+    selected,
+    *,
+    bridge_db_path,
+    notion_snapshot_path,
+    memory_dir,
+    scoring_pageids,
+    overrides_config_path,
+    generated_at,
+    settings=None,
+    scoring=None,
+    include_notion=False,
+):
+    # The publisher hands in the read its source locations came from, so there is
+    # never a second opinion about the settings file.
+    # A caller that names the places itself passes no read: the file then only
+    # supplies the public policy.
+    located = settings is not None
+    if settings is None:
+        settings = _read_settings(overrides_config_path)
+    if scoring is None and scoring_pageids is not None:
+        scoring = SourceRead(COMPLETE)
+    reads: dict[str, SourceRead] = {
+        "settings": settings,
+        "bridge_db": SourceRead(),
+        "memory_dir": SourceRead(),
+        "notion_snapshot": SourceRead(),
+        "notion_scoring": scoring or SourceRead(),
+    }
     (
         overrides,
         supplementary,
@@ -470,7 +868,7 @@ def build_project_registry(
         notion_title_aliases,
         notion_projection_only_rows,
         notion_truth_shadow_rows,
-    ) = load_overrides_config(overrides_config_path)
+    ) = _registry_policy(settings, selected)
     generated_at = generated_at or datetime.now(timezone.utc)
 
     entries: list[_Entry] = [
@@ -482,10 +880,8 @@ def build_project_registry(
         )
         for p in snapshot.get("projects", [])
     ]
-    existing_keys = {entry.canonical_key for entry in entries}
+    supplementary = _bind_supplements(entries, supplementary, overrides, memory_meta)
     for supp in supplementary:
-        if supp["canonical_key"] in existing_keys:
-            continue
         entries.append(
             _Entry(
                 {
@@ -499,7 +895,6 @@ def build_project_registry(
                 supp.get("note"),
             )
         )
-        existing_keys.add(supp["canonical_key"])
 
     by_key = {e.canonical_key: e for e in entries}
     index: dict[str, _Entry] = {}
@@ -520,11 +915,32 @@ def build_project_registry(
                         "shadowed": entry.canonical_key,
                     }
                 )
-    override_norm = {normalize(raw): key for raw, key in overrides.items()}
-    title_alias_norm = {
-        normalize(raw): target for raw, target in notion_title_aliases.items()
-    }
-    projection_only_norm = {normalize(raw): raw for raw in notion_projection_only_rows}
+
+    def lookup_key(raw):
+        if is_qualified(raw):
+            return identity_key(raw)
+        return normalize(raw)
+
+    for entry in entries:
+        for spelling in (
+            entry.canonical_key,
+            entry.repo_full_name,
+            entry._supp_key(),
+        ):
+            if is_qualified(spelling):
+                qualified = identity_key(spelling)
+                if index.setdefault(qualified, entry) is not entry:
+                    raise IdentityError("Conflicting qualified registry identities.")
+    for raw, target in overrides.items():
+        if (
+            is_qualified(raw)
+            and identity_key(raw) in index
+            and index[identity_key(raw)].canonical_key != target
+        ):
+            raise IdentityError("Conflicting qualified registry override.")
+    override_norm = _bindings(overrides)
+    title_alias_norm = _bindings(notion_title_aliases)
+    projection_only_norm = {lookup_key(raw): raw for raw in notion_projection_only_rows}
 
     # Normalized forms two or more distinct projects share. The index keeps the
     # first and shadows the rest, so an implicit lookup on one of these forms
@@ -534,30 +950,28 @@ def build_project_registry(
     # another project's row. Notion joins therefore refuse these forms outright.
     collision_norms = {collision["normalized_form"] for collision in collisions}
 
-    def resolve_entry_direct(
-        raw: str, *, refuse_ambiguous: bool = False
-    ) -> _Entry | None:
-        norm = normalize(raw)
+    def resolve_entry_direct(raw: str) -> _Entry | None:
+        norm = lookup_key(raw)
         if not norm:
             return None
         if norm in override_norm:
-            target = by_key.get(override_norm[norm])
-            if target is not None:
-                return target
-        if refuse_ambiguous and norm in collision_norms:
+            return by_key.get(override_norm[norm])
+        if norm in collision_norms:
             # An explicit operator override above still binds; only the implicit
             # index lookup is refused, so a collision stays resolvable by decision
             # rather than by entry order.
             return None
         return index.get(norm)
 
-    def resolve_entry(raw: str, *, refuse_ambiguous: bool = False) -> _Entry | None:
-        entry = resolve_entry_direct(raw, refuse_ambiguous=refuse_ambiguous)
+    def resolve_entry(raw: str) -> _Entry | None:
+        entry = resolve_entry_direct(raw)
         if entry is not None:
             return entry
-        alias_target = title_alias_norm.get(normalize(raw))
+        if lookup_key(raw) in override_norm or lookup_key(raw) in collision_norms:
+            return None
+        alias_target = title_alias_norm.get(lookup_key(raw))
         if alias_target:
-            return resolve_entry_direct(alias_target, refuse_ambiguous=refuse_ambiguous)
+            return resolve_entry_direct(alias_target)
         return None
 
     notion_orphans: list[str] = []
@@ -566,22 +980,43 @@ def build_project_registry(
     # The verified live snapshot is the only source of a row's page id. The
     # hand-maintained static map that used to fill the gaps now serves only
     # notion_export's repo-name keyspace and is not read here.
-    for title, page_id in _read_notion_projects(notion_snapshot_path, now=generated_at):
-        entry = resolve_entry(title, refuse_ambiguous=True)
+    page_owners = {}
+    for title, page_id in _read_notion_projects(
+        notion_snapshot_path, now=generated_at, reads=reads
+    ):
+        form = lookup_key(title)
+        if selected is not None and form in projection_only_norm:
+            notion_projection_only.append(
+                {
+                    "title": title,
+                    "reason": notion_projection_only_rows[projection_only_norm[form]],
+                }
+            )
+            continue
+        entry = resolve_entry(title)
         if entry is not None:
-            entry.notion_local_title = title
             if page_id:
-                entry.notion_local_page_id = page_id
+                page_id = _page_identity(page_id, strict=selected is not None)
+                if (
+                    entry.notion_local_page_id not in (None, page_id)
+                    or page_owners.setdefault(page_id, entry) is not entry
+                ):
+                    raise IdentityError("Conflicting verified page bindings.")
+                if not entry.notion_local_page_id or title < entry.notion_local_title:
+                    entry.notion_local_title, entry.notion_local_page_id = (
+                        title,
+                        page_id,
+                    )
+            elif not entry.notion_local_page_id:
+                entry.notion_local_title = min(entry.notion_local_title or title, title)
             entry.add_alias(f"notion:{title}")
-        elif normalize(title) in collision_norms:
+        elif form in collision_norms:
             notion_ambiguous.append(
                 {
                     "title": title,
-                    "normalized_form": normalize(title),
+                    "normalized_form": form,
                     "candidates": sorted(
-                        e.canonical_key
-                        for e in entries
-                        if normalize(title) in e.matchset
+                        e.canonical_key for e in entries if form in e.matchset
                     ),
                     "reason": (
                         "Two or more distinct projects share this normalized form, so no "
@@ -590,14 +1025,12 @@ def build_project_registry(
                     ),
                 }
             )
-        elif normalize(title) in projection_only_norm:
+        elif form in projection_only_norm:
             notion_projection_only.append(
                 {
                     "title": title,
                     "reason": notion_projection_only_rows.get(title)
-                    or notion_projection_only_rows.get(
-                        projection_only_norm[normalize(title)]
-                    )
+                    or notion_projection_only_rows.get(projection_only_norm[form])
                     or "",
                 }
             )
@@ -607,18 +1040,29 @@ def build_project_registry(
     for project_name, page_id in (scoring_pageids or {}).items():
         entry = resolve_entry(project_name)
         if entry is not None:
+            page_id = _page_identity(page_id, strict=selected is not None)
+            if page_owners.setdefault(
+                page_id, entry
+            ) is not entry or entry.notion_scoring_page_id not in (
+                None,
+                page_id,
+            ):
+                raise IdentityError("Conflicting scoring bindings.")
             entry.notion_scoring_page_id = page_id
 
     memory_orphans: list[dict] = []
-    for slug in _read_memory_slugs(memory_dir):
-        if slug in memory_meta:
-            parent = memory_meta[slug]
+    memory_bindings = _bindings(memory_meta) if selected is not None else memory_meta
+    for slug in _read_memory_slugs(memory_dir, reads):
+        memory_key = binding_form(slug) if selected is not None else slug
+        if memory_key in memory_bindings:
+            parent = memory_bindings[memory_key]
             if parent and parent in by_key:
                 by_key[parent].memory_meta.append(f"project_{slug}")
                 continue
-            if not parent:
-                memory_orphans.append({"slug": slug, "kind": "meta-epic-note"})
-                continue
+            memory_orphans.append(
+                {"slug": slug, "kind": "unmatched" if parent else "meta-epic-note"}
+            )
+            continue
         entry = resolve_entry(slug)
         if entry is not None:
             if entry.memory_slug is None:
@@ -630,7 +1074,7 @@ def build_project_registry(
             memory_orphans.append({"slug": slug, "kind": "unmatched"})
 
     bridge_orphans: list[str] = []
-    for name in _read_bridge_names(bridge_db_path):
+    for name in _read_bridge_names(bridge_db_path, reads):
         entry = resolve_entry(name)
         if entry is not None:
             if name not in entry.bridge_names:
@@ -638,6 +1082,11 @@ def build_project_registry(
             entry.add_alias(f"bridge:{name}")
         else:
             bridge_orphans.append(name)
+
+    for key, place in (settings.places or {}).items() if located else ():
+        if place is None:
+            _mark_unusable(reads, key, overrides_config_path, include_notion)
+    coverage = _coverage(reads, located=located, public_policy=selected is None)
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -675,36 +1124,151 @@ def build_project_registry(
                 notion_ambiguous, key=lambda row: str(row["title"])
             ),
         },
+        "sources": coverage["sources"],
         "warnings": {
             "normalized_key_collisions": collisions,
+            "cant_tell": coverage["cant_tell"],
+            "partial_counts": coverage["partial_counts"],
         },
+    }
+
+
+def _mark_unusable(
+    reads: dict[str, SourceRead],
+    key: str,
+    settings_path: Path | None,
+    include_notion: bool,
+) -> None:
+    """A source named in the settings by something unusable was not read."""
+    source = _LOCATED[key]
+    # Notion that was not wanted stays not wanted.
+    if source.startswith("notion_") and not include_notion:
+        return
+    reads[source] = SourceRead(
+        NOT_READ, path=settings_path, reason=f"{key} there cannot be used"
+    )
+
+
+def _coverage(
+    reads: dict[str, SourceRead], *, located: bool, public_policy: bool
+) -> dict[str, Any]:
+    """Everything the registry says about how much it read, from the reads alone."""
+    sources: dict[str, dict[str, str]] = {}
+    cant_tell: list[str] = []
+    partial: set[str] = set()
+    for name, read in reads.items():
+        row = {"state": read.state}
+        if read.path is not None:
+            row["file"] = _shown(read.path)
+        if read.reason:
+            row["reason"] = read.reason
+        sources[name] = row
+        if read.state in (IN_PART, NOT_READ):
+            part = "all of " if read.state == IN_PART else ""
+            cant_tell.append(
+                f"can't tell: could not read {part}{_NAMES[name]} ({read.reason})"
+            )
+            # The settings also hold the public matching rules, which every
+            # bucket depends on, however the places were named.
+            if name != "settings" or located or public_policy:
+                partial.update(_FEEDS[name])
+            # Without its settings the public policy fell back to built-in entries.
+            if name == "settings" and public_policy:
+                partial.add("entry_count")
+    for line in cant_tell:
+        logger.warning("%s", line)
+    return {
+        "sources": sources,
+        "cant_tell": cant_tell,
+        "partial_counts": sorted(partial),
     }
 
 
 def build_index(registry: dict) -> dict:
     """Precompute lookup structures from a built registry for resolve()."""
+    qualified = {}
+
+    def exact(name, entry):
+        if is_qualified(name):
+            key = identity_key(name)
+            if qualified.setdefault(key, entry) is not entry:
+                qualified[key] = None
+
+    titles = registry.get("projection_policy", {}).get("notion_title_aliases", {})
+    _bindings(titles)
+    _bindings(registry.get("resolution_overrides", {}))
+    ambiguous = set()
     norm2entry: dict[str, dict] = {}
     for entry in registry["entries"]:
-        forms = {normalize(entry["display_name"])}
+        if entry.get("repo_full_name") and has_supp_prefix(entry["repo_full_name"]):
+            raise IdentityError("Reserved supplementary repository name.")
+        if (
+            entry.get("source") != "supplementary"
+            and entry.get("repo_full_name")
+            and (has_supp_prefix(entry["canonical_key"]) or entry.get("supp_key"))
+        ):
+            raise IdentityError("Conflicting supplementary checkout identity.")
+        for key in ("canonical_key", "repo_full_name", "supp_key"):
+            exact(entry.get(key), entry)
+        forms = {_bare(entry["display_name"]), _bare(entry["canonical_key"])}
         if entry.get("repo_full_name"):
             forms.add(normalize(_repo_base(entry["repo_full_name"])))
-        if "/" in (entry.get("canonical_key") or ""):
-            forms.add(normalize(entry["canonical_key"]))
+        # Observations from older schema 1.1 writers can reflect a lossy
+        # basename match. Only configured supplements contribute extra forms.
         for alias in entry.get("aliases", []):
-            forms.add(normalize(_strip_alias_prefix(alias)))
+            if alias.startswith("supplementary:"):
+                forms.add(_bare(_strip_alias_prefix(alias)))
         for form in forms:
             if form:
-                norm2entry.setdefault(form, entry)
+                if norm2entry.setdefault(form, entry) is not entry:
+                    ambiguous.add(form)
+    for form in ambiguous:
+        norm2entry.pop(form, None)
     override_norm = {
         normalize(raw): key
         for raw, key in registry.get("resolution_overrides", {}).items()
+        if not is_qualified(raw)
     }
     by_key = {e["canonical_key"]: e for e in registry["entries"]}
-    return {"norm2entry": norm2entry, "override_norm": override_norm, "by_key": by_key}
+    for raw, key in registry.get("resolution_overrides", {}).items():
+        exact(raw, by_key.get(key))
+    direct = norm2entry.copy()
+    exact_direct = qualified.copy()
+    for raw, target in titles.items():
+        if is_qualified(target):
+            entry = exact_direct.get(identity_key(target))
+        else:
+            form = normalize(target)
+            entry = (
+                by_key.get(override_norm[form])
+                if form in override_norm
+                else direct.get(form)
+            )
+        if entry is not None:
+            if is_qualified(raw):
+                if identity_key(raw) not in qualified:
+                    exact(raw, entry)
+            elif normalize(raw) not in ambiguous:
+                norm2entry.setdefault(normalize(raw), entry)
+    return {
+        "qualified": qualified,
+        "norm2entry": norm2entry,
+        "override_norm": override_norm,
+        "by_key": by_key,
+    }
 
 
 def resolve(name: str, index: dict) -> dict | None:
     """Map a free-form project name to its canonical entry, or None."""
+    if is_qualified(name):
+        entry = index["qualified"].get(identity_key(name))
+        if entry is None:
+            return None
+        return {
+            "canonical_key": entry["canonical_key"],
+            "display_name": entry["display_name"],
+            "matched_via": "qualified",
+        }
     norm = normalize(name)
     if not norm:
         return None
@@ -716,6 +1280,7 @@ def resolve(name: str, index: dict) -> dict | None:
                 "display_name": entry["display_name"],
                 "matched_via": "override",
             }
+        return None
     entry = index["norm2entry"].get(norm)
     if entry is not None:
         return {
@@ -726,16 +1291,26 @@ def resolve(name: str, index: dict) -> dict | None:
     return None
 
 
-def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
+def fetch_scoring_pageids(
+    data_source_id: str, token: str, failed: list[str] | None = None
+) -> dict[str, str]:
     """Read Project Name -> page_id from the Notion Project Portfolio DB.
 
     Uses the auditor's Notion client; paginates the data source. Returns an
-    empty dict on any failure so registry generation never hard-depends on it.
+    empty dict on transport failure, and says why in ``failed`` so that the
+    empty dict is not read as "no pages". Conflicting identities abort publication.
     """
     from github_repo_auditor.notion_client import query_notion_collection
 
-    result: dict[str, str] = {}
+    def short(reason: str) -> dict[str, str]:
+        if failed is not None:
+            failed.append(reason)
+        return {}
+
+    rows = []
+    unnamed = False
     cursor: str | None = None
+    seen_cursors = set()
     try:
         while True:
             body = {"page_size": 100}
@@ -743,21 +1318,61 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
                 body["start_cursor"] = cursor
             response = query_notion_collection(data_source_id, token, body=body)
             if response is None or response.status_code != 200:
-                break
+                return short("the answer was not whole")
             payload = response.json()
-            for page in payload.get("results", []):
-                title_prop = page.get("properties", {}).get("Project Name", {})
-                segments = (
-                    title_prop.get("title", []) if isinstance(title_prop, dict) else []
-                )
+            if not isinstance(payload.get("results"), list) or not isinstance(
+                payload.get("has_more"), bool
+            ):
+                return short("the answer was not whole")
+            if "request_status" in payload:
+                request_status = payload["request_status"]
+                if (
+                    not isinstance(request_status, dict)
+                    or request_status.get("type") != "complete"
+                ):
+                    return short("the answer was not whole")
+            for page in payload["results"]:
+                if (
+                    not isinstance(page, dict)
+                    or not isinstance(page.get("id"), str)
+                    or not page["id"].strip()
+                ):
+                    return short("the answer was not whole")
+                title_prop = page.get("properties", {}).get("Project Name")
+                if not isinstance(title_prop, dict) or not isinstance(
+                    title_prop.get("title"), list
+                ):
+                    return short("the answer was not whole")
+                segments = title_prop["title"]
+                if not all(isinstance(seg.get("plain_text"), str) for seg in segments):
+                    return short("the answer was not whole")
                 name = "".join(seg.get("plain_text", "") for seg in segments).strip()
-                if name and page.get("id"):
-                    result[name] = page["id"]
-            if not payload.get("has_more"):
+                if name:
+                    page_id = _page_identity(page["id"], strict=False)
+                    rows.append((name, page_id))
+                else:
+                    unnamed = True
+            if not payload["has_more"]:
+                if payload.get("next_cursor") is not None:
+                    return short("the answer was not whole")
                 break
             cursor = payload.get("next_cursor")
-            if not cursor:
-                break
+            if (
+                not isinstance(cursor, str)
+                or not cursor.strip()
+                or cursor in seen_cursors
+            ):
+                return short("the answer was not whole")
+            seen_cursors.add(cursor)
+    except IdentityError:
+        raise
     except Exception:
-        return result
+        return short("the request failed")
+    # Only complete, structurally valid collections establish ownership.
+    result: dict[str, str] = {}
+    for name, page_id in rows:
+        if result.setdefault(name, page_id) != page_id:
+            raise IdentityError("Conflicting scoring page IDs.")
+    if unnamed and failed is not None:
+        failed.append("pages without a name")
     return result

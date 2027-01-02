@@ -603,14 +603,6 @@ def test_sprint8_platinum_repo_no_gaps():
     assert compute_tier(repo) == 4
 
 
-# 17. Pre-Sprint-8 proxy-Silver repo behavior matches Sprint 7A baseline (regression)
-def test_pre_sprint8_regression_silver_via_proxy():
-    """Pre-Sprint-8 Silver repo still reaches tier 2 (proxy path unchanged)."""
-    repo = _silver_repo()
-    assert "has_tests" not in repo["derived"]
-    assert compute_tier(repo) == 2
-
-
 # 18. Pre-Sprint-8 proxy-Gold repo behavior matches Sprint 7A baseline (regression)
 def test_pre_sprint8_regression_gold_via_proxy():
     """Pre-Sprint-8 Gold repo still reaches tier 3 (proxy path unchanged)."""

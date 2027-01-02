@@ -700,28 +700,36 @@ class TestStreamRoute:
         """Spawn a trivial subprocess and read at least one SSE event."""
         from github_repo_auditor.serve.runner import spawn_run
 
-        # Use python -c "print('hello')" — portable, no shell=True
-        run_id = spawn_run(
-            username="testuser",
-            flags={},
-            output_dir=output_dir,
-        )
-        # Override the session's command to something safe and instant
         from github_repo_auditor.serve import runner as runner_mod
 
+        original_start = runner_mod.RunSession.start
+
+        def start_fixture(session):
+            session.cmd = (
+                sys.executable,
+                "-I",
+                "-c",
+                "import sys; sys.stdin.read(); print('fixture-stream-marker', flush=True)",
+            )
+            original_start(session)
+
+        with patch.object(runner_mod.RunSession, "start", start_fixture):
+            run_id = spawn_run(username="testuser", flags={}, output_dir=output_dir)
         session = runner_mod.get_session(run_id)
         assert session is not None
 
-        # Wait briefly for the subprocess to complete (it may fail — that's OK,
-        # we just want the stream endpoint to respond)
         deadline = time.monotonic() + 5.0
         while not session.done and time.monotonic() < deadline:
             time.sleep(0.05)
+        assert session.done
+        assert session.return_code == 0
 
         resp = client.get(f"/runs/new/stream/{run_id}")
         # SSE endpoint must return 200 with correct media type
         assert resp.status_code == 200
         assert "text/event-stream" in resp.headers["content-type"]
+        assert "data: fixture-stream-marker" in resp.text
+        assert "data: [DONE rc=0]" in resp.text
 
     def test_run_session_exposes_output_before_completion_and_cancels(
         self, output_dir: Path

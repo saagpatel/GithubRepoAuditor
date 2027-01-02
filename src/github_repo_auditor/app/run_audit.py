@@ -369,6 +369,7 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
                 )
                 print_diff_summary(diff)
 
+        _finish_notion_sync(outputs, args)
         return
 
     raw_path = _write_json(
@@ -1048,6 +1049,57 @@ def _apply_ops_writeback(
     report.campaign_history = report.action_runs + historical_entries[:20]
 
 
+def _write_ghas_report(
+    report: AuditReport,
+    audits: list[dict],
+    args,
+    output_dir: Path,
+) -> None:
+    """Save the open security alerts that security-burndown reads later."""
+    from github_repo_auditor.ghas_alert_details import fetch_alerts_with_details
+    from github_repo_auditor.ghas_alerts import format_ghas_summary
+
+    token = getattr(args, "token", None) or None
+    ghas_data = fetch_alerts_with_details(audits, token=token)
+    print_info(format_ghas_summary(ghas_data))
+    if ghas_data:
+        ghas_path = (
+            output_dir
+            / f"ghas-alerts-{report.username}-{_date_str(report.generated_at)}.json"
+        )
+        ghas_path.write_text(json.dumps(ghas_data, indent=2, default=str))
+        print_info(f"GHAS alerts report: {ghas_path}")
+
+
+def _finish_notion_sync(outputs: dict, args: argparse.Namespace) -> None:
+    if outputs.get("notion_incomplete"):
+        if outputs.get("notion_events_synced"):
+            message = "Notion event sync completed. Follow-ups skipped: credentials or configuration unavailable."
+        else:
+            message = "Notion sync incomplete. Follow-ups skipped. Check event and project state before retrying."
+        if getattr(args, "watch", False):
+            # The watch loop reports per-cycle exceptions and continues.
+            raise RuntimeError(message)
+        print(message, file=sys.stderr)
+        raise SystemExit(1)
+
+
+def _notion_events_complete(result: object, expected: int) -> bool:
+    """Require an explicit, consistent success before dependent Notion writes."""
+    if not isinstance(result, dict) or result.get("skipped", False) is not False:
+        return False
+    counts = ("created", "deduped", "updated_projects", "errors")
+    if result.keys() - {*counts, "skipped"}:
+        return False
+    if any(type(result.get(key)) is not int or result[key] < 0 for key in counts):
+        return False
+    return (
+        result["errors"] == 0
+        and result["created"] + result["deduped"] == expected
+        and result["updated_projects"] <= result["created"]
+    )
+
+
 def _write_report_outputs(
     report: AuditReport,
     args,
@@ -1063,6 +1115,7 @@ def _write_report_outputs(
 ) -> dict[str, object]:
     from github_repo_auditor.diff import diff_reports, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
+    from github_repo_auditor.excel_export_runner_helpers import WorkbookSelectorError
     from github_repo_auditor.history import (
         archive_report,
         find_previous,
@@ -1128,19 +1181,23 @@ def _write_report_outputs(
     trend_data = load_trend_data()
     score_history = load_repo_score_history()
     workbook_start = perf_counter()
-    excel_path = export_excel(
-        json_path,
-        output_dir
-        / f"audit-dashboard-{report.username}-{_date_str(report.generated_at)}.xlsx",
-        trend_data=trend_data,
-        diff_data=diff_dict,
-        score_history=score_history,
-        portfolio_profile=args.portfolio_profile,
-        collection=args.collection,
-        excel_mode=args.excel_mode,
-        truth_dir=output_dir,
-        reckoning_overlay=getattr(args, "reckoning_overlay", None),
-    )
+    try:
+        excel_path = export_excel(
+            json_path,
+            output_dir
+            / f"audit-dashboard-{report.username}-{_date_str(report.generated_at)}.xlsx",
+            trend_data=trend_data,
+            diff_data=diff_dict,
+            score_history=score_history,
+            portfolio_profile=args.portfolio_profile,
+            collection=args.collection,
+            excel_mode=args.excel_mode,
+            truth_dir=output_dir,
+            reckoning_overlay=getattr(args, "reckoning_overlay", None),
+        )
+    except WorkbookSelectorError as error:
+        print_warning(f"Workbook skipped: {error}")
+        excel_path = None
     report.runtime_breakdown["workbook_build_seconds"] = round(
         perf_counter() - workbook_start, 3
     )
@@ -1178,6 +1235,8 @@ def _write_report_outputs(
             if gist_urls:
                 _write_badges_markdown(report_data, output_dir / "badges", gist_urls)
 
+    notion_incomplete = False
+    notion_events_synced = False
     notion_info = ""
     if args.notion:
         from github_repo_auditor.notion_client import (
@@ -1204,10 +1263,23 @@ def _write_report_outputs(
             f"({notion_result['event_count']} events, {len(notion_result['unmapped'])} unmapped)"
         )
         if args.notion_sync:
-            sync_notion_events(notion_result["events_path"], Path("config"))
-            sync_token = get_notion_token()
-            sync_config = load_notion_config(Path("config"))
-            if sync_token and sync_config:
+            sync_token = None
+            sync_config = None
+            try:
+                result = sync_notion_events(
+                    notion_result["events_path"], Path("config")
+                )
+                if _notion_events_complete(result, notion_result["event_count"]):
+                    notion_events_synced = True
+                    sync_token = get_notion_token()
+                    sync_config = load_notion_config(Path("config"))
+            except Exception:
+                # A provider exception may contain private request details.
+                # Keep unrelated local outputs and report failure below.
+                sync_config = None
+            if not sync_token or not sync_config:
+                notion_incomplete = True
+            else:
                 from github_repo_auditor.notion_dashboard import create_notion_dashboard
                 from github_repo_auditor.quick_wins import find_quick_wins
 
@@ -1317,37 +1389,7 @@ def _write_report_outputs(
             print_info(f"Vulnerability report: {vuln_path}")
 
     if getattr(args, "ghas_alerts", False) or getattr(args, "vuln_check", False):
-        from github_repo_auditor.ghas_alert_details import fetch_dependabot_details
-        from github_repo_auditor.ghas_alerts import (
-            fetch_ghas_alerts,
-            format_ghas_summary,
-        )
-
-        ghas_token: str | None = getattr(args, "token", None) or None
-        ghas_data = fetch_ghas_alerts(
-            report_data.get("audits", []),
-            token=ghas_token,
-            cache=cache,
-        )
-        # Enrich each repo entry with per-alert detail for security-burndown.
-        # fetch_dependabot_details paginates the same endpoint as fetch_ghas_alerts
-        # but lives in a separate module to keep ghas_alerts.py byte-identical to
-        # main (editing it triggers ruff-format reflows that CodeQL flags).
-        dep_details = fetch_dependabot_details(
-            report_data.get("audits", []),
-            token=ghas_token,
-            cache=cache,
-        )
-        for repo_name in ghas_data:
-            ghas_data[repo_name]["dependabot_details"] = dep_details.get(repo_name, [])
-        print_info(format_ghas_summary(ghas_data))
-        if ghas_data:
-            ghas_path = (
-                output_dir
-                / f"ghas-alerts-{report.username}-{_date_str(report.generated_at)}.json"
-            )
-            ghas_path.write_text(json.dumps(ghas_data, indent=2, default=str))
-            print_info(f"GHAS alerts report: {ghas_path}")
+        _write_ghas_report(report, report_data.get("audits", []), args, output_dir)
 
     if getattr(args, "ossf_scorecard", False):
         from github_repo_auditor.ossf_scorecard import (
@@ -1443,6 +1485,8 @@ def _write_report_outputs(
         "warehouse_path": warehouse_path,
         "badge_info": badge_info,
         "notion_info": notion_info,
+        "notion_incomplete": notion_incomplete,
+        "notion_events_synced": notion_events_synced,
         "readme_info": readme_info,
         "suggestions_info": suggestions_info,
         "html_info": html_info,
@@ -1495,7 +1539,7 @@ def _print_output_summary(
         f"  Reports:\n"
         f"    {outputs['json_path']}\n"
         f"    {outputs['md_path']}\n"
-        f"    {outputs['excel_path']}\n"
+        f"    {outputs['excel_path'] or 'Workbook skipped'}\n"
         f"    {outputs['pcc_path']}\n"
         f"    {outputs['raw_path']}\n"
         f"    {outputs['warehouse_path']}"
@@ -1665,6 +1709,7 @@ def _run_targeted_audit(
         report,
         outputs,
     )
+    _finish_notion_sync(outputs, args)
 
 
 def _regenerate_outputs_from_latest_report(
@@ -1697,7 +1742,7 @@ def _regenerate_outputs_from_latest_report(
         f"  Source report: {existing_report_path}\n"
         f"  Reports:\n"
         f"    {outputs['md_path']}\n"
-        f"    {outputs['excel_path']}\n"
+        f"    {outputs['excel_path'] or 'Workbook skipped'}\n"
         f"    {outputs['pcc_path']}\n"
         f"    {outputs['raw_path']}\n"
         f"    {outputs['warehouse_path']}"
@@ -1708,6 +1753,7 @@ def _regenerate_outputs_from_latest_report(
         f"{outputs['html_info']}"
         f"{outputs['review_pack_info']}",
     )
+    _finish_notion_sync(outputs, args)
 
 
 def _run_incremental_audit(

@@ -3,7 +3,7 @@
 ## Summary
 
 Added GitHub Actions CI workflows to **18 of 29** repos that had zero CI/CD.
-One additional repo (personal-ops) already had CI but was falsely flagged.
+One additional repo already had CI but was falsely flagged.
 All 12 Swift repos previously under-scored on testing (0.3) now score 1.0 after
 an analyzer fix that made `*Tests.swift` files visible.
 
@@ -34,20 +34,12 @@ an analyzer fix that made `*Tests.swift` files visible.
 
 These 10 repos were audited and intentionally skipped. They have more fundamental
 gaps (missing README, minimal or placeholder code) where CI is not the priority.
-Re-evaluate if any graduate to wip or functional tier.
+Re-evaluate if any graduate to wip or functional tier. The table lists the public ones.
 
 | Repo | Language |
 |------|----------|
-| Afterimage | Swift |
-| app | Swift |
-| job-search-2026 | Unknown |
 | LifeCadenceLedger | TypeScript |
 | PageDiffBookmark | JavaScript |
-| PhantomFrequencies | GDScript |
-| portfolio-actuation-sandbox | Unknown |
-| Recall | GDScript |
-| SignalDecay | GDScript |
-| SynthWave | Unknown |
 
 ## Analyzer bugs fixed (PR #15)
 

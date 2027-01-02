@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import threading
 import time
@@ -12,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+import yaml
 
 from github_repo_auditor.cli import main
 from github_repo_auditor.github_security_coverage import (
@@ -68,6 +70,162 @@ from github_repo_auditor.portfolio_truth_validate import (
 )
 from github_repo_auditor.project_registry import build_project_registry
 from github_repo_auditor.registry_parser import parse_registry
+
+pytestmark = pytest.mark.usefixtures("example_supplementary")
+
+
+@pytest.fixture
+def isolated_cli_providers(monkeypatch, tmp_path):
+    """Run synthetic CLI tests without consulting installed provider credentials."""
+    attempts = []
+    monkeypatch.chdir(tmp_path)
+
+    def forbidden(operation):
+        def reject(*args, **kwargs):
+            attempts.append(operation)
+            raise AssertionError(f"Unexpected external operation: {operation}")
+
+        return reject
+
+    home = tmp_path / "home"
+    home.mkdir()
+    config = tmp_path / "config"
+    config.mkdir()
+    temporary = tmp_path / "tmp"
+    temporary.mkdir()
+    source_paths = {
+        "bridge_db": tmp_path / "sources" / "bridge.sqlite3",
+        "notion_snapshot": tmp_path / "sources" / "notion.json",
+        "memory_dir": tmp_path / "sources" / "memory",
+        "scoring_data_source_id": None,
+    }
+    # Keep only the executable search path and Windows process bootstrap.
+    # In particular, no inherited GHRA, provider, Git, or config settings survive.
+    for key in tuple(os.environ):
+        if key not in {"PATH", "SYSTEMROOT"}:
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("TMPDIR", str(temporary))
+    monkeypatch.setenv("LANG", "C")
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    monkeypatch.setattr("github_repo_auditor.cli._gh_auth_token", lambda: None)
+    monkeypatch.setattr(
+        "github_repo_auditor.app.portfolio_truth.load_live_repo_status_by_name",
+        lambda **_: {},
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_status.GitHubClient",
+        forbidden("GitHub client"),
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_sources.load_notion_project_context",
+        lambda *_: None,
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_publish._CONFIG_DIR", config
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_publish.load_source_paths",
+        lambda _: source_paths.copy(),
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.notion_client.get_notion_token", lambda: None
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.project_registry.fetch_scoring_pageids",
+        forbidden("Notion scoring fetch"),
+    )
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden("DNS"))
+    monkeypatch.setattr(socket.socket, "connect", forbidden("socket connect"))
+    monkeypatch.setattr(socket.socket, "connect_ex", forbidden("socket connect_ex"))
+    yield
+    # Some provider adapters catch exceptions. Record attempts so those still fail.
+    assert not attempts, f"Unexpected external operations: {attempts}"
+
+
+def test_isolated_cli_providers_ignore_inherited_sources(
+    monkeypatch,
+    tmp_path,
+    request,
+    portfolio_workspace,
+    portfolio_catalog,
+    legacy_registry,
+):
+    from github_repo_auditor import portfolio_truth_publish, portfolio_truth_sources
+
+    inherited = tmp_path / "inherited"
+    inherited.mkdir()
+    snapshot = inherited / "notion.json"
+    snapshot.write_text('{"projects": [{"title": "Synthetic inherited project"}]}')
+    monkeypatch.setenv("HOME", str(inherited))
+    monkeypatch.setenv("GHRA_NOTION_SNAPSHOT_PATH", str(snapshot))
+    monkeypatch.setenv("GHRA_PRODUCER_EVIDENCE", str(inherited / "missing.json"))
+    monkeypatch.setenv("GHRA_PRODUCER_REPO_ROOT", str(inherited / "repo"))
+    monkeypatch.setenv("GHRA_REQUIRE_PRODUCER_EVIDENCE", "1")
+    monkeypatch.setenv("GHRA_FUTURE_SETTING", "synthetic")
+    monkeypatch.setenv("NOTION_TOKEN", "synthetic")
+
+    request.getfixturevalue("isolated_cli_providers")
+
+    assert Path.home() == tmp_path / "home"
+    assert not any(key.startswith("GHRA_") for key in os.environ)
+    assert "NOTION_TOKEN" not in os.environ
+    assert portfolio_truth_sources._notion_snapshot_path_from_environment() is None
+    assert portfolio_truth_publish._CONFIG_DIR == tmp_path / "config"
+    sources = portfolio_truth_publish.load_source_paths(inherited / "overrides.json")
+    assert sources["scoring_data_source_id"] is None
+    assert all(
+        sources[key].is_relative_to(tmp_path / "sources")
+        for key in ("bridge_db", "notion_snapshot", "memory_dir")
+    )
+    assert not portfolio_truth_sources.load_safe_notion_project_context()
+    snapshot_result = build_portfolio_truth_snapshot(
+        workspace_root=portfolio_workspace,
+        catalog_path=portfolio_catalog,
+        legacy_registry_path=legacy_registry,
+        include_notion=False,
+    )
+    registry = portfolio_truth_publish._build_project_registry_json(
+        snapshot_result.snapshot, include_notion=True
+    )
+    assert "Alpha" in registry
+    assert "Synthetic inherited project" not in registry
+    output = tmp_path / "published"
+    monkeypatch.setenv("GHRA_REQUIRE_PRODUCER_EVIDENCE", "0")
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "audit",
+            "testuser",
+            "--portfolio-truth",
+            "--workspace-root",
+            str(portfolio_workspace),
+            "--output-dir",
+            str(output),
+            "--catalog",
+            str(portfolio_catalog),
+            "--registry",
+            str(legacy_registry),
+            "--registry-output",
+            str(portfolio_workspace / "registry.md"),
+            "--portfolio-report-output",
+            str(portfolio_workspace / "report.md"),
+        ],
+    )
+    main()
+    published = json.loads((output / "portfolio-truth-latest.json").read_text())
+    assert any(p["identity"]["project_key"] == "Alpha" for p in published["projects"])
+    assert (
+        snapshot.read_text()
+        == '{"projects": [{"title": "Synthetic inherited project"}]}'
+    )
 
 
 def _write(path: Path, content: str) -> None:
@@ -261,7 +419,7 @@ def test_git_remote_full_name_prefers_canonical_remote(tmp_path: Path) -> None:
             "remote",
             "add",
             "origin",
-            "https://github.com/saagpatel/GithubRepoAuditor-private-archive-20260518.git",
+            "https://github.com/saagpatel/GithubRepoAuditor-private-archive-20200101.git",
         ],
         cwd=repo,
         capture_output=True,
@@ -286,7 +444,7 @@ def test_git_remote_full_name_prefers_canonical_remote(tmp_path: Path) -> None:
 def test_git_remote_full_name_prefers_matching_public_remote_for_archive_origin(
     tmp_path: Path,
 ) -> None:
-    repo = tmp_path / "ApplyKit"
+    repo = tmp_path / "ExampleKit"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, capture_output=True, check=True)
     subprocess.run(
@@ -295,7 +453,7 @@ def test_git_remote_full_name_prefers_matching_public_remote_for_archive_origin(
             "remote",
             "add",
             "origin",
-            "https://github.com/saagpatel/ApplyKit-private-archive-20260517.git",
+            "https://github.com/saagpatel/ExampleKit-private-archive-20200101.git",
         ],
         cwd=repo,
         capture_output=True,
@@ -307,14 +465,14 @@ def test_git_remote_full_name_prefers_matching_public_remote_for_archive_origin(
             "remote",
             "add",
             "legacy-origin",
-            "https://github.com/saagpatel/ApplyKit.git",
+            "https://github.com/saagpatel/ExampleKit.git",
         ],
         cwd=repo,
         capture_output=True,
         check=True,
     )
 
-    assert _git_remote_full_name(repo) == "saagpatel/ApplyKit"
+    assert _git_remote_full_name(repo) == "saagpatel/ExampleKit"
 
 
 def test_git_remote_full_name_keeps_normal_origin(tmp_path: Path) -> None:
@@ -386,7 +544,7 @@ def test_notion_context_uses_fresh_verified_snapshot_when_live_api_unavailable(
     snapshot_path = tmp_path / "project-snapshot.json"
     projects = [
         {
-            "title": "operator-scripts",
+            "title": "example-scripts",
             "portfolio_call": "Maintain",
             "operating_queue": "Watch",
             "current_state": "Shipped",
@@ -418,7 +576,7 @@ def test_notion_context_uses_fresh_verified_snapshot_when_live_api_unavailable(
         tmp_path / "config", snapshot_path=snapshot_path
     )
 
-    assert context["operatorscripts"] == {
+    assert context["examplescripts"] == {
         "portfolio_call": "Maintain",
         "momentum": "Watch",
         "current_state": "Shipped",
@@ -437,7 +595,7 @@ def test_notion_context_rejects_snapshot_without_verified_live_receipt(
                 "schema_version": "2.0.0",
                 "generated_at": datetime.now(timezone.utc).isoformat(),
                 "project_count": 1,
-                "projects": [{"title": "operator-scripts"}],
+                "projects": [{"title": "example-scripts"}],
                 "content_sha256": "not-relevant",
                 "live_read_receipt": {"state": "unverified", "page_count": 1},
                 "attention_authority_receipt": {"state": "verified"},
@@ -2022,14 +2180,40 @@ groups:
     validate_truth_snapshot(result.snapshot)
 
 
+def _live_catalog_with_examples(tmp_path: Path) -> Path:
+    """The tracked catalog plus made-up entries for what a local catalog can hold."""
+    live = Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml"
+    examples = {
+        "example-panel": ("active", "maintain", "infrastructure"),
+        "example-lamp": ("active", "maintain", "commercial"),
+        "example-site": ("manual-only", "finish", "vanity"),
+        "example-smoke": ("manual-only", "maintain", "infrastructure"),
+        "example-runbook": ("manual-only", "maintain", "infrastructure"),
+        "example-index": ("manual-only", "maintain", "commercial"),
+        "ExampleKit": ("archived", "archive", "commercial"),
+        "example-ops": ("active", "maintain", "infrastructure"),
+    }
+    catalog = yaml.safe_load(live.read_text())
+    for name, (state, operating_path, category) in examples.items():
+        catalog["repos"][name] = {
+            "owner": "o",
+            "lifecycle_state": state,
+            "operating_path": operating_path,
+            "category": category,
+        }
+    path = tmp_path / "live-catalog.yaml"
+    path.write_text(yaml.safe_dump(catalog, sort_keys=False))
+    return path
+
+
 def test_live_catalog_produces_exact_tier_zero_attention_semantics(
     tmp_path: Path,
 ) -> None:
     """Pin the operator's Tier 0 policy at generated-output level.
 
-    personal-ops lives outside the audited Projects workspace, so portfolio truth
+    example-ops lives outside the audited Projects workspace, so portfolio truth
     carries the workspace's logical identities while the generated canonical project
-    registry carries personal-ops as its established supplementary identity.
+    registry carries example-ops as its established supplementary identity.
     """
 
     workspace = tmp_path / "workspace"
@@ -2040,20 +2224,20 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
         "mcp-trust": None,
         "bridge-db": None,
         "GithubRepoAuditor": None,
-        "PortfolioCommandCenter": None,
+        "example-panel": None,
         "operant-public": "saagpatel/operant",
         "AIGCCore": None,
-        "safelight": None,
+        "example-lamp": None,
     }
     supporting_or_retired = (
-        "mcpaudit-web",
+        "example-site",
         "mcpforge",
         "notification-hub",
-        "cross-system-smoke",
-        "continuity",
-        "ApplyKit",
+        "example-smoke",
+        "example-runbook",
+        "ExampleKit",
         "operator-os-explainer",
-        "portfolio-index",
+        "example-index",
     )
 
     for name, remote in {
@@ -2087,7 +2271,7 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
 
     result = build_portfolio_truth_snapshot(
         workspace_root=workspace,
-        catalog_path=Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml",
+        catalog_path=_live_catalog_with_examples(tmp_path),
         include_notion=False,
         now=now,
     )
@@ -2105,16 +2289,15 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
         "mcp-trust": "active-infra",
         "bridge-db": "active-infra",
         "GithubRepoAuditor": "active-infra",
-        "PortfolioCommandCenter": "active-infra",
-        "personal-ops": "active-infra",
+        "example-panel": "active-infra",
+        "example-ops": "active-infra",
         "saagpatel/operant": "active-infra",
         "AIGCCore": "active-infra",
-        "safelight": "active-product",
+        "example-lamp": "active-product",
     }
-    # ApplyKit and operator-os-explainer were archived on GitHub by the reckoning;
-    # their catalog rows carry the archive contract, so they derive archived
-    # rather than manual-only.
-    archived = {"ApplyKit", "operator-os-explainer"}
+    # These rows carry the archive contract, so they derive archived rather than
+    # manual-only.
+    archived = {"ExampleKit", "operator-os-explainer"}
     for name in supporting_or_retired:
         expected = "archived" if name in archived else "manual-only"
         assert by_display_name[name].derived.attention_state == expected
@@ -2124,8 +2307,8 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
         overrides_config_path=None,
     )
     registry_by_key = {entry["canonical_key"]: entry for entry in registry["entries"]}
-    assert registry_by_key["supp:personal-ops"]["lifecycle_state"] == "active"
-    assert registry_by_key["supp:personal-ops"]["group_key"] == "operator_infra"
+    assert registry_by_key["supp:example-ops"]["lifecycle_state"] == "active"
+    assert registry_by_key["supp:example-ops"]["group_key"] == "operator_infra"
     coverage_by_source = {row["source"]: row for row in result.snapshot.coverage}
     assert coverage_by_source["workspace"]["project_count"] == 16
     assert coverage_by_source["git"]["project_count"] == 16
@@ -2137,32 +2320,32 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
     security_rollup = result.snapshot.to_dict()["rollups"]["security"]
     assert security_rollup["unknown_count"] == 16
     assert security_rollup["unavailable_count"] == 16
-    safelight = by_display_name["safelight"]
-    assert safelight.identity.project_key == "safelight"
-    assert safelight.identity.repo_full_name == ""
-    assert safelight.derived.attention_state == "active-product"
-    assert safelight.security.coverage_state == "unknown"
-    assert safelight.security.cohort_member is False
-    assert safelight.security.cohort_policy == ""
-    assert by_display_name["portfolio-index"].identity.project_key == "portfolio-index"
-    assert by_display_name["portfolio-index"].derived.attention_state == "manual-only"
-    assert result.catalog_data["repos"]["personal-ops"]["lifecycle_state"] == "active"
-    personal_ops = by_display_name["personal-ops"]
-    assert personal_ops.identity.project_key == "supp:personal-ops"
-    assert personal_ops.identity.group_key == "operator_infra"
-    assert personal_ops.identity.group_label == "Operator Infrastructure"
-    assert personal_ops.identity.section_marker == "Supplementary Projects"
-    assert personal_ops.identity.section_label == "Operator OS"
-    assert personal_ops.derived.activity_status == "stale"
-    assert personal_ops.derived.attention_state == "active-infra"
-    assert personal_ops.security.cohort_member is False
+    lamp = by_display_name["example-lamp"]
+    assert lamp.identity.project_key == "example-lamp"
+    assert lamp.identity.repo_full_name == ""
+    assert lamp.derived.attention_state == "active-product"
+    assert lamp.security.coverage_state == "unknown"
+    assert lamp.security.cohort_member is False
+    assert lamp.security.cohort_policy == ""
+    assert by_display_name["example-index"].identity.project_key == "example-index"
+    assert by_display_name["example-index"].derived.attention_state == "manual-only"
+    assert result.catalog_data["repos"]["example-ops"]["lifecycle_state"] == "active"
+    example_ops = by_display_name["example-ops"]
+    assert example_ops.identity.project_key == "supp:example-ops"
+    assert example_ops.identity.group_key == "operator_infra"
+    assert example_ops.identity.group_label == "Operator Infrastructure"
+    assert example_ops.identity.section_marker == "Supplementary Projects"
+    assert example_ops.identity.section_label == "Operator OS"
+    assert example_ops.derived.activity_status == "stale"
+    assert example_ops.derived.attention_state == "active-infra"
+    assert example_ops.security.cohort_member is False
     assert (
-        personal_ops.provenance["derived.context_quality"]["source"]
+        example_ops.provenance["derived.context_quality"]["source"]
         == "supplementary-registry"
     )
 
 
-def test_live_catalog_resolves_current_eleven_repo_cohort_and_egress_alias(
+def test_live_catalog_resolves_current_cohort_and_renamed_folder(
     tmp_path: Path,
 ) -> None:
     workspace = tmp_path / "workspace"
@@ -2176,15 +2359,13 @@ def test_live_catalog_resolves_current_eleven_repo_cohort_and_egress_alias(
         "mcp-trust": "saagpatel/mcp-trust",
         "MCPAudit": "saagpatel/MCPAudit",
         "operant-public": "saagpatel/operant",
-        "PortfolioCommandCenter": "saagpatel/PortfolioCommandCenter",
+        "example-panel": "saagpatel/example-panel",
         "proof-pr": "saagpatel/proof-pr",
     }
     # The reckoning archived these on GitHub; their catalog rows carry the archive
     # contract, so they derive archived and stay outside the cohort.
     excluded_egress_repositories = {
-        "cross-provider-egress-guard": (
-            "saagpatel/cross-provider-egress-guard-private"
-        ),
+        "cross-provider-egress-guard": ("saagpatel/example-guard-private"),
         "egress-guard-oss": "saagpatel/cross-provider-egress-guard",
         "operator-os-explainer": "saagpatel/operator-os-explainer",
     }
@@ -2225,7 +2406,7 @@ def test_live_catalog_resolves_current_eleven_repo_cohort_and_egress_alias(
 
     result = build_portfolio_truth_snapshot(
         workspace_root=workspace,
-        catalog_path=Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml",
+        catalog_path=_live_catalog_with_examples(tmp_path),
         include_notion=False,
         now=now,
     )
@@ -2250,28 +2431,28 @@ def test_live_catalog_resolves_current_eleven_repo_cohort_and_egress_alias(
     ) == tuple(sorted(expected_repositories.values(), key=str.lower))
 
 
-def test_discovered_personal_ops_replaces_supplementary_registry_identity(
+def test_discovered_example_ops_replaces_supplementary_registry_identity(
     tmp_path: Path,
 ) -> None:
     workspace = tmp_path / "workspace"
-    project = workspace / "personal-ops"
+    project = workspace / "example-ops"
     project.mkdir(parents=True)
-    _write(project / "README.md", "# personal-ops\n\nWorkspace checkout.\n")
+    _write(project / "README.md", "# example-ops\n\nWorkspace checkout.\n")
 
     result = build_portfolio_truth_snapshot(
         workspace_root=workspace,
-        catalog_path=Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml",
+        catalog_path=_live_catalog_with_examples(tmp_path),
         include_notion=False,
         now=datetime(2026, 7, 18, 12, tzinfo=timezone.utc),
     )
     matches = [
         item
         for item in result.snapshot.projects
-        if item.identity.display_name == "personal-ops"
+        if item.identity.display_name == "example-ops"
     ]
 
     assert len(matches) == 1
-    assert matches[0].identity.project_key == "supp:personal-ops"
+    assert matches[0].identity.project_key == "supp:example-ops"
     assert matches[0].security.cohort_member is False
     assert (
         matches[0]
@@ -3111,17 +3292,17 @@ def test_bound_security_identity_and_high_findings_reach_decision_queue(
         capture_output=True,
         check=True,
     )
-    local_only_path = portfolio_workspace / "SAFELIGHT"
+    local_only_path = portfolio_workspace / "EXAMPLE-LAMP"
     local_only_path.mkdir()
     _write(
         local_only_path / "README.md",
-        "# SAFELIGHT\n\nLocal-only active product fixture.\n",
+        "# EXAMPLE-LAMP\n\nLocal-only active product fixture.\n",
     )
     _set_mtime(local_only_path / "README.md", now.timestamp())
     portfolio_catalog.write_text(
         portfolio_catalog.read_text()
         + """
-  SAFELIGHT:
+  EXAMPLE-LAMP:
     owner: d
     lifecycle_state: active
     review_cadence: weekly
@@ -3205,10 +3386,10 @@ def test_bound_security_identity_and_high_findings_reach_decision_queue(
         for project in truth["projects"]
         if project["identity"]["display_name"] == "Alpha"
     )
-    safelight = next(
+    lamp = next(
         project
         for project in truth["projects"]
-        if project["identity"]["display_name"] == "SAFELIGHT"
+        if project["identity"]["display_name"] == "EXAMPLE-LAMP"
     )
     decision = next(
         item for item in build_decision_queue(truth) if item["project"] == "Alpha"
@@ -3220,11 +3401,11 @@ def test_bound_security_identity_and_high_findings_reach_decision_queue(
     assert alpha["security"]["dependabot_medium"] == 1
     assert decision["decision_type"] == "security follow-up"
     assert "critical=0, high=2" in decision["evidence"][0]
-    assert safelight["identity"]["repo_full_name"] == ""
-    assert safelight["derived"]["attention_state"] == "active-product"
-    assert safelight["security"]["coverage_state"] == "unknown"
-    assert safelight["security"]["cohort_member"] is False
-    assert safelight["security"]["cohort_policy"] == ""
+    assert lamp["identity"]["repo_full_name"] == ""
+    assert lamp["derived"]["attention_state"] == "active-product"
+    assert lamp["security"]["coverage_state"] == "unknown"
+    assert lamp["security"]["cohort_member"] is False
+    assert lamp["security"]["cohort_policy"] == ""
     assert truth["inputs"]["github_security"]["cohort_repository_count"] == 1
     validate_truth_snapshot(result.snapshot)
 
@@ -3461,7 +3642,7 @@ repos:
     review_cadence: weekly
     operating_path: maintain
     category: infrastructure
-  personal-ops:
+  example-ops:
     owner: d
     lifecycle_state: active
     review_cadence: weekly
@@ -3529,9 +3710,9 @@ repos:
     }
 
     assert projects["Alpha"].security.cohort_member is True
-    assert projects["personal-ops"].identity.project_key == "supp:personal-ops"
-    assert projects["personal-ops"].identity.repo_full_name == ""
-    assert projects["personal-ops"].security.cohort_member is False
+    assert projects["example-ops"].identity.project_key == "supp:example-ops"
+    assert projects["example-ops"].identity.repo_full_name == ""
+    assert projects["example-ops"].security.cohort_member is False
     assert result.snapshot.rollups.security["cohort_repository_count"] == 1
 
 
@@ -6321,6 +6502,11 @@ def test_report_subcommand_parses_allow_empty_notion_flag() -> None:
     assert enabled.portfolio_truth_allow_empty_notion is True
     default = parser.parse_args(["report", "testuser", "--portfolio-truth"])
     assert default.portfolio_truth_allow_empty_notion is False
+    assert default.portfolio_truth_no_notion is False
+    without = parser.parse_args(
+        ["report", "testuser", "--portfolio-truth", "--portfolio-truth-no-notion"]
+    )
+    assert without.portfolio_truth_no_notion is True
 
 
 def test_report_subcommand_parses_security_cohort_count() -> None:
@@ -6641,6 +6827,7 @@ def test_portfolio_truth_app_passes_validated_producer_receipt_to_publisher(
     assert captured["now"] is None
 
 
+@pytest.mark.usefixtures("isolated_cli_providers")
 def test_cli_portfolio_truth_allow_empty_notion_carries_forward(
     portfolio_workspace: Path,
     portfolio_catalog: Path,
@@ -6708,6 +6895,204 @@ def test_cli_portfolio_truth_allow_empty_notion_carries_forward(
     published = json.loads((output_dir / "portfolio-truth-latest.json").read_text())
     assert published["source_summary"]["notion_context_rows"] == 1
     assert published["source_summary"]["notion_context_carried_forward"] is True
+
+
+@pytest.mark.usefixtures("isolated_cli_providers")
+def test_cli_portfolio_truth_no_notion_drops_previously_published_rows(
+    portfolio_workspace: Path,
+    portfolio_catalog: Path,
+    legacy_registry: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output_dir = tmp_path / "output"
+    monkeypatch.setenv("GHRA_REQUIRE_PRODUCER_EVIDENCE", "0")
+    output_dir.mkdir()
+
+    discovered = build_portfolio_truth_snapshot(
+        workspace_root=portfolio_workspace,
+        catalog_path=portfolio_catalog,
+        legacy_registry_path=legacy_registry,
+        include_notion=False,
+    )
+    target_name = discovered.snapshot.projects[0].identity.display_name
+
+    (output_dir / "portfolio-truth-latest.json").write_text(
+        json.dumps(
+            {
+                "source_summary": {"notion_context_rows": 1},
+                "projects": [
+                    {
+                        "identity": {"display_name": target_name},
+                        "advisory": {
+                            "notion_portfolio_call": "Ship",
+                            "notion_momentum": "Active",
+                            "notion_current_state": "Building",
+                        },
+                    }
+                ],
+            }
+        )
+        + "\n"
+    )
+    # A snapshot written just now that names the project: it must not be read.
+    snapshot = tmp_path / "sources" / "notion.json"
+    snapshot.parent.mkdir(exist_ok=True)
+    snapshot.write_text(
+        json.dumps(
+            {
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "projects": [{"title": target_name}],
+            }
+        )
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_publish._notion_project_context_configured",
+        lambda: True,
+    )
+    argv = [
+        "audit",
+        "testuser",
+        "--portfolio-truth",
+        "--portfolio-truth-no-notion",
+        "--workspace-root",
+        str(portfolio_workspace),
+        "--output-dir",
+        str(output_dir),
+        "--catalog",
+        str(portfolio_catalog),
+        "--registry",
+        str(legacy_registry),
+    ]
+    monkeypatch.setattr("sys.argv", argv)
+
+    def read_earlier_notion(*_args, **_kwargs):
+        raise AssertionError("a run without Notion must not read earlier Notion rows")
+
+    for target in (
+        "portfolio_truth_publish.load_prior_notion_context",
+        "portfolio_truth_publish.resolve_notion_origin",
+        "portfolio_truth_sources.load_notion_project_context",
+    ):
+        monkeypatch.setattr(f"github_repo_auditor.{target}", read_earlier_notion)
+
+    # The guard against losing Notion rows must not stop a run that asked for none.
+    main()
+
+    published = json.loads((output_dir / "portfolio-truth-latest.json").read_text())
+    assert published["source_summary"]["notion_context_rows"] == 0
+    assert published["source_summary"]["notion_context_carried_forward"] is False
+    assert published["inputs"]["notion"]["mode"] == "unavailable"
+    registry = json.loads((output_dir / "project-registry.json").read_text())
+    assert registry["entries"]
+    assert not any(entry["notion_local_title"] for entry in registry["entries"])
+    assert not any(
+        project["advisory"][field]
+        for project in published["projects"]
+        for field in (
+            "notion_portfolio_call",
+            "notion_momentum",
+            "notion_current_state",
+        )
+    )
+
+
+@pytest.mark.parametrize("without", [False, True])
+def test_context_recovery_honours_no_notion(
+    without: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import portfolio_truth as app
+
+    asked: list[bool] = []
+
+    def build(**kwargs):
+        asked.append(kwargs["include_notion"])
+        return SimpleNamespace(snapshot=None)
+
+    def publish(**kwargs):
+        asked.append(kwargs["include_notion"])
+        return SimpleNamespace(
+            latest_path=tmp_path,
+            registry_output=tmp_path,
+            portfolio_report_output=tmp_path,
+        )
+
+    monkeypatch.setattr(app, "build_portfolio_truth_snapshot", build)
+    monkeypatch.setattr(app, "publish_portfolio_truth", publish)
+    monkeypatch.setattr(
+        app,
+        "build_context_recovery_plan",
+        lambda *_a, **_k: SimpleNamespace(projects=[], target_project_count=0),
+    )
+    monkeypatch.setattr(
+        app, "write_context_recovery_plan_artifacts", lambda *_a, **_k: ("", "")
+    )
+    monkeypatch.setattr(
+        app,
+        "apply_context_recovery_plan",
+        lambda *_a, **_k: SimpleNamespace(
+            failed_projects=[], updated_projects=[], skipped_projects=[]
+        ),
+    )
+
+    app.run_portfolio_context_recovery_mode(
+        SimpleNamespace(
+            output_dir=str(tmp_path / "output"),
+            workspace_root=str(tmp_path),
+            registry_output=None,
+            portfolio_report_output=None,
+            registry=None,
+            catalog=None,
+            apply_context_recovery=True,
+            context_recovery_limit=None,
+            portfolio_truth_no_notion=without,
+        )
+    )
+
+    assert asked == [not without, not without]
+
+
+@pytest.mark.parametrize("without", [False, True])
+def test_proposal_execution_honours_no_notion(
+    without: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from github_repo_auditor import (
+        automation_proposals,
+        automation_workflow,
+        portfolio_truth_reconcile,
+    )
+    from github_repo_auditor.app.automation_proposals import (
+        run_automation_proposals_mode,
+    )
+
+    asked: list[bool] = []
+
+    def build(**kwargs):
+        asked.append(kwargs["include_notion"])
+        return SimpleNamespace(snapshot=None)
+
+    monkeypatch.setattr(automation_proposals, "executable_proposals", lambda _: [1])
+    monkeypatch.setattr(
+        portfolio_truth_reconcile, "build_portfolio_truth_snapshot", build
+    )
+    monkeypatch.setattr(
+        automation_workflow, "execute_approved_proposals", lambda **_: []
+    )
+
+    run_automation_proposals_mode(
+        SimpleNamespace(
+            output_dir=str(tmp_path),
+            workspace_root=str(tmp_path),
+            execute_proposals=True,
+            portfolio_truth_no_notion=without,
+        )
+    )
+
+    assert asked == [not without]
 
 
 def test_publish_allow_empty_notion_without_prior_context_publishes_zero(
@@ -7191,6 +7576,7 @@ def test_context_recovery_does_not_use_unknown_as_stack(
     assert _classify_context_quality(target_repo, ["AGENTS.md"]) == "minimum-viable"
 
 
+@pytest.mark.usefixtures("isolated_cli_providers")
 def test_cli_portfolio_truth_respects_path_overrides(
     portfolio_workspace: Path,
     portfolio_catalog: Path,
@@ -7238,12 +7624,14 @@ def test_cli_portfolio_truth_respects_path_overrides(
     assert calibrate["derived"]["path_override"] == "investigate"
 
 
+@pytest.mark.usefixtures("isolated_cli_providers")
 def test_sync_registry_flag_is_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sys.argv", ["audit", "testuser", "--sync-registry"])
     with pytest.raises(SystemExit):
         main()
 
 
+@pytest.mark.usefixtures("isolated_cli_providers")
 def test_cli_context_recovery_dry_run_does_not_mutate_repo(
     portfolio_workspace: Path,
     portfolio_catalog: Path,

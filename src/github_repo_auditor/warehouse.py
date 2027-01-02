@@ -15,14 +15,27 @@ def write_warehouse_snapshot(
     report: AuditReport,
     output_dir: Path,
     report_path: Path | None = None,
+    *,
+    demo_relative: bool = False,
 ) -> Path:
     """Persist a warehouse-friendly snapshot for downstream analytics."""
+    stored = str(report_path) if report_path else None
+    if demo_relative and stored != "demo-report.json":
+        raise ValueError("Expected a portable demo filename.")
     output_dir.mkdir(parents=True, exist_ok=True)
     db_path = output_dir / WAREHOUSE_FILENAME
     conn = sqlite3.connect(db_path)
     try:
         _ensure_schema(conn)
-        _insert_run(conn, report, report_path)
+        _insert_run(conn, report, stored)
+        if demo_relative:
+            # Only generated databases need this opt-in. INSERT OR REPLACE
+            # clears it automatically when an ordinary run reuses this ID.
+            _ensure_column(conn, "audit_runs", "demo_report_base", "TEXT")
+            conn.execute(
+                "UPDATE audit_runs SET demo_report_base = 'warehouse-v1' WHERE run_id = ?",
+                (f"{report.username}:{report.generated_at.isoformat()}",),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -792,7 +805,7 @@ def _ensure_column(
 
 
 def _insert_run(
-    conn: sqlite3.Connection, report: AuditReport, report_path: Path | None
+    conn: sqlite3.Connection, report: AuditReport, report_path: str | None
 ) -> None:
     run_id = f"{report.username}:{report.generated_at.isoformat()}"
     conn.execute(
@@ -822,7 +835,7 @@ def _insert_run(
             report.schema_version,
             report.scoring_profile,
             report.run_mode,
-            str(report_path) if report_path else None,
+            report_path,
             report.total_repos,
             report.repos_audited,
             report.average_score,
@@ -1789,20 +1802,52 @@ def _connect(output_dir: Path) -> sqlite3.Connection | None:
     return conn
 
 
+def _has_demo_report_base(conn: sqlite3.Connection) -> bool:
+    return any(
+        column[1] == "demo_report_base"
+        for column in conn.execute("PRAGMA table_info(audit_runs)")
+    )
+
+
+def warehouse_report_path(
+    output_dir: Path, stored: str, base: str | None = None
+) -> Path:
+    """Only explicitly marked demo rows are relative to the warehouse."""
+    if base is None:
+        return Path(stored)
+    if base != "warehouse-v1" or stored != "demo-report.json":
+        raise ValueError("Unsupported demo report reference.")
+    return output_dir.absolute() / stored
+
+
+def report_base_column(conn: sqlite3.Connection) -> str:
+    """Use only fixed SQL literals so reading legacy rows needs no migration."""
+    if _has_demo_report_base(conn):
+        return "demo_report_base"
+    return "NULL AS demo_report_base"
+
+
+def published_report_path(output_dir: Path, row: sqlite3.Row) -> str | None:
+    stored = row["report_path"]
+    base = row["demo_report_base"]
+    if base is None:
+        return stored
+    return str(warehouse_report_path(output_dir, stored, base))
+
+
 def load_audit_report_path(output_dir: Path, run_id: str) -> Path | None:
     conn = _connect(output_dir)
     if conn is None:
         return None
     try:
         row = conn.execute(
-            "SELECT report_path FROM audit_runs WHERE run_id = ?",
+            f"SELECT report_path, {report_base_column(conn)} FROM audit_runs WHERE run_id = ?",
             (run_id,),
         ).fetchone()
     finally:
         conn.close()
-    if not row or not row["report_path"]:
-        return None
-    return Path(row["report_path"])
+    stored = published_report_path(output_dir, row) if row else None
+    return Path(stored) if stored else None
 
 
 def load_campaign_run(output_dir: Path, run_id: str) -> dict | None:
@@ -2268,8 +2313,8 @@ def load_latest_audit_runs(
         return []
     try:
         rows = conn.execute(
-            """
-            SELECT run_id, username, generated_at, run_mode, scoring_profile,
+            f"""
+            SELECT {report_base_column(conn)}, run_id, username, generated_at, run_mode, scoring_profile,
                    portfolio_baseline_size, baseline_signature, baseline_context_json, report_path, preflight_summary_json,
                    governance_summary_json, portfolio_catalog_summary_json, operating_paths_summary_json, intent_alignment_summary_json,
                    scorecards_summary_json, scorecard_programs_json,
@@ -2315,7 +2360,7 @@ def load_latest_audit_runs(
                 "portfolio_baseline_size": row["portfolio_baseline_size"],
                 "baseline_signature": row["baseline_signature"],
                 "baseline_context": json.loads(row["baseline_context_json"] or "{}"),
-                "report_path": row["report_path"],
+                "report_path": published_report_path(output_dir, row),
                 "preflight_summary": json.loads(row["preflight_summary_json"] or "{}"),
                 "governance_summary": json.loads(
                     row["governance_summary_json"] or "{}"
@@ -2907,8 +2952,8 @@ def load_latest_operator_state(output_dir: Path, username: str) -> dict | None:
         return None
     try:
         row = conn.execute(
-            """
-            SELECT run_id, generated_at, report_path, preflight_summary_json,
+            f"""
+            SELECT {report_base_column(conn)}, run_id, generated_at, report_path, preflight_summary_json,
                    baseline_signature, baseline_context_json,
                    governance_summary_json, portfolio_catalog_summary_json, operating_paths_summary_json, intent_alignment_summary_json,
                    scorecards_summary_json, scorecard_programs_json,
@@ -2947,7 +2992,7 @@ def load_latest_operator_state(output_dir: Path, username: str) -> dict | None:
     return {
         "run_id": row["run_id"],
         "generated_at": row["generated_at"],
-        "report_path": row["report_path"],
+        "report_path": published_report_path(output_dir, row),
         "baseline_signature": row["baseline_signature"],
         "baseline_context": json.loads(row["baseline_context_json"] or "{}"),
         "preflight_summary": json.loads(row["preflight_summary_json"] or "{}"),

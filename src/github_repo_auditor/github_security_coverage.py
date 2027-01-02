@@ -1,6 +1,7 @@
 """Bounded, receipt-backed GitHub security coverage collection.
 
-The receipt is intentionally count-only.  It records enough provenance to make
+The receipt holds counts, and the GitHub number and severity of each open alert that
+blocks (critical, high, or a leaked secret).  It records enough provenance to make
 PortfolioTruth coverage claims auditable without persisting credentials, raw
 alerts, or secret-scanning payloads.
 """
@@ -112,7 +113,7 @@ REMOTE_REPOSITORY_STATES = frozenset(
 DEFAULT_BASE_REQUEST_LIMIT = 48
 DEFAULT_TOTAL_REQUEST_LIMIT = 75
 DEFAULT_QUOTA_RESERVE = 100
-_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _RECEIPT_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -123,6 +124,7 @@ _PROVIDER_NOT_REQUESTED_REASONS = frozenset(
         "base_request_limit",
         "collection_halted",
         "fixture_not_requested",
+        "full_page_without_pagination_link",
         "quota_reserve",
         "quota_reserve_before_pagination_complete",
         "rate_limited",
@@ -215,6 +217,15 @@ _ENDPOINTS = {
 _COUNT_KEYS = {
     "dependabot": ("critical", "high", "medium", "low"),
     "code_scanning": ("critical", "high", "warning", "note"),
+    "secret_scanning": ("open",),
+}
+_ALERTS_PER_PAGE = 100
+# Dependabot pages by cursor only; these endpoints also accept a page number.
+_NUMBERED_PAGE_PROVIDERS = ("code_scanning", "secret_scanning")
+# The severities whose alerts are listed one by one in ``open_alerts``.
+_BLOCKING_SEVERITIES = {
+    "dependabot": ("critical", "high"),
+    "code_scanning": ("critical", "high"),
     "secret_scanning": ("open",),
 }
 _CODE_SCANNING_BUCKET = {
@@ -484,8 +495,8 @@ def derive_default_attention_cohort(
         if derived.get("attention_state") not in DEFAULT_ATTENTION_STATES:
             continue
         if project_key.startswith("supp:"):
-            # Supplementary projects such as personal-ops are real portfolio
-            # identities, but they do not have a GitHub repository to query.
+            # Supplementary projects are real portfolio identities, but they do
+            # not have a GitHub repository to query.
             continue
         if not repo_full_name:
             # Active local-only projects remain in PortfolioTruth and its
@@ -593,6 +604,11 @@ def _validate_provider_reason_domain(
                 and conditional_result == "invalid_prior"
             )
             or (
+                http_status == 304
+                and reason == "unexpected_not_modified"
+                and conditional_result == "malformed"
+            )
+            or (
                 http_status is not None
                 and http_status < 500
                 and http_status not in {200, 304, 401, 403, 404, 410, 429}
@@ -620,6 +636,8 @@ def _validate_provider_conditional_domain(
         valid = (
             http_status == 200 and result == ("modified" if requested else "not_used")
         ) or (http_status == 304 and requested and result == "not_modified")
+    elif state == "not_requested" and reason == "full_page_without_pagination_link":
+        valid = result == "incomplete"
     elif state == "not_requested":
         incomplete_reasons = {
             "base_request_limit",
@@ -639,6 +657,7 @@ def _validate_provider_conditional_domain(
         valid = (
             (http_status == 200 and result == "malformed")
             or (http_status == 304 and requested and result == "invalid_prior")
+            or (http_status == 304 and result == "malformed")
             or (
                 reason is not None
                 and reason.startswith("unexpected_http_")
@@ -745,6 +764,32 @@ def _validate_normalized_remote_repository(value: dict[str, Any]) -> None:
         )
 
 
+def validate_open_alerts(provider: str, value: Any, counts: Any) -> None:
+    """Refuse a list of alerts that does not say exactly what the counts say."""
+    severities = _BLOCKING_SEVERITIES[provider]
+    if not isinstance(value, list) or not isinstance(counts, dict):
+        raise SecurityCoverageError(f"{provider}.open_alerts needs an observed result")
+    numbers: list[int] = []
+    found = {severity: 0 for severity in severities}
+    for alert in value:
+        if (
+            not isinstance(alert, dict)
+            or set(alert) != {"number", "severity"}
+            or type(alert["number"]) is not int
+            or alert["number"] < 1
+            or alert["severity"] not in severities
+        ):
+            raise SecurityCoverageError(f"{provider}.open_alerts entry is invalid")
+        numbers.append(alert["number"])
+        found[alert["severity"]] += 1
+    if numbers != sorted(set(numbers)):
+        raise SecurityCoverageError(
+            f"{provider}.open_alerts must name each alert once, in order"
+        )
+    if any(found[severity] != counts.get(severity) for severity in severities):
+        raise SecurityCoverageError(f"{provider}.open_alerts do not match the counts")
+
+
 def _provider_result(
     provider: str,
     *,
@@ -759,6 +804,7 @@ def _provider_result(
     conditional_request: bool = False,
     conditional_result: str = "not_used",
     http_classification: str | None = None,
+    open_alerts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if state not in PROVIDER_STATES:
         raise SecurityCoverageError(f"invalid provider state: {state}")
@@ -792,6 +838,8 @@ def _provider_result(
         ),
         "counts": counts if state == "observed" else None,
     }
+    if open_alerts is not None:
+        result["open_alerts"] = open_alerts
     validate_normalized_security_provider(provider, result)
     return result
 
@@ -830,7 +878,9 @@ def validate_normalized_security_provider(
         raise SecurityCoverageError(
             f"{provider} normalized result is missing fields: {missing}"
         )
-    unexpected = sorted(value.keys() - required)
+    # Receipts from before the alerts were listed have no ``open_alerts``. Its absence
+    # means "not known", never "none".
+    unexpected = sorted(value.keys() - required - {"open_alerts"})
     if unexpected:
         raise SecurityCoverageError(
             f"{provider} normalized result has unexpected fields: {unexpected}"
@@ -869,6 +919,13 @@ def validate_normalized_security_provider(
             raise SecurityCoverageError(f"{provider}.observed_at is future-dated")
     elif state != "not_requested":
         raise SecurityCoverageError(f"{provider}.observed_at is required for {state}")
+    # Only an answered request can show a full page.
+    if value.get("reason") == "full_page_without_pagination_link" and (
+        observed_at is None
+    ):
+        raise SecurityCoverageError(
+            f"{provider}.observed_at is required for a full page without a link"
+        )
 
     if max_age_hours is not None:
         if max_age_hours <= 0:
@@ -1032,6 +1089,8 @@ def validate_normalized_security_provider(
             )
 
     counts = value.get("counts")
+    if "open_alerts" in value:
+        validate_open_alerts(provider, value["open_alerts"], counts)
     if state == "observed":
         if (
             not isinstance(counts, dict)
@@ -1105,8 +1164,14 @@ def _classify_failure(provider: str, response: requests.Response) -> tuple[str, 
     return "malformed", f"unexpected_http_{status}"
 
 
-def _accumulate(provider: str, counts: dict[str, int], alerts: list[Any]) -> bool:
+def _accumulate(
+    provider: str,
+    counts: dict[str, int],
+    alerts: list[Any],
+    listed: list[dict[str, Any]],
+) -> bool:
     for alert in alerts:
+        bucket = severity = None
         if not isinstance(alert, dict):
             return False
         if provider == "dependabot":
@@ -1115,19 +1180,39 @@ def _accumulate(provider: str, counts: dict[str, int], alerts: list[Any]) -> boo
             severity = _text(
                 advisory.get("severity") or vulnerability.get("severity")
             ).lower()
-            if severity in counts:
-                counts[severity] += 1
+            bucket = severity if severity in counts else None
         elif provider == "code_scanning":
             rule = _mapping(alert.get("rule"))
             severity = _text(
                 rule.get("security_severity_level") or rule.get("severity")
             ).lower()
             bucket = _CODE_SCANNING_BUCKET.get(severity)
-            if bucket:
-                counts[bucket] += 1
         else:
-            counts["open"] += 1
+            bucket = "open"
+        if bucket:
+            counts[bucket] += 1
+        if bucket in _BLOCKING_SEVERITIES[provider]:
+            listed.append({"number": alert.get("number"), "severity": bucket})
+        elif bucket is None and severity != "none":
+            # Nobody can tell whether this alert blocks, so the list is not known.
+            listed.append({"number": None, "severity": severity})
     return True
+
+
+def _known_alerts(
+    provider: str, listed: Any, counts: Any
+) -> list[dict[str, Any]] | None:
+    """The alerts, or None when the list does not say exactly what the counts say."""
+    try:
+        validate_open_alerts(provider, listed, counts)
+    except SecurityCoverageError:
+        return None
+    return listed
+
+
+def _alert_order(alert: dict[str, Any]) -> int:
+    number = alert["number"]
+    return number if type(number) is int else 0
 
 
 def _prior_provider(
@@ -1411,14 +1496,20 @@ def _fetch_provider(
     prior: dict[str, Any],
 ) -> tuple[dict[str, Any], bool]:
     endpoint = _ENDPOINTS[provider]
-    next_url: str | None = f"{api_base_url}/repos/{repo_full_name}/{endpoint}"
-    params: dict[str, str] = {"state": "open", "per_page": "100"}
+    first_url = f"{api_base_url}/repos/{repo_full_name}/{endpoint}"
+    next_url: str | None = first_url
+    page_number = 1
+    params: dict[str, str] = {"state": "open", "per_page": str(_ALERTS_PER_PAGE)}
     headers: dict[str, str] = {}
-    prior_etag = _text(prior.get("etag"))
+    # "Not modified" would only repeat what the prior receipt knows, so a receipt
+    # that does not list its alerts is read in full once.
+    prior_etag = _text(prior.get("etag")) if "open_alerts" in prior else ""
     if prior_etag:
         headers["If-None-Match"] = prior_etag
     counts = _empty_counts(provider)
+    listed: list[dict[str, Any]] = []
     first_response = True
+    several_pages = False
     etag = last_modified = None
 
     while next_url:
@@ -1436,7 +1527,7 @@ def _fetch_provider(
         try:
             response = session.get(
                 next_url,
-                params=params if first_response else None,
+                params=params or None,
                 headers=headers if first_response else None,
                 timeout=30,
             )
@@ -1466,6 +1557,23 @@ def _fetch_provider(
             if reserve_reached:
                 budget.stop_reason = "quota_reserve"
             prior_counts = prior.get("counts")
+            # Only the first request carries the prior tag, so only its "not
+            # modified" speaks for the prior receipt.
+            if not first_response or not prior_etag:
+                # No request asked for a conditional answer here: a later page never
+                # carries the tag, and a first request without a prior tag sent none.
+                return (
+                    _provider_result(
+                        provider,
+                        state="malformed",
+                        http_status=304,
+                        reason="unexpected_not_modified",
+                        observed_at=now_iso,
+                        conditional_request=bool(prior_etag),
+                        conditional_result="malformed",
+                    ),
+                    False,
+                )
             if prior.get("state") != "observed" or not isinstance(prior_counts, dict):
                 return (
                     _provider_result(
@@ -1497,6 +1605,7 @@ def _fetch_provider(
                     },
                     conditional_request=True,
                     conditional_result="not_modified",
+                    open_alerts=prior.get("open_alerts"),
                 ),
                 reserve_reached,
             )
@@ -1526,7 +1635,9 @@ def _fetch_provider(
             page = response.json()
         except ValueError:
             page = None
-        if not isinstance(page, list) or not _accumulate(provider, counts, page):
+        if not isinstance(page, list) or not _accumulate(
+            provider, counts, page, listed
+        ):
             return (
                 _provider_result(
                     provider,
@@ -1542,6 +1653,24 @@ def _fetch_provider(
                 False,
             )
         next_url = response.links.get("next", {}).get("url")
+        page_number += 1
+        next_params: dict[str, str] = {}
+        if next_url:
+            several_pages = True
+        elif (
+            len(page) >= _ALERTS_PER_PAGE
+            and not response.links
+            and provider in _NUMBERED_PAGE_PROVIDERS
+            and not reserve_reached
+            and budget.total_requests < budget.total_limit
+        ):
+            next_url = first_url
+            next_params = {
+                "state": "open",
+                "per_page": str(_ALERTS_PER_PAGE),
+                "page": str(page_number),
+            }
+            several_pages = True
         if reserve_reached:
             budget.stop_reason = "quota_reserve"
             if next_url:
@@ -1556,8 +1685,22 @@ def _fetch_provider(
                     ),
                     True,
                 )
+        if not next_url and len(page) >= _ALERTS_PER_PAGE and not response.links:
+            # A full page without any link does not prove it was the last, and
+            # the next one could not be asked for by number.
+            return (
+                _provider_result(
+                    provider,
+                    state="not_requested",
+                    observed_at=now_iso,
+                    reason="full_page_without_pagination_link",
+                    conditional_request=bool(prior_etag),
+                    conditional_result="incomplete",
+                ),
+                reserve_reached,
+            )
         first_response = False
-        params = {}
+        params = next_params
         headers = {}
 
     result = _provider_result(
@@ -1565,12 +1708,14 @@ def _fetch_provider(
         state="observed",
         observed_at=now_iso,
         http_status=200,
-        etag=etag,
+        # A tag speaks for one page, so "not modified" could hide a later one.
+        etag=None if several_pages else etag,
         last_modified=last_modified,
         pagination_complete=True,
         counts=counts,
         conditional_request=bool(prior_etag),
         conditional_result="modified" if prior_etag else "not_used",
+        open_alerts=_known_alerts(provider, sorted(listed, key=_alert_order), counts),
     )
     return result, budget.stop_reason == "quota_reserve"
 
@@ -2386,6 +2531,8 @@ def _validate_provider(
         "zero_findings": raw_zero_findings if normalized_completed else None,
         "counts": counts,
     }
+    if state == "observed" and "open_alerts" in data:
+        normalized["open_alerts"] = data["open_alerts"]
     return validate_normalized_security_provider(
         provider,
         normalized,

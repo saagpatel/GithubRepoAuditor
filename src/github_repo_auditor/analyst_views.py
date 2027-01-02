@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import errno
 import json
+import os
 import sqlite3
+import stat
 from collections import defaultdict
 from pathlib import Path
 
-from github_repo_auditor.warehouse import WAREHOUSE_FILENAME
+from github_repo_auditor.warehouse import (
+    WAREHOUSE_FILENAME,
+    published_report_path,
+    report_base_column,
+)
 
 
 def _normalize_profile_name(report_data: dict, profile_name: str | None) -> str:
@@ -252,10 +259,11 @@ def load_run_catalog(output_dir: Path, username: str) -> list[dict]:
         return []
 
     conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
-            """
-            SELECT generated_at, report_path, run_mode, scoring_profile
+            f"""
+            SELECT generated_at, report_path, run_mode, scoring_profile, {report_base_column(conn)}
             FROM audit_runs
             WHERE username = ? AND report_path IS NOT NULL
             ORDER BY generated_at DESC
@@ -267,13 +275,76 @@ def load_run_catalog(output_dir: Path, username: str) -> list[dict]:
 
     return [
         {
-            "generated_at": row[0],
-            "report_path": row[1],
-            "run_mode": row[2],
-            "scoring_profile": row[3],
+            "generated_at": row["generated_at"],
+            "report_path": published_report_path(output_dir, row),
+            "run_mode": row["run_mode"],
+            "scoring_profile": row["scoring_profile"],
         }
         for row in rows
     ]
+
+
+def _unavailable_report(exc: OSError) -> bool:
+    return (
+        isinstance(
+            exc,
+            (FileNotFoundError, NotADirectoryError, IsADirectoryError, PermissionError),
+        )
+        or exc.errno in {errno.ELOOP, errno.ENAMETOOLONG}
+        or getattr(exc, "winerror", None) in {123, 1921}
+    )
+
+
+def _report_stat(path: Path) -> os.stat_result | None:
+    """Capture a path identity, treating unresolvable entries as unavailable."""
+    try:
+        return path.stat()
+    except ValueError:
+        return None
+    except OSError as exc:
+        if _unavailable_report(exc):
+            return None
+        raise
+
+
+def _still_named_report(path: Path, expected: os.stat_result) -> bool:
+    named = _report_stat(path)
+    return (
+        named is not None
+        and stat.S_ISREG(named.st_mode)
+        and os.path.samestat(expected, named)
+    )
+
+
+def _readable_report(
+    path: Path, expected: os.stat_result, current_path: Path | None
+) -> bool:
+    """Probe ordinary read access without trusting a stat-only permission check."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if _unavailable_report(exc) or exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK}:
+            return False
+        # An open error from a replacement does not describe our candidate.
+        # Preserve the storage error when the same regular file remains.
+        if not _still_named_report(path, expected):
+            return False
+        raise
+    try:
+        actual = os.fstat(fd)
+        if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(actual, expected):
+            return False
+        # Recheck both names with the candidate still open. A symlink or a
+        # path through ".." can follow a new current file after replacement.
+        # Lexically collapsing ".." could conflate unrelated symlink targets.
+        if current_path is not None:
+            latest = _report_stat(current_path)
+            if latest is not None and os.path.samestat(actual, latest):
+                return False
+        return _still_named_report(path, actual)
+    finally:
+        os.close(fd)
 
 
 def load_previous_report_path(
@@ -282,15 +353,23 @@ def load_previous_report_path(
     catalog = load_run_catalog(output_dir, username)
     if not catalog:
         return None
-    current_str = str(current_report_path) if current_report_path else None
+    # File identity excludes aliases. The spelling also excludes the current
+    # location if its file is replaced, without folding distinct Windows names.
+    current_name = str(current_report_path.absolute()) if current_report_path else None
+    current = _report_stat(current_report_path) if current_report_path else None
     for entry in catalog:
         report_path = entry.get("report_path")
         if not report_path:
             continue
-        if current_str and report_path == current_str:
-            continue
         path = Path(report_path)
-        if path.is_file():
+        if current_name is not None and str(path.absolute()) == current_name:
+            continue
+        candidate = _report_stat(path)
+        if candidate is None or not stat.S_ISREG(candidate.st_mode):
+            continue
+        if current is not None and os.path.samestat(candidate, current):
+            continue
+        if _readable_report(path, candidate, current_report_path):
             return path
     return None
 

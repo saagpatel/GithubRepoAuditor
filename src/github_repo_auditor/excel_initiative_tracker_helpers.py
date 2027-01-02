@@ -156,6 +156,7 @@ def build_initiative_tracker_sheet(
     subtitle_font,
     # Data source override (for tests)
     output_dir: Path | None = None,
+    initiatives: list[Initiative] | None = None,
 ) -> None:
     """Build the 'Initiative Tracker' worksheet inside *wb*.
 
@@ -181,8 +182,9 @@ def build_initiative_tracker_sheet(
         ws.column_dimensions[get_column_letter(col_idx)].width = width
 
     # Load data
-    resolved_dir = output_dir or Path("output")
-    initiatives = load_initiatives(initiatives_path(resolved_dir))
+    if initiatives is None:
+        resolved_dir = output_dir or Path("output")
+        initiatives = load_initiatives(initiatives_path(resolved_dir))
 
     if not initiatives:
         _write_empty_state(ws, wrap_alignment, subtitle_font)

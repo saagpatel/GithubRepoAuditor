@@ -856,7 +856,7 @@ def _validate_github_security_input(
     producer_commit = value.get("producer_commit")
     if producer_commit is not None and (
         not isinstance(producer_commit, str)
-        or re.fullmatch(r"[0-9a-f]{40}", producer_commit) is None
+        or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", producer_commit) is None
         or set(producer_commit) == {"0"}
     ):
         raise ValueError("PortfolioTruth GitHub security producer commit is invalid.")
@@ -978,6 +978,12 @@ def _validate_security_fields(
         or security.receipt_state in {"fresh", "stale"}
     )
     if not has_receipt_evidence:
+        expected_policy = DEFAULT_COHORT_POLICY if security.cohort_member else ""
+        if security.cohort_policy != expected_policy:
+            raise ValueError(
+                f"Unattested security cohort metadata for {project_key} is inconsistent. "
+                "Manual review required before reuse."
+            )
         if providers:
             _validate_legacy_security_fields(security, project_key)
         else:
@@ -1209,14 +1215,6 @@ def _validate_unattested_security_fields(
     ):
         raise ValueError(
             f"Unattested security evidence for {project_key} is inconsistent."
-        )
-    valid_cohort = (
-        security.cohort_member is True
-        and security.cohort_policy == "portfolio-default-attention-v1"
-    ) or (security.cohort_member is False and not security.cohort_policy)
-    if not valid_cohort:
-        raise ValueError(
-            f"Unattested security cohort metadata for {project_key} is inconsistent."
         )
 
 
@@ -2372,11 +2370,13 @@ def _validate_contract_envelope(payload: Mapping[str, Any]) -> None:
         commit = producer.get("commit")
         if (
             not isinstance(commit, str)
-            or len(commit) != 40
+            or len(commit) not in {40, 64}
             or any(char not in "0123456789abcdef" for char in commit)
             or set(commit) == {"0"}
         ):
-            raise ValueError("Producer commit must be a lowercase 40-character SHA.")
+            raise ValueError(
+                "Producer commit must be a lowercase 40 or 64 character SHA."
+            )
         for field_name in (
             "repository",
             "expected_repository",
