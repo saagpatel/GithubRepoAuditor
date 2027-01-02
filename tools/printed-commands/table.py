@@ -46,7 +46,7 @@ class PackageTable:
             prefixes = [] if doc.get("owned_prefixes") is None else doc["owned_prefixes"]
             if not isinstance(wrong_names, dict) or not isinstance(prefixes, list) or not all(isinstance(p, str) for p in [*prefixes, *wrong_names.values()]):
                 raise ValueError("`known_wrong_names` must map names to names and `owned_prefixes` must list names")
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
             raise ConfigError(f"cannot read package table {path}: {exc}") from exc
         rows: Dict[Tuple[str, str], dict] = {}
         for row in packages:
