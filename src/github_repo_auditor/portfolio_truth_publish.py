@@ -52,10 +52,11 @@ from github_repo_auditor.producer_preflight import (
     ProducerEvidence,
     verify_evidence_still_current,
 )
-from github_repo_auditor.private_identity import IdentityError, private_identity
+from github_repo_auditor.private_identity import private_identity
 from github_repo_auditor.project_registry import (
     _build_registry,
     load_source_paths,
+    read_scoring_source,
 )
 
 _PORTFOLIO_TRUTH_IN_PROCESS_LOCK = threading.Lock()
@@ -318,21 +319,9 @@ def _build_project_registry_json(snapshot, *, include_notion: bool) -> str:
     overrides_config_path = _CONFIG_DIR / "project-registry-overrides.json"
     sources = load_source_paths(overrides_config_path)
 
-    scoring_pageids: dict[str, str] = {}
-    if include_notion and sources.get("scoring_data_source_id"):
-        try:
-            from github_repo_auditor.notion_client import get_notion_token
-            from github_repo_auditor.project_registry import fetch_scoring_pageids
-
-            token = get_notion_token()
-            if token:
-                scoring_pageids = fetch_scoring_pageids(
-                    str(sources["scoring_data_source_id"]), token
-                )
-        except IdentityError:
-            raise
-        except Exception:
-            scoring_pageids = {}
+    scoring = read_scoring_source(
+        sources.get("scoring_data_source_id") if include_notion else None
+    )
 
     registry = _build_registry(
         snapshot.to_dict(),
@@ -340,9 +329,12 @@ def _build_project_registry_json(snapshot, *, include_notion: bool) -> str:
         bridge_db_path=sources["bridge_db"],
         notion_snapshot_path=sources["notion_snapshot"] if include_notion else None,
         memory_dir=sources["memory_dir"],
-        scoring_pageids=scoring_pageids,
+        scoring_pageids=scoring.value,
         overrides_config_path=overrides_config_path,
         generated_at=snapshot.generated_at,
+        settings=sources.get("settings"),
+        scoring=scoring,
+        include_notion=include_notion,
     )
     return json.dumps(registry, indent=2) + "\n"
 
