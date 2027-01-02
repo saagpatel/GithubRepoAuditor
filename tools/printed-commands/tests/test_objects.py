@@ -109,6 +109,7 @@ class ObjectTests(ToolTestCase):
         finds = yaml("{command: [npx, x], command: uvx, args: [old], args: [new]}")
         self.assertEqual([words for _, words in finds.sure], [["uvx", "new"]])
         self.assertEqual([words for pos, words in finds.bare if pos not in finds.used], [])
+        self.assertEqual(yaml("{args: null, args: [a]}").used, set())
 
     def test_strings_of_toml(self):
         for text, word in (('command = """uvx"""\nargs = ["""foo"""]', "foo"), ("command = 'uvx'\nargs = ['''foo''']", "foo"), ('command = "uvx"\nargs = ["\\U00000041b"]', "Ab")):

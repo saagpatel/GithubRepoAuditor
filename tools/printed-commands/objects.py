@@ -299,7 +299,7 @@ class _Reader:
             name = key.value if at == 1 else ""  # else more than a key stands before the mark
         if name not in KEYS:
             return
-        if name in found:
+        if name in found and found[name][1].pos >= 0:
             self.finds.used.add(found[name][1].pos)  # of two equal keys in an object the last one counts
         found[name] = (key.pos, _value(parts[at + 1 :], self.kind))
 
