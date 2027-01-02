@@ -72,7 +72,7 @@ hosting = [
 ]
 build = [
     "shiv>=1.0.8",
-    "build>=1.0",
+    "build>=1.6.1",
     "twine>=5.0",
 ]
 
