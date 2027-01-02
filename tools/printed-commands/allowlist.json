@@ -104,6 +104,54 @@
       ],
       "starts": "mcp-audit trust-diff",
       "reason": "The source of the unreleased `trust` command names itself."
+    },
+    {
+      "path": "mcp-trust/README.md",
+      "codes": [
+        "mcp-audit-unknown-command"
+      ],
+      "starts": "mcp-audit trust",
+      "reason": "Names the unreleased `trust` command as the source of imported cards, and the docs say that no release offers it yet. Remove this entry when a release does."
+    },
+    {
+      "path": "mcp-trust/docs/trust-card-import.md",
+      "codes": [
+        "mcp-audit-unknown-command"
+      ],
+      "starts": "mcp-audit trust",
+      "reason": "Names the unreleased `trust` command as the source of imported cards, and the docs say that no release offers it yet. Remove this entry when a release does."
+    },
+    {
+      "path": "mcp-trust/src/mcp_trust/catalog/trust_card.py",
+      "codes": [
+        "mcp-audit-unknown-command"
+      ],
+      "starts": "mcp-audit trust",
+      "reason": "Names the unreleased `trust` command as the source of imported cards, and the docs say that no release offers it yet. Remove this entry when a release does."
+    },
+    {
+      "path": "mcp-trust/src/mcp_trust/cli/main.py",
+      "codes": [
+        "mcp-audit-unknown-command"
+      ],
+      "starts": "mcp-audit trust",
+      "reason": "Names the unreleased `trust` command as the source of imported cards, and the docs say that no release offers it yet. Remove this entry when a release does."
+    },
+    {
+      "path": "mcp-trust/tests/test_trust_card_import.py",
+      "codes": [
+        "mcp-audit-unknown-command"
+      ],
+      "starts": "mcp-audit trust",
+      "reason": "Names the unreleased `trust` command as the source of imported cards, and the docs say that no release offers it yet. Remove this entry when a release does."
+    },
+    {
+      "path": "portfolio-mcp/src/corpus.generated.ts",
+      "codes": [
+        "mcp-audit-scan-refused"
+      ],
+      "command": "mcp-audit scan --json report.json",
+      "reason": "The text of a recorded sample receipt. It keeps the command it was generated with, and its hashed payload cannot change. Any other old command in this file still fails."
     }
   ]
 }
