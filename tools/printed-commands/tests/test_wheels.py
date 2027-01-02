@@ -352,15 +352,52 @@ class RefusalTests(ToolTestCase):
                         self.assertRaisesRegex(answers.Odd, "cannot be run", world.read)
 
     def test_a_name_that_a_terminal_and_a_window_share(self):
-        for names in (("tool", "tool"), ("tool", "Tool")):
+        for names in (("tool", "tool"), ("tool", "Tool"), ("tool", "tool.py"), ("tool.exe", "tool"), ("tool", "tool.pyw")):
             shared, plain = wheel("[console_scripts]\n{} = a:b\n[gui_scripts]\n{} = a:c\n".format(*names)), wheel("[console_scripts]\ntool = a:b\n")
             world = Release()
             world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in ((plain, "any"), (shared, "win32"))))
-            self.assertRaisesRegex(answers.Odd, "one name", world.read)
+            self.assertRaisesRegex(answers.Odd, "one file on Windows", world.read)
         for name in ("tool", "tool.exe", "tool-script.pyw"):  # a launcher that is there already is made anew
             world = Release()
             world.hold(wheel("[gui_scripts]\ntool = demo:gui\n", **{f"demo-1.0.data/scripts/{name}": ""}))
             self.assertEqual(world.read()["commands"], [] if name != "tool-script.pyw" else ["tool-script.pyw"], name)
+
+    def test_scripts_that_take_the_place_of_a_launcher(self):
+        for entries, scripts, system in (("[gui_scripts]\nTool = a:b\n", ("tool.exe",), "win32"), ("[console_scripts]\ntool = a:b\nTOOL = a:c\n", (), "any"), (None, ("tool.exe", "Tool.py"), "any"), ("[console_scripts]\nTool = a:b\n", ("tool",), "any")):
+            data = wheel(entries, **{f"demo-1.0.data/scripts/{name}": "" for name in scripts})
+            world = Release()
+            world.release((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")))
+            with self.subTest(entries=entries, scripts=scripts):
+                self.assertRaisesRegex(answers.Odd, "one file on Windows|same place", world.read)
+
+    def test_what_windows_does_not_start(self):
+        linux = wheel(None, **{"demo-1.0.data/scripts/tool": "#!python"})
+        for name in ("tool", "tool.py", "tool.sh"):
+            windows = wheel(None, **{f"demo-1.0.data/scripts/{name}": "#!python"})
+            world = Release()
+            world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in ((linux, "any"), (windows, "win_amd64"))))
+            self.assertRaisesRegex(answers.Odd, "does not start", world.read)
+
+    def test_a_broken_file_in_a_good_wheel(self):
+        """The digest of the wheel is right, and the checksum of one file in it is not."""
+        for name, text in (("RECORD", b"this is the record"), ("tool", b"this is the script")):
+            good = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(wheel(None, **{"demo-1.0.data/scripts/tool": "this is the script"}))) as old, zipfile.ZipFile(good, "w") as new:
+                for member in old.infolist():
+                    new.writestr(member, text if member.filename.endswith("RECORD") and name == "RECORD" else old.read(member))
+            world = Release()
+            world.hold(good.getvalue())
+            self.assertEqual(world.read()["commands"], ["tool"])
+            world.hold(good.getvalue().replace(text, text.upper()))
+            self.assertRaisesRegex(answers.Odd, "cannot be read", world.read)
+
+    def test_a_file_named_like_the_folder_that_describes_a_package(self):
+        for name in ("other-2.0.dist-info", "demo-1.0.dist-info"):
+            world = Release()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                world.hold(wheel(**{name: ""}))
+            self.assertRaises(answers.Odd, world.read)
 
     def test_an_answer_without_the_extras(self):
         world = Release()

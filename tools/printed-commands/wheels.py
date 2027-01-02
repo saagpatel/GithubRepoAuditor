@@ -22,6 +22,7 @@ from licenses import Stated, agreed_license, read_license
 from table import normalize_name
 
 MAX_MEMBER = 5_000_000  # of one text file in a wheel, unpacked
+MAX_SCRIPT = 300_000_000  # of one command, which may be a whole program
 
 
 _ABOUT_EXTRA = re.compile(r"""\bextra\s*={2,3}\s*["']([^"']+)["']|["']([^"']+)["']\s*={2,3}\s*extra\b""")
@@ -133,6 +134,21 @@ def read_member(archive: zipfile.ZipFile, name: str) -> str:
     return data.decode("utf-8")
 
 
+def check_script(archive: zipfile.ZipFile, name: str) -> None:
+    """Read it to its end, where its checksum is compared; an installer does not get past a broken one."""
+    left = MAX_SCRIPT
+    with archive.open(name) as member:
+        while part := member.read(1_000_000):
+            left -= len(part)
+            if left < 0:
+                raise Odd(f"{name} in the wheel is too large to be real")
+
+
+def on_windows(name: str) -> str:
+    """The launcher that Windows gets for a command: tool, tool.py and Tool.exe all become tool.exe there."""
+    return re.sub(r"\.(?:exe|py[^.]*)$", "", name.casefold())
+
+
 def read_headers(archive: zipfile.ZipFile, name: str, once: tuple[str, ...]) -> email.message.Message:
     """A file of headers, as in a mail. Those in `once` say one thing, so they may not be there twice."""
     found = email.parser.Parser().parsestr(read_member(archive, name), headersonly=True)
@@ -163,16 +179,17 @@ def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
             raise Odd(f"{wheel['filename']} holds two files for the same place")
         if odd := [n for n in members if re.match(r"[^/]+\.data/(?:.*/)?[^/]+\.(?:dist|egg)-info(?:/|$)", n, re.IGNORECASE)]:
             raise Odd(f"{wheel['filename']} holds {odd[0]}, which describes a package from a second place")
-        tops = {n.split("/")[0] for n in members if "/" in n}
+        tops = {n.split("/")[0] for n in members}  # a file with such a name as well
         infos = [t for t in tops if t.endswith(".dist-info")]
         for top in [*infos, *(t for t in tops if t.endswith(".data"))]:
             owner = top.rsplit(".", 1)[0].rsplit("-", 1)
             if len(owner) != 2 or normalize_name("pypi", owner[0]) != normalize_name("pypi", name) or not same("pypi", owner[1], version):
                 raise Odd(f"{wheel['filename']} holds {top}, which is not {name} {version}")
-        if len(infos) != 1:
+        if len(infos) != 1 or infos[0] in members:
             raise Odd(f"{wheel['filename']} does not say which package it holds")
         if f"{infos[0]}/RECORD" not in members:
             raise Odd(f"{wheel['filename']} has no RECORD, and is not installed without one")
+        read_member(archive, f"{infos[0]}/RECORD")
         layout = read_headers(archive, f"{infos[0]}/WHEEL", ("Wheel-Version",)).get("Wheel-Version", "")
         if not re.fullmatch(r"1\.[0-9]+", layout.strip()):
             raise Odd(f"{wheel['filename']} is a wheel of version {layout[:20]!r}, and only 1.x is read")
@@ -194,18 +211,23 @@ def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
             extras.asked.update(_plain(asked))
         scripts = {name for name, _ in entries.get("console_scripts", [])}
         silent = set(command_names([name for name, _ in entries.get("gui_scripts", [])], "the wheel"))  # they start without a terminal
-        if not {name.casefold() for name in silent}.isdisjoint(name.casefold() for name in scripts):
-            raise Odd(f"{wheel['filename']} gives one name to a command for a terminal and to one without")
         made = scripts | silent
+        launchers = [*map(on_windows, scripts), *map(on_windows, silent)]
         for member in archive.infolist():
             if m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", member.filename):
                 script = re.sub(r"(?i)(?:\.exe|-script\.py|\.pya)$", "", m.group(1))
+                check_script(archive, member.filename)
                 if script in made or m.group(1) in made:  # tool-script.py and tool.exe only start the entry called tool
                     continue
+                if windows and not m.group(1).casefold().endswith(".exe"):
+                    raise Odd(f"{wheel['filename']} holds the script {m.group(1)!r}, which Windows does not start by its name")
                 if not windows and not can_run(member):
                     raise Odd(f"{wheel['filename']} holds the script {m.group(1)!r} as a file that cannot be run")
                 # a compiled command has .exe at its end in a wheel for Windows, and is called without it
                 scripts.add(re.sub(r"(?i)\.exe$", "", m.group(1)) if windows else m.group(1))
+                launchers.append(on_windows(m.group(1)))
+        if len(set(launchers)) < len(launchers):
+            raise Odd(f"{wheel['filename']} has two commands that are one file on Windows")
     stated = read_license({"license_expression": about.get("License-Expression"), "license": about.get("License"), "classifiers": about.get_all("Classifier")})
     return Wheel(command_names(scripts, "the wheel"), extras, stated)
 
