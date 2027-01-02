@@ -147,7 +147,7 @@ def load_allowlist(path: Optional[Path]) -> List[AllowEntry]:
         entries = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=once)["entries"]
         if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
             raise ValueError("`entries` must be a list of objects")
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
         raise ConfigError(f"cannot read allowlist {Path(path).name if private else path}: {'it is not valid' if private else exc}") from (None if private else exc)
     out = []
     for i, e in enumerate(entries):
