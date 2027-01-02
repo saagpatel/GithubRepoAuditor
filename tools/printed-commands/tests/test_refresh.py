@@ -19,12 +19,12 @@ from support import TOOL, ToolTestCase, new_folder
 import answers
 import download
 import refresh_packages as refresh
-import stores
 from npm_answers import MISSING, NOT_TEXT, NPM, set_at
-from stores import LIVE, PYPI, SHA
+from stores import LIVE, PYPI, SHA, World as Stores
 from wheel_files import ABOUT, SDIST, listed, sdist, wheel
 
-class World(stores.World):
+
+class World(Stores):
     """The stores, and the repo and the table as well."""
 
     def git(self, repo: str, *args: str) -> str:
