@@ -33,11 +33,11 @@ SECRET_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "secrets"
 SECRET_SUFFIXES = {".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".keystore", ".ppk", ".asc", ".gpg", ".kdbx", ".age"}
 _EXAMPLE = r"(?!(?:example|sample|template|dist)$)"
 _SECRET_NAME = re.compile(
-    rf".*\.env(?:\.(?:local|ci|test|live|dev\w*|prod\w*|stag\w*))?|\.env[._-]{_EXAMPLE}.*|\.envrc(?:\.{_EXAMPLE}.*)?|\.dev\.vars(?:\.{_EXAMPLE}.*)?"
+    rf".*\.env(?:\.(?:local|ci|qa|test|live|preview|dev|development|prod|production|stage|staging))*|\.env[._-]{_EXAMPLE}.*|\.envrc(?:\.{_EXAMPLE}.*)?|\.dev\.vars(?:\.{_EXAMPLE}.*)?"
     rf"|\.(?:npmrc|pypirc|netrc|git-credentials|htpasswd|pgpass|dockercfg|boto|s3cfg|terraformrc|vault-token|my\.cnf|yarnrc)(?:\.{_EXAMPLE}.*)?"
     r"|_netrc|id_(?:rsa|dsa|ecdsa|ed25519)(?:[_.-].*)?|auth\.json|.*\.tfvars(?:\.json)?|.*\.tfstate|rclone\.conf|.*firebase-adminsdk.*\.json|.*\.ovpn|kubeconfig"
     r"|(?:.*[._-])?(?:credentials?|secrets?|service[._-]?account|api[._-]?keys?|(?:access|auth)?[._-]?tokens?|passwords?|private[._-]?keys?)"
-    r"(?:(?:[._-].*)?\.(?:json[c5]?|ya?ml|toml|ini|txt|env|cfg|conf|csv|tsv|xml|plist|properties|local|sh))?",
+    r"(?:(?:[._-].*)?\.(?:json[c5]?|ya?ml|toml|ini|txt|env|cfg|conf|csv|tsv|xml|plist|properties|local))?|(?:secrets?|credentials?|tokens?|passwords?)\.sh",
     re.IGNORECASE,
 )
 
