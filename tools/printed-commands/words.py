@@ -27,13 +27,14 @@ def _open_quote(before: str) -> Optional[str]:
 
 
 _QUOTE_IN_QUOTES = re.compile(r"""'(?:\\'|"'")'""")  # how a shell writes a quote inside single quotes: 'it'\''s' or 'it'"'"'s'
-_BACKSLASHES = re.compile(r"""((?:\\\\)+)(?=\\?(?:[\s<>&|;()#$*!\[\]"']|$))""")
+_BACKSLASHES = re.compile(r"""\\{2,}(?P<mark>(?=[\s<>&|;()#$*!\[\]"']|$))?""")
 _CLOSED = {'"': re.compile(r'"(?:[^"\\\r\n]|\\[^\r\n])*+"'), "'": re.compile(r"'[^'\r\n]*+'"), "`": re.compile(r"`[^`\r\n]*+`")}
 
 
 def _closing(s: str, start: int) -> int:
-    """Where the quote that opens at `start` is closed on its line, or -1. In double quotes \\" is a letter."""
-    m = _CLOSED[s[start]].match(s, start, start + 4000)
+    """Where the quote that opens at `start` is closed on its line, or -1. In double quotes \\" is a letter. A text of more than
+    20,000 letters counts as not closed."""
+    m = _CLOSED[s[start]].match(s, start, start + 20_000)
     return m.end() - 1 if m else -1
 
 
@@ -135,9 +136,10 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                     break
                 depth -= 1
             elif ch == "\\" and (run := _BACKSLASHES.match(s, j)):  # before a mark of the shell two of them are one letter; C:\\x is a path
-                buf.append("\\" * (len(run.group(1)) // 2))
+                count = len(run.group(0))
+                buf.append("\\" * (count // 2 if run.group("mark") is not None else count))
                 solid = len(buf)
-                j = run.end()
+                j += count - (count % 2 if run.group("mark") is not None else 0)  # an odd one escapes the mark
                 continue
             elif ch == "\\" and s[j + 1 : j + 2] in ("'", '"') and before.count(s[j : j + 2]) % 2:
                 stop_after = True  # \"uvx foo\" in a text that has quotes of its own
