@@ -177,7 +177,8 @@ def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
                 raise Odd(f"{wheel['filename']} holds {top}, which is not {name} {version}")
         if len(infos) != 1:
             raise Odd(f"{wheel['filename']} does not say which package it holds")
-        if odd := [n for n in members if n.casefold() == f"{infos[0]}/entry_points.txt".casefold() and not n.endswith("/entry_points.txt")]:
+        listed = f"{infos[0]}/entry_points.txt"
+        if odd := [n for n in members if n.casefold() == listed.casefold() and n != listed]:
             raise Odd(f"{wheel['filename']} holds {odd[0]}, which only some disks find")
         if f"{infos[0]}/RECORD" not in members:
             raise Odd(f"{wheel['filename']} has no RECORD, and is not installed without one")
@@ -190,7 +191,7 @@ def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
         agrees = normalize_name("pypi", about.get("Name", "")) == normalize_name("pypi", name) and same("pypi", about.get("Version", ""), version)
         if not agrees:
             raise Odd(f"the METADATA in {wheel['filename']} does not agree with what PyPI says")
-        entries = entry_points(read_member(archive, f"{infos[0]}/entry_points.txt")) if f"{infos[0]}/entry_points.txt" in members else {}
+        entries = entry_points(read_member(archive, listed)) if listed in members else {}
         for command, target in entries.get("console_scripts", []) + entries.get("gui_scripts", []):
             asked = extras_of(target)
             if asked is None:

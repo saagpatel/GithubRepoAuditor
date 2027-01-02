@@ -109,9 +109,10 @@ class WheelTests(ToolTestCase):
             world = Release()
             world.hold(wheel(**{name: ""}))
             self.assertRaisesRegex(answers.Odd, "too long to be real", world.read)
-        world = Release()
-        world.hold(wheel(None, **{"demo-1.0.dist-info/ENTRY_POINTS.TXT": "[console_scripts]\nx = a:b\n"}))
-        self.assertRaisesRegex(answers.Odd, "only some disks find", world.read)
+        for name in ("demo-1.0.dist-info/ENTRY_POINTS.TXT", "demo-1.0.DIST-INFO/entry_points.txt"):
+            world = Release()
+            world.hold(wheel(None, **{name: "[console_scripts]\nx = a:b\n"}))
+            self.assertRaisesRegex(answers.Odd, "only some disks find", world.read)
 
     def test_extras_that_a_command_needs(self):
         for asked, good in (("", True), (" [x]", True), ("[b,x]", True), ("[b, x]", True), (" [ b,x ]", True), (" [ b , X ]", False), ("[b ,x]", False), ("[missing]", False), ("[x, missing]", False), ("[bad name]", False), ("[,]", False), ("[x,]", False), ("[]", False), ("[x][b]", False), ("[x] b", False)):
