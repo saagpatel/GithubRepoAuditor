@@ -150,6 +150,15 @@ class CommandTests(ToolTestCase):
         self.found("a.jsonl", '{"m": "pip ' + '\\"a\\" ' * 30_000)
         self.assertLess(time.process_time() - start, 5)
 
+    def test_a_launcher_in_a_quoted_value(self):
+        for text in ('uvx --from mcp-audits mcp-audit check --config "uvx mcp-audit"', "npx foo --note 'see uvx bar'", "uvx foo \"a 'b' uvx bar\""):
+            self.assertEqual(len(commands(text)), 1, text)
+        for text in ("npx inspector uvx checkseal", 'npx inspector --name "a b" uvx checkseal', 'npx concurrently "uvx checkseal" "ls"'):
+            self.assertEqual([c.specs[0].name for c in commands(text)][1:], ["checkseal"], text)
+
+    def test_the_environment_of_pipx_inject(self):
+        self.assertEqual([[s.name for s in c.specs] for c in commands("pipx inject mcp-audits-lab pytest mcp-audits==4.2.0")], [["pytest", "mcp-audits"]])
+
 
 if __name__ == "__main__":
     unittest.main()

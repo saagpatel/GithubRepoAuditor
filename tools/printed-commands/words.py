@@ -17,7 +17,7 @@ _AFTER_QUOTE = re.compile(r"[\s;&|)\]`<>]|[.,:!?]+(?:[\s`<]|$)|$")  # what may f
 _QUOTE = re.compile(r"""\\.|(?<=\w)'(?=\w)|(["'`])""")
 
 
-def _open_quote(before: str) -> Optional[str]:
+def open_quote(before: str) -> Optional[str]:
     """The quote that is open at the end of this text. One in a word, as in don't, or inside other quotes is a letter."""
     is_open: Optional[str] = None
     for m in _QUOTE.finditer(before):
@@ -101,7 +101,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                 if opener and nxt in ("", " ", "\t", ",", ")", "]", ";", "\r", "\n"):
                     # "," is an argument when every quote before it is closed; otherwise this one closes the text around the command
                     close = _closing(s, j)
-                    around = around or [_open_quote(before)]
+                    around = around or [open_quote(before)]
                     opener = close > 0 and ch != around[0] and _AFTER_QUOTE.match(s, close + 1) is not None
                 if not opener and j > i and (glued := _GLUED.match(s, j)) and _AFTER_QUOTE.match(s, glued.end()):
                     opener = True

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 from units import COMMAND_KEY, Unit, fenced, tick_runs
-from words import is_placeholder, shellish, strip_trailing_punct, tokenize
+from words import is_placeholder, open_quote, shellish, strip_trailing_punct, tokenize
 
 def _flags(values: str) -> str:
     """Flags between a tool and its verb: pip -q install, npm --prefix web install. Only `values` take one there."""
@@ -260,6 +260,8 @@ def build_command(launcher_text: str, tokens: List[str], line: int, text: str, l
     if not runner and level < 2:
         end = next((i for i, word in enumerate(pos) if word.lower() in _PROSE or (i and inside and word.isalpha())), len(pos))
         pos = pos[:end]  # the sentence goes on after the packages
+    if launcher == "pipx inject":
+        pos = pos[1:]  # the first one names an environment, which may have a name of its own
     if launcher in NPM_LAUNCHERS:
         cmd.store = "npm"
         read = _npm_spec
@@ -389,6 +391,14 @@ def unit_commands(unit: Unit) -> Iterator[Command]:
             yield cmd
 
 
+_TAKES_COMMANDS = {"concurrently", "nodemon"}  # as texts in quotes
+
+
+def _starts_another(text: str, start: int, at: int, places: Dict[int, str], runs: str) -> bool:
+    """Whether the launcher at `at` is a word of its own after the command, and not a part of a quoted value."""
+    return at in places if places else runs in _TAKES_COMMANDS or open_quote(text[start:at]) is None
+
+
 def find_commands(line_no: int, text: str, floor: int = 1, nested: bool = False, words: Optional[List[str]] = None) -> Iterator[Command]:
     """The commands in one line of text. `words` are its exact words, when the file gave them as a list."""
     places = word_places(text, words) if words else {}
@@ -433,7 +443,7 @@ def find_commands(line_no: int, text: str, floor: int = 1, nested: bool = False,
             cmd.start = m.start("l") if m.group("l") else m.start()
             yield cmd
             if cmd.run_command and not nested:  # npx SOME-TOOL uvx OUR-PACKAGE: a runner can start another one
-                inner = next((n for n in LAUNCHER_RE.finditer(text, m.end(), end) if not (n.group("l") or "mcp-audit").startswith("mcp-audit")), None)
+                inner = next((n for n in _INSTALLER_RE.finditer(text, m.end(), end) if _starts_another(text, m.end(), n.start(), places, cmd.run_command)), None)
                 if inner:
                     own = [places[p] for p in places if p >= inner.start()] if inner.start() in places else None
                     for second in find_commands(line_no, text[inner.start() : end], 2, nested=True, words=own):
