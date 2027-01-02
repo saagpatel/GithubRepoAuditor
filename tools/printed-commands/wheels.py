@@ -162,7 +162,9 @@ def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
         if odd := [n for n in members if "\\" in n or not {"", ".", ".."}.isdisjoint(n.removesuffix("/").split("/"))]:
             raise Odd(f"{wheel['filename']} holds {odd[0]}, which an installer writes to another place")
         places = [n.casefold() for n in members if not n.endswith("/")]  # many disks do not tell capitals apart
-        folders = {n.casefold()[: m.start()] for n in members for m in re.finditer("/", n)}
+        if any(len(n) > 1000 or n.count("/") > 50 for n in members):
+            raise Odd(f"{wheel['filename']} holds a file with a path that is too long to be real")
+        folders = {n[: m.start()].casefold() for n in members for m in re.finditer("/", n)}
         if len(set(places)) < len(places) or not folders.isdisjoint(places):
             raise Odd(f"{wheel['filename']} holds two files for the same place")
         if odd := [n for n in members if re.match(r"[^/]+\.data/(?!$|data/(?:$|share/))", n, re.IGNORECASE)]:
@@ -175,6 +177,8 @@ def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
                 raise Odd(f"{wheel['filename']} holds {top}, which is not {name} {version}")
         if len(infos) != 1:
             raise Odd(f"{wheel['filename']} does not say which package it holds")
+        if odd := [n for n in members if n.casefold() == f"{infos[0]}/entry_points.txt".casefold() and not n.endswith("/entry_points.txt")]:
+            raise Odd(f"{wheel['filename']} holds {odd[0]}, which only some disks find")
         if f"{infos[0]}/RECORD" not in members:
             raise Odd(f"{wheel['filename']} has no RECORD, and is not installed without one")
         read_member(archive, f"{infos[0]}/RECORD")

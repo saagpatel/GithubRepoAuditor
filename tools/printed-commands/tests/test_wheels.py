@@ -86,7 +86,7 @@ class WheelTests(ToolTestCase):
                     world.read()
 
     def test_two_files_for_one_place(self):
-        for name in ("demo-1.0.dist-info/metadata", "Demo/__init__.py", "demo", "Demo", "demo-1.0.dist-info", "demo/__init__.py/x", "Demo/__INIT__.py/"):
+        for name in ("demo-1.0.dist-info/metadata", "Demo/__init__.py", "demo", "Demo", "demo-1.0.dist-info", "demo/__init__.py/x", "Demo/__INIT__.py/", "DEMO/__init__.py/a/b"):
             world = Release()
             world.hold(wheel(None, **{name: ""}))
             with self.subTest(name), self.assertRaisesRegex(answers.Odd, "same place|which is not demo"):
@@ -94,6 +94,24 @@ class WheelTests(ToolTestCase):
         world = Release()
         world.hold(wheel(**{"demo/": "", "demo/a/": "", "demo/a/b": "", "demo/b": ""}))
         self.assertEqual(world.read()["commands"], ["other", "tool"])
+
+    def test_names_with_letters_of_other_languages(self):
+        for names, good in ((("demo/s", "demo/\u00df/x"), True), (("demo/ss", "demo/\u00df/x"), False), (("demo/\u00df", "demo/SS"), False)):
+            world = Release()
+            world.hold(wheel(**dict.fromkeys(names, "")))
+            if good:
+                self.assertEqual(world.read()["commands"], ["other", "tool"])
+            else:
+                self.assertRaisesRegex(answers.Odd, "same place", world.read)
+
+    def test_paths_that_no_real_wheel_has(self):
+        for name in ("a/" * 8000 + "x", "demo/" + "x" * 2000):
+            world = Release()
+            world.hold(wheel(**{name: ""}))
+            self.assertRaisesRegex(answers.Odd, "too long to be real", world.read)
+        world = Release()
+        world.hold(wheel(None, **{"demo-1.0.dist-info/ENTRY_POINTS.TXT": "[console_scripts]\nx = a:b\n"}))
+        self.assertRaisesRegex(answers.Odd, "only some disks find", world.read)
 
     def test_extras_that_a_command_needs(self):
         for asked, good in (("", True), (" [x]", True), ("[b,x]", True), ("[b, x]", True), (" [ b,x ]", True), (" [ b , X ]", False), ("[b ,x]", False), ("[missing]", False), ("[x, missing]", False), ("[bad name]", False), ("[,]", False), ("[x,]", False), ("[]", False), ("[x][b]", False), ("[x] b", False)):
