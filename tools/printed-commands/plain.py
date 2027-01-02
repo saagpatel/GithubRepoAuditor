@@ -21,7 +21,7 @@ _TYPE = re.compile(r"^[ \t]*(?:(?:export|declare|default)\s+)*(?:type\s+[\w$]+(?
 _MORE = re.compile(r"[ \t]*(?:[\[(+?|&*%-]|(?:if|or|and|in|is|as|instanceof)\b)|\s*\.\w")  # a list that is a part of a sum
 _KEY_BEFORE = re.compile(r"""\b(?:command|args|entrypoint)["']?\s*[:=]\s*$""")
 _LINES_OF_NOTES = re.compile(r"^[ \t]*/\*", re.M)
-_STRING_OR_BRACKET = re.compile(r"""(?P<text>(?<!\w)(?:"(?:[^"\\\n]|\\.){0,2000}+"|'(?:[^'\\\n]|\\.){0,2000}+'))|[\[\]{}()]""")
+_STRING_OR_BRACKET = re.compile(r"""(?P<text>(?<![\w\\])(?:"(?:[^"\\\n]|\\.){0,2000}+"|'(?:[^'\\\n]|\\.){0,2000}+'))|[\[\]{}()]""")
 
 
 class _Open:

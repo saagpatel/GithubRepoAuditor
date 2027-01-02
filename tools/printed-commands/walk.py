@@ -94,11 +94,11 @@ def admit(root: Path) -> Tuple[Optional[Path], str]:
         repo = next((part for part in reversed(place.parents) if (part / ".git").exists()), None)
         if repo and real != repo.resolve() / place.relative_to(repo):
             return None, "is reached by a link in a repo, which is not followed"
+        for one in (place, real):
+            if any(is_secret_folder(part) for part in one.parts) or (may_hold_secrets(one) and not one.is_dir()):
+                return None, _CLOSED
     except (OSError, RuntimeError) as exc:  # a link that leads to itself is a RuntimeError in Python 3.12
         return None, f"cannot be reached: {getattr(exc, 'strerror', None) or 'a link leads to itself'}"
-    for one in (place, real):
-        if any(is_secret_folder(part) for part in one.parts) or (may_hold_secrets(one) and not one.is_dir()):
-            return None, _CLOSED
     return real, ""
 
 
