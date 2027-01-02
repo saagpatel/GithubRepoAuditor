@@ -136,6 +136,21 @@ class SpecTests(ToolTestCase):
         for good in ("[alpha|beta]", "NAME[@PROFILE]", "INTEGER RANGE", "HOST:PORT"):
             self.assertTrue(self.generate(changed={("pin", "--help"): pin.replace("TEXT", good)})[0], good)
 
+    def test_names_of_options(self):
+        pin = HELP[("pin", "--help")]
+        for name in ("--add=TEXT", "--add/--no-add", "--add[=TEXT]", "---add", "--1", "-", "--", "--add|-a", "--add,-a", "--a.b", "--add:"):
+            self.assertEqual(self.generate(changed={("pin", "--help"): pin.replace("--add TEXT", name)}), (False, "old"), name)
+        for name in ("-a, --add TEXT", "--add / --no-add", "-a, --add_it"):
+            self.assertTrue(self.generate(changed={("pin", "--help"): pin.replace("--add TEXT", name)})[0], name)
+
+    def test_lists_that_do_not_agree(self):
+        root, every, pin = HELP[("--help",)], HELP[("--help-all",)], HELP[("pin", "--help")]
+        group = pin.replace("NAME", "COMMAND [ARGS]...") + "\nCommands:\n  keygen  Make\n"
+        more = {("--help-all",): every + "  pin keygen  Make\n", ("pin", "keygen", "--help"): pin.replace("pin", "pin keygen")}
+        self.assertTrue(self.generate(changed={**more, ("pin", "--help"): group})[0])
+        self.assertEqual(self.generate(changed={**more, ("pin", "--help"): group, ("--help",): root + "  pin rotate-key  Turn\n"}), (False, "old"))
+        self.assertEqual(self.generate(changed=more), (False, "old"))  # pin takes a NAME, and no command
+
     def test_a_command_line_that_ignores_what_it_does_not_know(self):
         self.assertEqual(self.generate(hidden={gen_cli_spec.NO_OPTION: (0, HELP[("check", "--help")], "")}), (False, "old"))
 

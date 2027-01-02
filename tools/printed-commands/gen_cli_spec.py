@@ -60,7 +60,7 @@ class NotUnderstood(Exception):
 
 
 _METAVAR = re.compile(r"(?!\S*\.\.\.$)[^\s\[\]|]+(?:\[[^\s\[\]|]+\])*(?: RANGE)?|\[[^\[\]|]+(?:\|[^\[\]|]+)*\]")  # one value: NAME, NAME[@PROFILE], INTEGER RANGE or [one|two]
-_OPT_LINE = re.compile(r"  (?P<names>-[^\s,]+(?:,\s*-[^\s,]+)*(?:\s+/\s+--[\w-]+)?)(?:(?P<gap>\s+)(?P<rest>\S.*))?")
+_OPT_LINE = re.compile(r"  (?P<names>--?[A-Za-z][\w-]*(?:, --?[A-Za-z][\w-]*)*(?: / --?[A-Za-z][\w-]*)?)(?:(?P<gap>\s+)(?P<rest>\S.*))?")
 _COMMAND_LINE = re.compile(r"  ([a-z][\w-]*(?: [a-z][\w-]*)*)(?:\s{2,}.*)?")
 _IS_OPTIONS = re.compile(r"(?:.*\s)?options:", re.I)  # also a group such as `Output options:`
 
@@ -177,8 +177,8 @@ def build(version: str) -> dict:
         if not is_group:
             raise NotUnderstood("a usage line of mcp-audit without commands")
         root = {"options": parse_options(root_help), "commands": {}, "args": arguments}
-        listed = {path[0] for path in command_paths(root_help)}  # both lists must name the same top commands
-        if ["check"] not in paths or not listed or not listed <= {path[0] for path in paths}:
+        listed = {tuple(path) for path in command_paths(root_help)}  # --help-all names all of these, and more
+        if ["check"] not in paths or not listed or not listed <= set(map(tuple, paths)):
             raise SystemExit(f"error: the help text of mcp-audits {version} was not understood; nothing was written")
         helps: Dict[str, str] = {}
         for path in sorted(paths, key=len):  # parents before children
@@ -191,7 +191,8 @@ def build(version: str) -> dict:
                 parent = (parent.get("commands") or {}).get(part)
                 if parent is None:
                     raise NotUnderstood(f"{' '.join(path)} is listed without the command it belongs to")
-            parent.setdefault("commands", {})
+            if "commands" not in parent:
+                raise NotUnderstood(f"{' '.join(path)} is listed below a command that takes no others")
             arguments, is_group = parse_usage_args(text, path)
             entry = {"options": parse_options(text), "args": arguments}
             below = {tuple([*path, *sub]) for sub in command_paths(text)}
