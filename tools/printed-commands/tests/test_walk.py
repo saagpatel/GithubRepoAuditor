@@ -8,7 +8,7 @@ import unittest.mock
 from pathlib import Path
 
 from support import ToolTestCase, new_folder
-from walk import SKIP_DIRS, admit, iter_files, may_hold_secrets, read_text
+from walk import SKIP_DIRS, admit, is_secret_folder, iter_files, may_hold_secrets, read_text
 
 
 class WalkTests(ToolTestCase):
@@ -136,6 +136,64 @@ class WalkTests(ToolTestCase):
                     self.assertTrue(one.is_symlink() is False or read_text(one) is None)
                 place.unlink()
                 place.write_text("x")
+
+    def test_names_of_a_desktop_for_a_copy(self):
+        for mark in (" (copy)", " (copy 2)", " (another copy)", " (3rd copy)", "(1)", " copy 3", " - Copy", " - Copy (2)"):
+            for stem, ending in (("credentials", ".json"), (".env", ""), ("server.pem", ""), ("allowlist.private", ".json"), ("server", ".pem")):
+                self.assertTrue(may_hold_secrets(Path(f"{stem}{mark}{ending}")), (stem, mark, ending))
+            for stem, ending in (("README", ".md"), ("config", ".json")):
+                self.assertFalse(may_hold_secrets(Path(f"{stem}{mark}{ending}")), (stem, mark, ending))
+            self.assertTrue(is_secret_folder(f".ssh{mark}"))
+
+    def test_a_secret_folder_that_turns_into_a_file(self):
+        root = new_folder()
+        (root / ".env").mkdir()
+        real, _ = admit(root / ".env")
+        (root / ".env").rmdir()
+        (root / ".env").write_text("uvx a")
+        with unittest.mock.patch("walk.admit", return_value=(real, "")):
+            unread: list = []
+            self.assertEqual((list(iter_files(root / ".env", SKIP_DIRS, unread)), len(unread)), ([], 1))
+        unread = []
+        self.assertIsNone(read_text(root / ".env", unread))
+        self.assertEqual(unread, [(str(root / ".env"), "may hold secrets, so it is not opened")])
+
+    def test_a_folder_swapped_right_before_it_is_listed(self):
+        for name in ("", "a", "a/b"):
+            home, listed = new_folder(), []
+            root, outside = home / "repo", home / "outside"
+            for place in (root, outside):
+                (place / "a/b").mkdir(parents=True)
+                (place / "a/b" / f"{place.name}.md").write_text("uvx a")
+            real = os.open
+
+            def swap(path, flags, *args, root=root, outside=outside, name=name, real=real, **more):
+                if path == (root / name).name and not listed:
+                    listed.append(path)
+                    (root / name).rename(root.parent / "old")
+                    (root / name).symlink_to(outside / name)
+                return real(path, flags, *args, **more)
+
+            unread: list = []
+            with unittest.mock.patch("walk.os.open", swap):
+                found = list(iter_files(root, SKIP_DIRS, unread))
+            self.assertEqual((found, len(listed), len(unread)), ([], 1, 1), name)
+
+    def test_what_cannot_be_looked_at(self):
+        root = new_folder()
+        for name in ("a", "b"):
+            (root / name).mkdir()
+            (root / name / "x.md").write_text("uvx a")
+        (root / "a").chmod(0)
+        try:
+            for path, want in ((root / "a/x.md", []), (root, ["x.md"])):
+                unread: list = []
+                self.assertEqual(([p.name for p in iter_files(path, SKIP_DIRS, unread) if read_text(p, unread)], len(unread)), (want, 1), path)
+        finally:
+            (root / "a").chmod(0o700)
+        with unittest.mock.patch.object(Path, "is_symlink", side_effect=PermissionError(13, "Permission denied")):
+            unread = []
+            self.assertEqual((list(iter_files(root, SKIP_DIRS, unread)), unread), ([], [(str(root), "Permission denied")]))
 
     def test_what_is_swapped_after_the_check(self):
         """A file or a folder on the way that turns into a link before it is opened."""

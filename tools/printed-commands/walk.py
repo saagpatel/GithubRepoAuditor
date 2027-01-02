@@ -1,11 +1,12 @@
 """Which files to read, and how to read them."""
 from __future__ import annotations
 
+import functools
 import os
 import re
 import stat
 from pathlib import Path
-from typing import Iterator, Optional, Tuple
+from typing import Callable, Iterator, Optional, Tuple
 
 MAX_FILE_BYTES = 20_000_000
 
@@ -41,11 +42,11 @@ _SECRET_NAME = re.compile(
 )
 
 
-_COPY = re.compile(r"(?:\.(?:bak|old|orig|save|sw[a-p]|backup|tmp|copy|\d{1,3})\d*|\.?~\d*~?|[ _-]+copy(?:[ _-]?\d+)?|\s*\(\d+\)| \d{1,3}|#)$", re.IGNORECASE)
+_COPY = re.compile(r"(?:\.(?:bak|old|orig|save|sw[a-p]|backup|tmp|copy|\d{1,3})\d*|\.?~\d*~?|[ _-]+copy(?:[ _-]?\d+)?|[ _-]*\((?:\d+|(?:(?:\d+\w{2}|another) )?copy(?: \d+)?)\)| \d{1,3}|#)$", re.IGNORECASE)
 
 
 def _originals(name: str) -> Iterator[str]:
-    """This name, and those it may be a copy of, as editors and people make them: "x copy.json", "x (1).json", "x.json~"."""
+    """This name, and those it may be a copy of, as editors and people make them: "x copy.json", "x (1).json", "x (copy).json", "x.json~"."""
     todo, seen = [name], {""}
     while todo:
         name = todo.pop()
@@ -61,6 +62,7 @@ def _originals(name: str) -> Iterator[str]:
             todo.append(name[1:])
 
 
+@functools.lru_cache(4096)
 def is_secret_folder(name: str) -> bool:
     return any(one.casefold() in SECRET_DIRS for one in _originals(name))
 
@@ -71,6 +73,9 @@ def may_hold_secrets(path: Path) -> bool:
     return any(
         name.casefold().endswith((".private.json", *SECRET_SUFFIXES)) or _SECRET_NAME.fullmatch(name) for name in _originals(path.name)
     )
+
+
+_CLOSED = "may hold secrets, so it is not opened"
 
 
 def admit(root: Path) -> Tuple[Optional[Path], str]:
@@ -86,46 +91,98 @@ def admit(root: Path) -> Tuple[Optional[Path], str]:
         return None, f"cannot be reached: {getattr(exc, 'strerror', None) or 'a link leads to itself'}"
     for one in (place, real):
         if any(is_secret_folder(part) for part in one.parts) or (may_hold_secrets(one) and not one.is_dir()):
-            return None, "may hold secrets, so it is not opened"
+            return None, _CLOSED
     return real, ""
 
 
-def iter_files(root: Path, skip_dirs: set, unread: Optional[list] = None) -> Iterator[Path]:
-    """Files under root, each by its real path, without those that may hold secrets. Folders that cannot be listed are added
-    to `unread` as (path, reason)."""
-    real, why = (None, "is a link, which is not followed") if root.is_symlink() else admit(root)
-    if real is None:
-        if unread is not None:
-            unread.append((str(root), why))
-        return
-    if not real.is_dir():
-        yield real
-        return
-    for dirpath, dirnames, filenames in os.walk(real, onerror=lambda exc: unread.append((exc.filename, exc.strerror)) if unread is not None else None):
-        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not is_secret_folder(d))
-        for name in sorted(filenames):
-            p = Path(dirpath) / name
-            if name in SKIP_NAMES or p.suffix.lower() in SKIP_SUFFIXES or name.endswith(".min.js") or may_hold_secrets(p):
-                continue
-            if p.is_symlink():
-                continue
-            yield p
-
-
 _PASS = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))  # a folder may be passed through that may not be listed
+_FOLDER = os.O_DIRECTORY | os.O_NOFOLLOW
+_Missed = Callable[[Path, Optional[str]], None]
+
+
+def _open_folder(place: Path, to_list: bool = False) -> int:
+    """Opened from the top down, one folder after the other, and never through a link: so what was checked is what is opened,
+    also when a folder is swapped for a link in between. The path must be one without links."""
+    parts = place.parts[1:]
+    folder = os.open(place.anchor, (os.O_RDONLY if to_list and not parts else _PASS) | os.O_DIRECTORY)
+    for i, part in enumerate(parts, 1):
+        try:
+            inner = os.open(part, (os.O_RDONLY if to_list and i == len(parts) else _PASS) | _FOLDER, dir_fd=folder)
+        finally:
+            os.close(folder)
+        folder = inner
+    return folder
+
+
+def _below(folder: int, place: Path, skip_dirs: set, missed: _Missed) -> Iterator[Path]:
+    """The files in an open folder, which is at `place`, and then those in the folders in it. No link is followed."""
+    inner = []
+    try:
+        with os.scandir(folder) as entries:
+            found = sorted(entries, key=lambda entry: entry.name)
+    except OSError as exc:
+        missed(place, exc.strerror)
+        return
+    for entry in found:
+        name, path = entry.name, place / entry.name
+        try:
+            if entry.is_symlink():
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                if name not in skip_dirs and not is_secret_folder(name):
+                    inner.append(name)
+                continue
+        except OSError as exc:
+            missed(path, exc.strerror)
+            continue
+        if not (name in SKIP_NAMES or path.suffix.lower() in SKIP_SUFFIXES or name.endswith(".min.js") or may_hold_secrets(path)):
+            yield path
+    for name in inner:
+        try:
+            below = os.open(name, os.O_RDONLY | _FOLDER, dir_fd=folder)
+        except OSError as exc:
+            missed(place / name, exc.strerror)
+            continue
+        try:
+            yield from _below(below, place / name, skip_dirs, missed)
+        finally:
+            os.close(below)
+
+
+def iter_files(root: Path, skip_dirs: set, unread: Optional[list] = None) -> Iterator[Path]:
+    """Files under root, each by its real path, without those that may hold secrets. What cannot be reached or listed is
+    added to `unread` as (path, reason)."""
+    def missed(path: Path, why: Optional[str]) -> None:
+        if unread is not None:
+            unread.append((str(path), why))
+
+    try:
+        real, why = (None, "is a link, which is not followed") if root.is_symlink() else admit(root)
+        if real is None:
+            missed(root, why)
+            return
+        if not real.is_dir():
+            if may_hold_secrets(real):  # it was a folder just now
+                missed(root, _CLOSED)
+            else:
+                yield real
+            return
+        folder = _open_folder(real, to_list=True)
+    except OSError as exc:
+        missed(root, exc.strerror)
+        return
+    try:
+        yield from _below(folder, real, skip_dirs, missed)
+    finally:
+        os.close(folder)
 
 
 def _read(path: Path) -> bytes:
-    """Opened from the top down, one folder after the other, and never through a link: so what was checked is what is read,
-    also when a folder is swapped for a link in between. The path must be one without links."""
     place = path.absolute()
-    folder = os.open(place.anchor, _PASS | os.O_DIRECTORY)
+    if may_hold_secrets(place) or any(map(is_secret_folder, place.parts)):
+        raise OSError(0, _CLOSED)
+    folder = _open_folder(place.parent)
     try:
-        for part in place.parts[1:-1]:
-            inner = os.open(part, _PASS | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
-            os.close(folder)
-            folder = inner
-
         def opener(name: str, flags: int) -> int:
             return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)  # a named pipe would make it wait
 
