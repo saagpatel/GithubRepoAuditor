@@ -17,3 +17,4 @@ node_modules
 *.md
 audit-config.yaml
 config/portfolio-catalog.local.yaml
+tools/printed-commands/*.[pP][rR][iI][vV][aA][tT][eE]*

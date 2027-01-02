@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "audit": {
+      "command": "uvx",
+      "args": ["--from", "mcp-audits==9.9.9", "mcp-audit", "serve"]
+    },
+    "kit": {
+      "args": ["-y", "saagar-mcp-kits"],
+      "command": "npx"
+    },
+    "old": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "mcp-audits",
+        "mcp-audit",
+        "scan",
+        "--ssrf-check"
+      ]
+    }
+  }
+}

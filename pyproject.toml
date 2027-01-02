@@ -38,7 +38,7 @@ dependencies = [
     "rich>=13.0",
     "anthropic>=0.40.0",
     "fpdf2>=2.8.8",
-    "httpx>=0.27",
+    "httpx>=0.29.0",
 ]
 
 [project.optional-dependencies]
@@ -51,19 +51,19 @@ dev = [
     "ruff>=0.4,<0.16",
     "mypy>=1.10",
     "mutmut>=3.6,<4",
-    "responses>=0.25",
+    "responses>=0.26.3",
     "types-PyYAML>=6.0",
 ]
 config = ["pyyaml>=6.0"]
 semantic = [
     "sqlite-vec>=0.1.0",
-    "sentence-transformers>=6.2.0",
+    "sentence-transformers>=6.3.0",
 ]
 serve = [
     "fastapi>=0.143.0",
     "uvicorn[standard]>=0.30",
     "jinja2>=3.1",
-    "python-multipart>=0.0.32",
+    "python-multipart>=0.0.37",
 ]
 hosting = [
     # Optional: a shared Redis/Upstash backend for the hosted report cache and
@@ -72,7 +72,7 @@ hosting = [
 ]
 build = [
     "shiv>=1.0.8",
-    "build>=1.0",
+    "build>=1.6.1",
     "twine>=5.0",
 ]
 
