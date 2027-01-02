@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "about": "Frozen subset of packages.json for the checker's own tests. Only the fields the checker reads. Do not refresh.",
+  "known_wrong_names": {
+    "mcp-audit": "mcp-audits",
+    "mcpaudit": "mcp-audits",
+    "mcp-audits-lab": "mcp-audits-labs",
+    "mcpforge": "fastmcp-builder",
+    "mcp-forge": "fastmcp-builder",
+    "harness-score-card": "harness-scorecard",
+    "mcp-kit": "saagar-mcp-kit",
+    "portfolio-mcp": "saagar-portfolio-mcp",
+    "operant-mcp": "saagar-operant-mcp"
+  },
+  "owned_prefixes": ["saagar-"],
+  "packages": [
+    {
+      "name": "mcp-audits",
+      "store": "pypi",
+      "live_version": "3.0.0",
+      "published_versions": ["2.12.0", "3.0.0"],
+      "commands": ["mcp-audit", "mcp-audits"],
+      "extras": ["all", "labs", "llm", "otel", "proof", "watch"]
+    },
+    {
+      "name": "mcp-audits-labs",
+      "store": "pypi",
+      "live_version": "3.0.0",
+      "published_versions": ["0.0.1", "3.0.0"],
+      "commands": [],
+      "extras": []
+    },
+    {
+      "name": "fastmcp-builder",
+      "store": "pypi",
+      "live_version": "0.3.4",
+      "published_versions": ["0.3.0", "0.3.1", "0.3.2", "0.3.3", "0.3.4"],
+      "commands": ["fastmcp-builder", "mcpforge", "mcpforge-server"],
+      "extras": []
+    },
+    {
+      "name": "saagar-mcp-kit",
+      "store": "npm",
+      "live_version": "0.2.0",
+      "published_versions": ["0.1.0", "0.2.0"],
+      "commands": ["mcp-kit-parity", "mcp-kit-sign", "mcp-kit-smoke"],
+      "extras": []
+    },
+    {
+      "name": "mcp-permission-audit",
+      "store": "pypi",
+      "live_version": "1.14.0",
+      "published_versions": ["1.13.0", "1.14.0"],
+      "commands": [],
+      "extras": [],
+      "deprecated": true,
+      "successor": "mcp-audits"
+    }
+  ]
+}

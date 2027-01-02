@@ -15,7 +15,7 @@ class ConfigError(Exception):
 def normalize_name(store: str, name: str) -> str:
     if store == "pypi":
         return re.sub(r"[-_.]+", "-", name).lower()
-    return name.lower()
+    return name
 
 
 def check_fields(row: dict) -> None:
