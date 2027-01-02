@@ -38,7 +38,7 @@ dependencies = [
     "rich>=13.0",
     "anthropic>=0.40.0",
     "fpdf2>=2.8.8",
-    "httpx>=0.27",
+    "httpx>=0.29.0",
 ]
 
 [project.optional-dependencies]
