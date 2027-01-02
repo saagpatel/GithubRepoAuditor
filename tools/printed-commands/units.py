@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import html
-import itertools
 import json
 import re
 from dataclasses import dataclass
@@ -144,7 +143,7 @@ def join_literals(lines: Sequence[Line]) -> List[Line]:
     i = 0
     while i < len(lines):
         m = _LIT_LINE.match(lines[i].text) if len(lines[i].text) <= LONG_LINE else None
-        bodies = [m.group("body")] if m else []
+        pieces = [(lines[i], m)] if m else []
         j = i + 1
         tail = ""
         while m and m.group("term") in ("", "+", "\\") and j < len(lines) and len(lines[j].text) <= LONG_LINE:
@@ -152,15 +151,20 @@ def join_literals(lines: Sequence[Line]) -> List[Line]:
             if m is None or m.group("pre").strip() not in ("", "+"):
                 m = None
                 if last := _LIT_LAST.match(lines[j].text):
-                    bodies.append(last.group("body"))
+                    pieces.append((lines[j], last))
                     tail = last.group("tail")
                     j += 1
                 break
-            bodies.append(m.group("body"))
+            pieces.append((lines[j], m))
             j += 1
-        if len(bodies) > 1:
-            ends = list(itertools.accumulate(map(len, bodies)))
-            out.append(lines[i]._replace(text="".join(bodies), marks=tuple(zip(ends, (ln.no for ln in lines[i + 1 : j])))))
+        if len(pieces) > 1:
+            text, marks = "", []
+            for ln, piece in pieces:
+                if text:
+                    marks.append((len(text), ln.no))
+                marks.extend((len(text) + max(0, at - piece.start("body")), no) for at, no in ln.marks)
+                text += piece.group("body")
+            out.append(lines[i]._replace(text=text, marks=tuple(marks)))
             if TRIGGER_RE.search(tail):
                 out.append(lines[j - 1]._replace(text=tail, marks=()))
             i = j
@@ -730,10 +734,13 @@ def printed_lines(lines: Sequence[Line], shell: bool) -> List[Line]:
     out: List[Line] = []
     for ln in lines:
         m = _ESCAPED_BREAK.search(ln.text)
-        if m and (_PRINTS.search(ln.text[: m.start()]) or (not shell and _ONE_STRING.match(ln.text))):
+        printed = m and _PRINTS.search(ln.text[: m.start()])
+        value = m and not shell and _ONE_STRING.match(ln.text)
+        if printed or value:
             first, *more = _ESCAPED_BREAK.split(ln.text)
             out.append(ln._replace(text=first))
-            out.extend(Line(ln.no, part) for part in more)
+            runs = not printed and COMMAND_KEY.search(value.group(0)[:-1])  # run: "one\\ntwo" are two lines of a script
+            out.extend(Line(ln.no, part, ln.floor if runs else 1) for part in more)
         else:
             out.append(ln)
     return out

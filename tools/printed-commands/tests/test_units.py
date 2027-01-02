@@ -303,6 +303,15 @@ class ProbeTests(ToolTestCase):
             extract_units(path, text)
             self.assertLess(time.process_time() - start, 8, (path, text[:30]))
 
+    def test_lines_of_a_text_that_was_joined_twice(self):
+        (unit,) = [u for u in extract_units("a.py", 'x = ("header " \\\n  "uvx foo "\n  "--flag")') if "uvx" in u.text]
+        self.assertEqual(unit.text, "header uvx foo --flag")
+        self.assertEqual([(unit.text[pos:].split()[0], no) for pos, no in unit.marks if pos], [("uvx", 2), ("--flag", 3)])
+
+    def test_two_lines_of_a_script_in_one_value(self):
+        for key, floor in (("run", 2), ("description", 1)):
+            self.assertEqual([u.floor for u in extract_units("a.yml", f'{key}: "true\\nmcp-audit check"') if "mcp-audit" in u.text], [floor], key)
+
 
 if __name__ == "__main__":
     unittest.main()
