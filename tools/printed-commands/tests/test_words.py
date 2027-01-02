@@ -1,11 +1,12 @@
 """Words: where a command ends, and which words are filled in later."""
 from __future__ import annotations
 
+import random
 import time
 import unittest
 
 from support import ToolTestCase
-from words import is_placeholder, split_words, strip_trailing_punct, tokenize
+from words import is_placeholder, shellish, split_words, strip_trailing_punct, tokenize
 
 
 class WordTests(ToolTestCase):
@@ -35,6 +36,37 @@ class WordTests(ToolTestCase):
             ('uvx foo --msg="Wait!", then continue', ["uvx", "foo", "--msg=Wait!"]), ('uvx foo --root ".". Then run bar', ["uvx", "foo", "--root", "."]), ('uvx foo "a." b', ["uvx", "foo", "a.", "b"]), ("uvx foo a\\!, then", ["uvx", "foo", "a!"]), ("uvx foo <NAME>, then", ["uvx", "foo", "<NAME>"]), ("uvx foo 'a'., then", ["uvx", "foo", "a"]),
         ):
             self.assertEqual(tokenize(text)[0], want, text)
+
+    def test_words_are_written_and_read_again(self):
+        draw = random.Random(3)
+        letters = ["a", "B", "0", ".", "..", "...", ",", ":", "!", "?", "-", "--", "=", "/", "\\", " ", "  ", "\t", "'", '"', "`", "$", "${x}", "{{ y }}", "$(z z)", "<A>", "<", ">", "|", "&", ";", "#", "(", ")", "[", "]", "{", "}", "*", "~", "@", "%", "+", "^", "\u2026", "\u00e9", "\\u0041", "*/", "1>"]
+        for _ in range(20_000):
+            words = ["uvx", *("".join(draw.choice(letters) for _ in range(draw.randint(0, 4))) for _ in range(draw.randint(1, 4)))]
+            line = shellish(words)
+            self.assertEqual(tokenize(line), (words, len(line)), line)
+        self.assertEqual(shellish(["uvx", "foo@1.2", "--msg", "Done.", "-r", "a/b.txt", ".", "", "a b"]), 'uvx foo@1.2 --msg "Done." -r a/b.txt . "" "a b"')
+
+    def test_backslashes_before_a_mark_of_the_shell(self):
+        for mark in (";", "|", " > ", "&"):
+            for count in range(1, 6):
+                text = "uvx foo x" + "\\" * count + f"{mark} echo"
+                words, end = tokenize(text)
+                if count % 2 and mark != " > ":  # the mark itself is escaped
+                    self.assertEqual(words[2], "x" + "\\" * (count // 2) + mark, text)
+                elif not count % 2:
+                    self.assertEqual((words, end), (["uvx", "foo", "x" + "\\" * (count // 2)], text.index(mark.strip())), text)
+        self.assertEqual(tokenize(r"uvx foo C:\\new\\x y")[0], ["uvx", "foo", r"C:\\new\\x", "y"])
+
+    def test_an_empty_text_at_the_end_of_a_phrase(self):
+        for quotes in ('""', "''"):
+            for after in (". Then continue", ", then", "", "!", ": x"):
+                self.assertEqual(tokenize(f"uvx foo {quotes}{after}")[0], ["uvx", "foo", ""], quotes + after)
+            self.assertEqual(tokenize(f"uvx foo --x={quotes}, then")[0], ["uvx", "foo", "--x="])
+
+    def test_a_command_split_by_lines(self):
+        for end in ("\n", "\r", "\r\n"):
+            for quote in "\"'":
+                self.assertEqual(split_words(f"uvx foo {quote}one{end}uvx bar{quote}"), ["uvx", "foo", "one", "uvx", "bar"])
 
     def test_what_follows_a_quoted_text(self):
         for command, want in (('pip install foo">=9.0"', ["pip", "install", "foo>=9.0"]), ('uvx foo --d ","', ["uvx", "foo", "--d", ","]), ('uvx foo --d=" "', ["uvx", "foo", "--d= "]), ("npm i a@'1.2'", ["npm", "i", "a@1.2"])):

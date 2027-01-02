@@ -27,6 +27,7 @@ def _open_quote(before: str) -> Optional[str]:
 
 
 _QUOTE_IN_QUOTES = re.compile(r"""'(?:\\'|"'")'""")  # how a shell writes a quote inside single quotes: 'it'\''s' or 'it'"'"'s'
+_BACKSLASHES = re.compile(r"""((?:\\\\)+)(?=\\?(?:[\s<>&|;()#$*!\[\]"']|$))""")
 _CLOSED = {'"': re.compile(r'"(?:[^"\\\r\n]|\\[^\r\n])*+"'), "'": re.compile(r"'[^'\r\n]*+'"), "`": re.compile(r"`[^`\r\n]*+`")}
 
 
@@ -133,9 +134,10 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                     stop_after = True
                     break
                 depth -= 1
-            elif ch == "\\" and s[j + 1 : j + 2] == "\\" and s[j + 2 : j + 3] in ("", " ", "\t"):
-                buf.append(ch)
-                j += 2
+            elif ch == "\\" and (run := _BACKSLASHES.match(s, j)):  # before a mark of the shell two of them are one letter; C:\\x is a path
+                buf.append("\\" * (len(run.group(1)) // 2))
+                solid = len(buf)
+                j = run.end()
                 continue
             elif ch == "\\" and s[j + 1 : j + 2] in ("'", '"') and before.count(s[j : j + 2]) % 2:
                 stop_after = True  # \"uvx foo\" in a text that has quotes of its own
@@ -152,11 +154,12 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
         tok = "".join(buf)
         i = j
         held, tail = "".join(buf[:solid]), "".join(buf[solid:])
-        ends = tail[-1:] in tuple(",.:!?") and (held or len(tail) > 1)
-        if ends and not (held == "" and set(tail) <= {"."}) and not tail.endswith(("/.", "..", "=.")) and not re.fullmatch(r"(?:--[\w-]+=)?:\w+:", tok):
+        apart = quoted or held != ""
+        ends = tail[-1:] in tuple(",.:!?") and (apart or len(tail) > 1)
+        if ends and not (not apart and set(tail) <= {"."}) and not tail.endswith(("/.", "..", "=.")) and not re.fullmatch(r"(?:--[\w-]+=)?:\w+:", tok):
             # the word ends a phrase or sentence, also after a version: 4.2.0. Then ... The folders . and .. stay
             kept = tail.rstrip(",:!?")
-            folder = re.fullmatch(r".*[/=]\.\.?" if held else r"(?:.*[/=])?\.\.?", kept)
+            folder = re.fullmatch(r".*[/=]\.\.?" if apart else r"(?:.*[/=])?\.\.?", kept)
             word = held + (kept if folder else tail.rstrip(",.:!?"))
             toks.extend([word] if word or quoted else [])
             break
@@ -167,13 +170,17 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
     return toks, i
 
 
+_NEEDS_NO_QUOTES = re.compile(r"(?!\*/)(?:[\w@%+~^*/-]|\.\.?/|\.(?=\w))[\w@%+=:,./~^*-]*(?<![,.:!?])|(?:[\w~-][\w./~-]*/)?\.\.?", re.ASCII)
+
+
 def shellish(parts: Sequence[str]) -> str:
-    """The words as one line, to be shown and to be split again by tokenize(). It is not safe to run: $(...) stays as it is."""
-    return " ".join('"' + re.sub(r'(["\\])', r"\\\1", p) + '"' if not re.fullmatch(r"[\w@%+=:,./~^*$-]+", p) else p for p in parts)
+    """The words as one line, to be shown and to be split again by tokenize(); so no word may hold a line break. It is not
+    safe to run: $(...) stays as it is."""
+    return " ".join(p if _NEEDS_NO_QUOTES.fullmatch(p) else '"' + re.sub(r'(["\\])', r"\\\1", p) + '"' for p in parts)
 
 
-_WORD = re.compile(r"""(?:[^\s"'\\]|\\.|"(?:[^"\\]|\\.)*+"|'[^']*+')+""")
-_QUOTED_PART = re.compile(r""""((?:[^"\\]|\\.)*+)"|'([^']*+)'|\\(.)""")
+_WORD = re.compile(r"""(?:[^\s"'\\]|\\[^\r\n]|"(?:[^"\\\r\n]|\\[^\r\n])*+"|'[^'\r\n]*+')+""")
+_QUOTED_PART = re.compile(r""""((?:[^"\\\r\n]|\\[^\r\n])*+)"|'([^'\r\n]*+)'|\\([^\r\n])""")
 
 
 def split_words(s: str) -> List[str]:
