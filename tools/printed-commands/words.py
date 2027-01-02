@@ -43,7 +43,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
     closing quote or parenthesis, a comment, or the end of the line."""
     toks: List[str] = []
     before = re.split(r"[\r\n]", s[max(0, i - 4000) : i])[-1]  # on this line
-    around = _open_quote(before)  # the quote that this command stands in
+    around: Optional[List[Optional[str]]] = None  # the quote that this command stands in, looked up when it is first needed
     n = len(s)
     first = True
     while i < n:
@@ -101,7 +101,8 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                 if opener and nxt in ("", " ", "\t", ",", ")", "]", ";", "\r", "\n"):
                     # "," is an argument when every quote before it is closed; otherwise this one closes the text around the command
                     close = _closing(s, j)
-                    opener = close > 0 and ch != around and _AFTER_QUOTE.match(s, close + 1) is not None
+                    around = around or [_open_quote(before)]
+                    opener = close > 0 and ch != around[0] and _AFTER_QUOTE.match(s, close + 1) is not None
                 if not opener and j > i and (glued := _GLUED.match(s, j)) and _AFTER_QUOTE.match(s, glued.end()):
                     opener = True
                 if opener and _closing(s, j) != -1:
@@ -122,7 +123,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                 solid = len(buf)
                 j = whole.end()
                 continue
-            if ch in ";|&>" or (ch == "<" and j > i):
+            if ch in ";|&>。，、；：！？）」』”’" or (ch == "<" and j > i):
                 stop_after = True
                 break
             if ch == "]" and (s.startswith("](", j) or not square):
