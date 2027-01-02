@@ -42,7 +42,7 @@ _SECRET_NAME = re.compile(
 )
 
 
-_COPY = re.compile(r"(?:\.(?:bak|old|orig|save|sw[a-p]|backup|tmp|copy|\d{1,3})\d*|\.?~\d*~?|[ _-]+copy(?:[ _-]?\d+)?|[ _-]*\((?:\d+|(?:(?:\d+\w{2}|another) )?copy(?: \d+)?)\)| \d{1,3}|#)$", re.IGNORECASE)
+_COPY = re.compile(r"(?:[._-](?:bak|old|orig|save|sw[a-p]|backup|tmp|copy)\d*|[._-]\d[\d._T:Z-]*|\.?~\d*~?|[ _-]+copy(?:[ _-]?\d+)?|[ _-]*\((?:\d+|(?:(?:\d+\w{2}|another) )?copy(?: \d+)?)\)| \d{1,3}|#)$", re.IGNORECASE)
 
 
 def _originals(name: str) -> Iterator[str]:
@@ -71,7 +71,7 @@ def may_hold_secrets(path: Path) -> bool:
     """By its name alone, since such a file is not opened. An example such as .env.example is an ordinary page. A private
     allowlist names private repos, which a finding in it would show."""
     return any(
-        name.casefold().endswith((".private.json", *SECRET_SUFFIXES)) or _SECRET_NAME.fullmatch(name) for name in _originals(path.name)
+        ".private" in name.casefold() or name.casefold().endswith(tuple(SECRET_SUFFIXES)) or _SECRET_NAME.fullmatch(name) for name in _originals(path.name)
     )
 
 
@@ -81,8 +81,13 @@ _CLOSED = "may hold secrets, so it is not opened"
 def admit(root: Path) -> Tuple[Optional[Path], str]:
     """(where it really is, "") for a file or folder that a person names, or (None, why it is not to be read). The real
     place is found once and then checked, so nothing can be swapped in between."""
-    place = Path(os.path.abspath(root))
     try:
+        given = root.absolute()
+        place = Path(given.anchor)
+        for part in given.parts[1:]:  # LINK/.. is the folder above the one that the link leads to, and not the one it is in
+            if part == ".." and place.is_symlink():
+                return None, "goes up from a link, which is not followed"
+            place = place.parent if part == ".." else place / part
         real = root.resolve()
         repo = next((part for part in reversed(place.parents) if (part / ".git").exists()), None)
         if repo and real != repo.resolve() / place.relative_to(repo):
@@ -97,6 +102,7 @@ def admit(root: Path) -> Tuple[Optional[Path], str]:
 
 _PASS = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))  # a folder may be passed through that may not be listed
 _FOLDER = os.O_DIRECTORY | os.O_NOFOLLOW
+MAX_DEPTH = 150  # of folders in each other, each of which stays open
 _Missed = Callable[[Path, Optional[str]], None]
 
 
@@ -114,7 +120,7 @@ def _open_folder(place: Path, to_list: bool = False) -> int:
     return folder
 
 
-def _below(folder: int, place: Path, skip_dirs: set, missed: _Missed) -> Iterator[Path]:
+def _below(folder: int, place: Path, skip_dirs: set, missed: _Missed, depth: int = 0) -> Iterator[Path]:
     """The files in an open folder, which is at `place`, and then those in the folders in it. No link is followed."""
     inner = []
     try:
@@ -138,13 +144,16 @@ def _below(folder: int, place: Path, skip_dirs: set, missed: _Missed) -> Iterato
         if not (name in SKIP_NAMES or path.suffix.lower() in SKIP_SUFFIXES or name.endswith(".min.js") or may_hold_secrets(path)):
             yield path
     for name in inner:
+        if depth == MAX_DEPTH:
+            missed(place / name, f"is more than {MAX_DEPTH} folders deep")
+            continue
         try:
             below = os.open(name, os.O_RDONLY | _FOLDER, dir_fd=folder)
         except OSError as exc:
             missed(place / name, exc.strerror)
             continue
         try:
-            yield from _below(below, place / name, skip_dirs, missed)
+            yield from _below(below, place / name, skip_dirs, missed, depth + 1)
         finally:
             os.close(below)
 

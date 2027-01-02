@@ -65,6 +65,51 @@ class WalkTests(ToolTestCase):
             unread: list = []
             self.assertEqual((list(iter_files(root / name / "config.json", SKIP_DIRS, unread)), len(unread)), ([], 1), name)
 
+    def test_a_path_that_goes_up_from_a_link(self):
+        home = new_folder()
+        for folder in ("project/repo/.git", "project/repo/docs/in", "else/a/b"):
+            (home / folder).mkdir(parents=True)
+        for file in ("else/README.md", "else/a/README.md", "project/README.md", "project/repo/README.md"):
+            (home / file).write_text("uvx a")
+        repo = home / "project/repo"
+        (repo / "link").symlink_to(home / "else/a/b")
+        for path in ("link/../../README.md", "link/../README.md", "docs/../link/../../README.md", "link/.."):
+            unread: list = []
+            self.assertEqual((list(iter_files(repo / path, SKIP_DIRS, unread)), len(unread)), ([], 1), path)
+        for path in ("docs/../README.md", "docs/in/../../README.md", "../repo/README.md"):
+            self.assertEqual(list(iter_files(repo / path, SKIP_DIRS)), [repo / "README.md"], path)
+
+    def test_private_allowlists_of_every_name(self):
+        root = new_folder()
+        for name in ("allowlist.private.json", "allowlist.private.local.json", "allowlist.PRIVATE-team.json", "allowlist.private", "allowlist.private.json.txt"):
+            (root / name).write_text("uvx a")
+            self.assertIsNone(read_text(root / name), name)
+        self.assertEqual(list(iter_files(root, SKIP_DIRS)), [])
+
+    def test_backups_with_a_date(self):
+        root = new_folder()
+        for name in ("credentials.json.bak-2026-01-01", "server.pem.bak_20260101", "server.pem-2026-01-01T10:20:30Z", "server.key.2026.01.01", "id_rsa-20260101", ".netrc_old", "x.pem.bak.1", ".npmrc-backup"):
+            (root / name).write_text("uvx a")
+        for name in (".ssh.bak-2026-01-01", ".aws-20260101"):
+            (root / name).mkdir()
+            (root / name / "config.md").write_text("uvx a")
+        plain = {"README.md.bak-2026-01-01", "notes-2026-01-01.md", "2026-01-01.md", "v1.2.md", "release-2.0.json"}
+        for name in plain:
+            (root / name).write_text("uvx a")
+        self.assertEqual({p.name for p in iter_files(root, SKIP_DIRS)}, plain)
+
+    def test_very_many_folders_in_each_other(self):
+        root = new_folder()
+        (root / "a/b").mkdir(parents=True)
+        (root / "a" / "/".join("d" * 160)).mkdir(parents=True)
+        (root / "a" / "/".join("d" * 160) / "x.md").write_text("uvx a")
+        (root / "a" / "/".join("d" * 100) / "y.md").write_text("uvx a")
+        (root / "z").mkdir()
+        (root / "z/z.md").write_text("uvx a")
+        unread: list = []
+        self.assertEqual([p.name for p in iter_files(root, SKIP_DIRS, unread)], ["y.md", "z.md"])
+        self.assertEqual([why for _, why in unread], ["is more than 150 folders deep"])
+
     def test_what_cannot_be_reached(self):
         root = new_folder()
         (root / "loop").symlink_to("loop")
