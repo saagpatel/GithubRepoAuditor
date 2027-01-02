@@ -52,9 +52,11 @@ from github_repo_auditor.producer_preflight import (
     ProducerEvidence,
     verify_evidence_still_current,
 )
+from github_repo_auditor.private_identity import private_identity
 from github_repo_auditor.project_registry import (
-    build_project_registry,
+    _build_registry,
     load_source_paths,
+    read_scoring_source,
 )
 
 _PORTFOLIO_TRUTH_IN_PROCESS_LOCK = threading.Lock()
@@ -311,33 +313,28 @@ def _build_project_registry_json(snapshot, *, include_notion: bool) -> str:
     """Render the canonical cross-store project registry from a snapshot.
 
     External sources (bridge-db, Notion snapshot, memory) degrade gracefully
-    when absent, so this never fails the publish run.
+    when absent. A configured private identity policy must validate.
     """
+    selected = private_identity()
     overrides_config_path = _CONFIG_DIR / "project-registry-overrides.json"
     sources = load_source_paths(overrides_config_path)
 
-    scoring_pageids: dict[str, str] = {}
-    if include_notion and sources.get("scoring_data_source_id"):
-        try:
-            from github_repo_auditor.notion_client import get_notion_token
-            from github_repo_auditor.project_registry import fetch_scoring_pageids
+    scoring = read_scoring_source(
+        sources.get("scoring_data_source_id") if include_notion else None
+    )
 
-            token = get_notion_token()
-            if token:
-                scoring_pageids = fetch_scoring_pageids(
-                    str(sources["scoring_data_source_id"]), token
-                )
-        except Exception:
-            scoring_pageids = {}
-
-    registry = build_project_registry(
+    registry = _build_registry(
         snapshot.to_dict(),
+        selected,
         bridge_db_path=sources["bridge_db"],
-        notion_snapshot_path=sources["notion_snapshot"],
+        notion_snapshot_path=sources["notion_snapshot"] if include_notion else None,
         memory_dir=sources["memory_dir"],
-        scoring_pageids=scoring_pageids,
+        scoring_pageids=scoring.value,
         overrides_config_path=overrides_config_path,
         generated_at=snapshot.generated_at,
+        settings=sources.get("settings"),
+        scoring=scoring,
+        include_notion=include_notion,
     )
     return json.dumps(registry, indent=2) + "\n"
 
@@ -678,10 +675,15 @@ def _publish_portfolio_truth_locked(
         cohort_transition_path,
     }
     _recover_interrupted_publication(output_dir, allowed_targets=allowed_targets)
+    # A run without Notion reads nothing of Notion's, earlier editions included.
     notion_context_fallback = (
-        load_prior_notion_context(latest_path) if allow_empty_notion else None
+        load_prior_notion_context(latest_path)
+        if include_notion and allow_empty_notion
+        else None
     )
-    prior_notion_generated_at = resolve_notion_origin(latest_path)
+    prior_notion_generated_at = (
+        resolve_notion_origin(latest_path) if include_notion else None
+    )
     prior_security_evidence = (
         _load_prior_security_alerts(
             latest_path,
