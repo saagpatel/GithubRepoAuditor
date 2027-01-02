@@ -1,6 +1,6 @@
 {
   "source": "mcp-audits",
-  "version": "4.2.0",
+  "version": "4.2.1",
   "generated_by": "gen_cli_spec.py (runs --help and --help-all only; connects to nothing)",
   "root": {
     "options": {
