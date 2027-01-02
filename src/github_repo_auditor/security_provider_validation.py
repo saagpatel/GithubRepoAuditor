@@ -129,6 +129,7 @@ def _status_domain(state: str, entry: dict):
         if state == "malformed":
             yield 200, "non_list_or_invalid_alert_payload", "malformed"
             yield 304, "conditional_response_without_observed_prior", "invalid_prior"
+            yield 304, "unexpected_not_modified", "malformed"
             prefix, default = "unexpected_http_", 400
         else:
             yield None, "network_error", "failed"

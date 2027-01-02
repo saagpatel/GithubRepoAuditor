@@ -112,7 +112,7 @@ def _require_branch(ref: str, oid: str) -> None:
     if (
         not supported_branch_name(ref)
         or not isinstance(oid, str)
-        or not re.fullmatch(r"[0-9a-f]{40}", oid)
+        or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid)
     ):
         raise ValueError("Invalid GitHub branch name or object identity.")
 

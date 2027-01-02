@@ -348,7 +348,7 @@ def _normalize_group_entries(
             ("tool_provenance", VALID_TOOL_PROVENANCE),
         ):
             raw_enum = raw_value.get(field_name)
-            if raw_enum and not normalized[field_name]:
+            if raw_enum not in (None, "") and not _normalize_enum(raw_enum, allowed):
                 errors.append(
                     f"Portfolio catalog group '{key}' has invalid {field_name}: {raw_enum}."
                 )
@@ -443,7 +443,7 @@ def _normalize_repo_entries(
             ("tool_provenance", VALID_TOOL_PROVENANCE),
         ):
             raw_enum = raw_value.get(field_name)
-            if raw_enum and not normalized[field_name]:
+            if raw_enum not in (None, "") and not _normalize_enum(raw_enum, allowed):
                 errors.append(
                     f"Portfolio catalog entry '{key}' has invalid {field_name}: {raw_enum}."
                 )

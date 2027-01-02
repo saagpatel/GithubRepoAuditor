@@ -261,7 +261,7 @@ repos:
     criticality: medium
     review_cadence: quarterly
     operating_path: archive
-    category: productivity
+    category: vanity
     tool_provenance: codex
     maturity_program: maintain
     target_maturity: operating

@@ -1,0 +1,274 @@
+{
+  "source": "mcp-audits",
+  "version": "4.2.1",
+  "generated_by": "gen_cli_spec.py (runs --help and --help-all only; connects to nothing)",
+  "root": {
+    "options": {
+      "--debug": {"takes": false},
+      "--help-all": {"takes": false},
+      "--details": {"takes": false},
+      "--json": {"takes": false},
+      "--color": {"takes": true, "choices": ["auto", "always", "never"]},
+      "--version": {"takes": false},
+      "--help": {"takes": false}
+    },
+    "commands": {
+      "check": {
+        "options": {
+          "--details": {"takes": false},
+          "--running": {"takes": false},
+          "--from-claude-cli": {"takes": false},
+          "--client": {
+            "takes": true,
+            "choices": [
+              "claude_desktop", "claude-desktop", "claude_code", "claude-code", "cursor", "vscode", "windsurf",
+              "codex", "claude_extension", "claude-extension"
+            ]
+          },
+          "--project": {"takes": true},
+          "--include-discovered": {"takes": false},
+          "--config": {"takes": true},
+          "--sarif-profile": {"takes": true, "choices": ["compatibility", "extended"]},
+          "--redact": {"takes": false},
+          "--verbose": {"takes": false},
+          "--connect-sources": {"takes": false},
+          "--connect-project-configs": {"takes": false},
+          "--max-concurrency": {"takes": true},
+          "--timeout": {"takes": true},
+          "--canary-observe": {"takes": false},
+          "--canary-safe-tool": {"takes": true},
+          "--canary-identities": {"takes": true},
+          "--canary-calls": {"takes": true},
+          "--canary-check": {"takes": false},
+          "--llm-analysis": {"takes": false},
+          "--download-artifacts": {"takes": false},
+          "--verify-artifacts": {"takes": false},
+          "--integrity-check": {"takes": false},
+          "--provenance-check": {"takes": false},
+          "--escalation-check": {"takes": false},
+          "--shadow-check": {"takes": false},
+          "--trifecta-check": {"takes": false},
+          "--pin-check": {"takes": false},
+          "--multi-tenant-hosts": {"takes": true},
+          "--egress-allowlist": {"takes": true},
+          "--egress-check": {"takes": false},
+          "--ssrf-allowlist": {"takes": true},
+          "--ssrf-check": {"takes": false},
+          "--inject-check": {"takes": false},
+          "--connect": {"takes": false},
+          "--connect-all": {"takes": false},
+          "--server": {"takes": true},
+          "--json": {"takes": false},
+          "--output-json": {"takes": true},
+          "--sarif": {"takes": true},
+          "--html": {"takes": true},
+          "--card": {"takes": true},
+          "--names": {"takes": false},
+          "--previous": {"takes": true},
+          "--show-host": {"takes": false},
+          "--policy": {"takes": true},
+          "--pin-file": {"takes": true},
+          "--pin-min-sequence": {"takes": true},
+          "--override-config": {"takes": true},
+          "--ignore": {"takes": true},
+          "--ignore-reason": {"takes": true},
+          "--color": {"takes": true, "choices": ["auto", "always", "never"]},
+          "--max-frame-bytes": {"takes": true},
+          "--max-surface-bytes": {"takes": true},
+          "--sdk-stdio-fallback": {"takes": false},
+          "--help": {"takes": false},
+          "--skip-connect": {"takes": false, "hidden": true},
+          "--config-only": {"takes": false, "hidden": true},
+          "--scan-compatible-sources": {"takes": false, "hidden": true}
+        },
+        "args": []
+      },
+      "checkup": {
+        "options": {
+          "--details": {"takes": false},
+          "--running": {"takes": false},
+          "--from-claude-cli": {"takes": false},
+          "--client": {
+            "takes": true,
+            "choices": [
+              "claude_desktop", "claude-desktop", "claude_code", "claude-code", "cursor", "vscode", "windsurf",
+              "codex", "claude_extension", "claude-extension"
+            ]
+          },
+          "--project": {"takes": true},
+          "--include-discovered": {"takes": false},
+          "--config": {"takes": true},
+          "--card": {"takes": true},
+          "--names": {"takes": false},
+          "--previous": {"takes": true},
+          "--json": {"takes": false},
+          "--output-json": {"takes": true},
+          "--connect": {"takes": false},
+          "--server": {"takes": true},
+          "--override-config": {"takes": true},
+          "--help": {"takes": false}
+        },
+        "args": []
+      },
+      "inspect": {
+        "options": {
+          "--details": {"takes": false},
+          "--running": {"takes": false},
+          "--from-claude-cli": {"takes": false},
+          "--client": {
+            "takes": true,
+            "choices": [
+              "claude_desktop", "claude-desktop", "claude_code", "claude-code", "cursor", "vscode", "windsurf",
+              "codex", "claude_extension", "claude-extension"
+            ]
+          },
+          "--project": {"takes": true},
+          "--include-discovered": {"takes": false},
+          "--config": {"takes": true},
+          "--json": {"takes": false},
+          "--output-json": {"takes": true},
+          "--help": {"takes": false}
+        },
+        "args": []
+      },
+      "demo": {"options": {"--help": {"takes": false}}, "args": []},
+      "explain": {
+        "options": {"--help": {"takes": false}},
+        "args": [{"name": "rule_id", "required": true, "variadic": false}]
+      },
+      "fix": {
+        "options": {
+          "--config": {"takes": true},
+          "--package-version": {"takes": true},
+          "--path": {"takes": true},
+          "--help": {"takes": false}
+        },
+        "args": [{"name": "server", "required": true, "variadic": false}]
+      },
+      "pin": {
+        "options": {
+          "--server": {"takes": true},
+          "--clear": {"takes": true},
+          "--clear-stale": {"takes": false},
+          "--status": {"takes": false},
+          "--stale": {"takes": false},
+          "--refresh": {"takes": true},
+          "--apply": {"takes": false},
+          "--json": {"takes": false},
+          "--pin-file": {"takes": true},
+          "--verify-artifacts": {"takes": false},
+          "--download-artifacts": {"takes": false},
+          "--no-redact-args": {"takes": false},
+          "--unsigned": {"takes": false},
+          "--signing-key": {"takes": true},
+          "--config": {"takes": true},
+          "--config-only": {"takes": false},
+          "--help": {"takes": false}
+        },
+        "args": [],
+        "commands": {
+          "keygen": {"options": {"--help": {"takes": false}}, "args": []},
+          "rotate-key": {
+            "options": {"--grace-days": {"takes": true}, "--resign": {"takes": false}, "--help": {"takes": false}},
+            "args": []
+          },
+          "trust-key": {"options": {"--add": {"takes": true}, "--help": {"takes": false}}, "args": []}
+        }
+      },
+      "serve": {"options": {"--install": {"takes": false}, "--help": {"takes": false}}, "args": []},
+      "shadow": {
+        "options": {
+          "--config": {"takes": true},
+          "--pin-file": {"takes": true},
+          "--trusted-keys": {"takes": true},
+          "--connect": {"takes": false},
+          "--timeout": {"takes": true},
+          "--policy": {"takes": true},
+          "--pin-min-sequence": {"takes": true},
+          "--json": {"takes": false},
+          "--details": {"takes": false},
+          "--help": {"takes": false}
+        },
+        "args": []
+      },
+      "discover": {
+        "options": {"--client": {"takes": true}, "--verbose": {"takes": false}, "--help": {"takes": false}},
+        "args": []
+      },
+      "watch": {
+        "options": {
+          "--json": {"takes": true},
+          "--sarif": {"takes": true},
+          "--skip-connect": {"takes": false},
+          "--connect-project-configs": {"takes": false},
+          "--clients": {"takes": true},
+          "--timeout": {"takes": true},
+          "--verbose": {"takes": false},
+          "--config": {"takes": true},
+          "--override-config": {"takes": true},
+          "--help": {"takes": false}
+        },
+        "args": []
+      },
+      "baseline": {
+        "options": {"--help": {"takes": false}},
+        "args": [],
+        "commands": {
+          "pin": {
+            "options": {
+              "--server": {"takes": true},
+              "--clear": {"takes": true},
+              "--clear-stale": {"takes": false},
+              "--status": {"takes": false},
+              "--stale": {"takes": false},
+              "--refresh": {"takes": true},
+              "--apply": {"takes": false},
+              "--json": {"takes": false},
+              "--pin-file": {"takes": true},
+              "--verify-artifacts": {"takes": false},
+              "--download-artifacts": {"takes": false},
+              "--no-redact-args": {"takes": false},
+              "--unsigned": {"takes": false},
+              "--signing-key": {"takes": true},
+              "--config": {"takes": true},
+              "--config-only": {"takes": false},
+              "--help": {"takes": false}
+            },
+            "args": [],
+            "commands": {
+              "keygen": {"options": {"--help": {"takes": false}}, "args": []},
+              "rotate-key": {
+                "options": {"--grace-days": {"takes": true}, "--resign": {"takes": false}, "--help": {"takes": false}},
+                "args": []
+              },
+              "trust-key": {"options": {"--add": {"takes": true}, "--help": {"takes": false}}, "args": []}
+            }
+          }
+        }
+      },
+      "skills": {
+        "options": {"--help": {"takes": false}},
+        "args": [],
+        "commands": {
+          "scan": {
+            "options": {"--name": {"takes": true}, "--json-out": {"takes": true}, "--help": {"takes": false}},
+            "args": [{"name": "path", "required": true, "variadic": false}]
+          }
+        }
+      },
+      "safeforge": {"options": {"--help": {"takes": false}}, "args": [], "commands": {}, "passthrough": true},
+      "lab": {
+        "options": {
+          "--conformance-probe": {"takes": false},
+          "--url": {"takes": true},
+          "--timeout": {"takes": true},
+          "--help": {"takes": false}
+        },
+        "args": [],
+        "commands": {},
+        "passthrough": true
+      }
+    },
+    "args": []
+  }
+}

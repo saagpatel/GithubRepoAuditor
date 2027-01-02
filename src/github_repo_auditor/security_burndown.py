@@ -2,8 +2,9 @@
 actionable, ranked list of advisories to fix.
 
 Filters to: runtime-scope, fixable (first_patched_version present),
-critical or high severity only.  Groups alerts by advisory (ghsa_id or
-ecosystem+package+version key) so clone-repos collapse into one entry.
+critical or high severity only.  Groups alerts by advisory, package and fixed
+version, so clone-repos collapse into one entry and an advisory that covers
+several packages or release lines keeps a row for each.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class BurndownEntry:
-    """One advisory that should be fixed — may span multiple repos."""
+    """One fix for an advisory in one package — may span multiple repos."""
 
     package: str
     ecosystem: str
@@ -59,15 +60,13 @@ class BurndownReport:
 _SEVERITY_RANK: dict[str, int] = {"critical": 0, "high": 1}
 
 
-def _advisory_key(detail: dict) -> str | tuple:
-    """Stable group key for deduplicating the same advisory across repos."""
-    ghsa = detail.get("ghsa_id")
-    if ghsa:
-        return ghsa
+def _fix_key(detail: dict) -> tuple[str, str, str, str]:
+    """Stable group key for deduplicating the same fix across repos."""
     return (
+        detail.get("ghsa_id") or "",
         detail.get("ecosystem") or "",
         detail.get("package") or "",
-        detail.get("first_patched_version") or "",
+        (detail.get("first_patched_version") or "").strip(),
     )
 
 
@@ -146,9 +145,10 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
     Returns:
         BurndownReport with entries ranked: critical before high,
         then affected-repo-count descending, then package name ascending.
+        ``distinct_advisories`` counts advisories, not rows.
     """
-    # advisory_key → {severity_set, repos_set, representative_detail}
-    groups: dict[str | tuple, dict] = {}
+    # fix_key → {severity_set, repos_set, representative_detail}
+    groups: dict[tuple[str, str, str, str], dict] = {}
 
     unread: set[str] = set()
     unfixed: list[str] = []  # one repo name per alert without a fix
@@ -182,7 +182,7 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
                     unfixed.append(repo_name)
                 continue
 
-            key = _advisory_key(detail)
+            key = _fix_key(detail)
             if key not in groups:
                 groups[key] = {
                     "severities": set(),
@@ -194,7 +194,7 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
 
     # Build BurndownEntry list
     entries: list[BurndownEntry] = []
-    for group in groups.values():
+    for key, group in groups.items():
         det = group["detail"]
         # Highest severity in the group (critical > high)
         best_severity = min(group["severities"], key=lambda s: _SEVERITY_RANK[s])
@@ -205,7 +205,7 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
                 ecosystem=det.get("ecosystem") or "",
                 severity=best_severity,
                 ghsa_id=det.get("ghsa_id"),
-                first_patched_version=det.get("first_patched_version") or "",
+                first_patched_version=key[3],
                 affected_repos=sorted_repos,
                 affected_repo_count=len(sorted_repos),
             )
@@ -217,6 +217,9 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
             _SEVERITY_RANK.get(e.severity, 99),
             -e.affected_repo_count,
             e.package.lower(),
+            e.ecosystem,
+            e.ghsa_id or "",
+            e.first_patched_version,
         )
     )
 
@@ -228,7 +231,8 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
 
     return BurndownReport(
         entries=tuple(entries),
-        distinct_advisories=len(entries),
+        # Without a ghsa_id, the whole key is the only identity there is.
+        distinct_advisories=len({key[0] or key for key in groups}),
         total_repo_instances=total_instances,
         repos_touched=len(all_repos_touched),
         repos_checked=len(ghas_data) - len(unread),
@@ -251,6 +255,11 @@ def _repos_label(repos: tuple[str, ...]) -> str:
     """Name up to four repos, then count the rest."""
     label = _shown(repos[:4])
     return f"{label} (+{len(repos) - 4} more)" if len(repos) > 4 else label
+
+
+def _cell(text: str) -> str:
+    """Text for one table cell: a ``|`` would shift the columns after it."""
+    return text.replace("\\", "\\\\").replace("|", "\\|")
 
 
 def render_burndown_markdown(report: BurndownReport, source: str = "") -> str:
@@ -303,13 +312,18 @@ def render_burndown_markdown(report: BurndownReport, source: str = "") -> str:
     lines.append("|---|---|---|---|")
 
     for entry in report.entries:
-        advisory_label = entry.ghsa_id or f"{entry.ecosystem}/{entry.package}"
+        advisory_label = f"{entry.ecosystem}/{entry.package}"
+        if entry.ghsa_id:
+            advisory_label = f"{entry.ghsa_id} ({advisory_label})"
         severity_label = entry.severity.upper()
         fix_version = entry.first_patched_version
 
+        # _shown has escaped the backslashes in repo names already.
+        repos = _repos_label(entry.affected_repos).replace("|", "\\|")
+
         lines.append(
-            f"| {advisory_label} | {severity_label} | {fix_version} "
-            f"| {_repos_label(entry.affected_repos)} |"
+            f"| {_cell(advisory_label)} | {severity_label} | {_cell(fix_version)} "
+            f"| {repos} |"
         )
 
     return "\n".join(lines)

@@ -55,7 +55,10 @@ This holds as long as each digest is built with the one before as
   the times stored with the question.
 - Each check must also list its open alerts, even when that list is empty. An alert
   whose severity nobody can read is in no count, so a zero alone closes nothing. The
-  same holds for a full page of 100 alerts without any link to a next page.
+  same holds for a full page of 100 alerts without any link to a next page: that check
+  is not complete, unless it can ask for the next page by number and read it. It can
+  for code and secret scanning while the request budget allows it; Dependabot has no
+  page numbers.
 - A question that cannot be listed is a row in `withheld_decisions`. Questions beyond
   the limit are there with `READBACK_STILL_OPEN`, and `truncated_decision_count`
   still counts them.
@@ -90,7 +93,7 @@ PYTHONPATH=src python3 -m github_repo_auditor.decision_answers reject \
   --digest output/portfolio-decision-digest-latest.json
 ```
 
-The first word is `accept`, `defer`, `reject` or `undo`. The command writes one private
+The first word for saving an answer is `accept`, `defer` or `reject`. The command writes one private
 file, `~/.local/share/github-repo-auditor/decision-answers.json`, outside every
 repository. It holds the decision key, the fingerprint, the answer, its time, and the
 number and severity of each alert that was listed (`evidence_reference.open_alerts`),
@@ -100,6 +103,28 @@ and no project names. `GHRA_DECISION_ANSWERS` names another file.
   digest lists the alerts. Otherwise an answer could cover an alert nobody saw.
 - The command locks the file, so two answers at once are both kept.
 - A damaged file is never overwritten. It counts as no answer at all.
+
+To take back a resting answer, use the values captured when reviewing it.
+
+```bash
+PYTHONPATH=src python3 -m github_repo_auditor.decision_answers withdraw \
+  "$FINGERPRINT" --expect "$KEY" "$ANSWER_ID" "$OUTCOME" "$DIGEST_ID" \
+  --digest output/portfolio-decision-digest-latest.json
+```
+
+Capture the displayed `answered_decisions` row's `decision_fingerprint`,
+`decision_key`, `answer.answer_id` and `answer.outcome` together. The last argument
+to `--expect` is `sha256:` followed by the lowercase SHA-256 hex digest of the
+exact UTF-8 report bytes reviewed, including any trailing newline. Never fill in
+these values from the latest file at execution time. Use the same private store.
+
+Under the writer lock, Auditor checks one report snapshot and compares the
+stored answer with the reviewed content. A changed report or replacement
+requires fresh review (exit 2). With a valid report an absent answer is a
+successful no-op. Only the matching answer is removed. Legacy `undo` fails
+closed, so older clients cannot withdraw until they support this command.
+This comparison cannot distinguish byte-identical reissues or restored state.
+It does not lock the publisher or establish that a report is globally current.
 
 The next digest reads the file. A question whose answer still holds moves from
 `decision_queue` to `answered_decisions`, with an `answer`. Everything else about it
