@@ -63,6 +63,10 @@ class WordTests(ToolTestCase):
                 self.assertEqual(tokenize(f"uvx foo {quotes}{after}")[0], ["uvx", "foo", ""], quotes + after)
             self.assertEqual(tokenize(f"uvx foo --x={quotes}, then")[0], ["uvx", "foo", "--x="])
 
+    def test_how_long_a_quoted_text_may_be(self):
+        self.assertEqual(tokenize(f'uvx "{"a " * 5000}" b')[0], ["uvx", "a " * 5000, "b"])
+        self.assertEqual(tokenize(f'uvx "{"a " * 11_000}" b')[0], ["uvx"])
+
     def test_a_command_split_by_lines(self):
         for end in ("\n", "\r", "\r\n"):
             for quote in "\"'":
@@ -152,7 +156,7 @@ class WordTests(ToolTestCase):
             self.assertEqual(split_words(text), want)
 
     def test_the_time_grows_with_the_word(self):
-        for word in ("a" * 200_000 + "[" + "]" * 200_000, "a[" * 100_000, "\\]" * 100_000, "'[" * 100_000, "a<b>" * 100_000):
+        for word in ("a" * 200_000 + "[" + "]" * 200_000, "a[" * 100_000, "\\]" * 100_000, "'[" * 100_000, "a<b>" * 100_000, "\\" * 300_000 + "a", "\\" * 300_001 + ";"):
             start = time.process_time()
             tokenize("uvx " + word)
             self.assertLess(time.process_time() - start, 5, word[:10])
